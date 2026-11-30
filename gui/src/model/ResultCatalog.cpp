@@ -61,8 +61,11 @@ bool ResultCatalog::loadFromDirectory(const QString& resultsDir) {
                         qo["unit"].toString()
                     });
                 }
-                e.displayLabel = QStringLiteral("[%1] step %2 (%3)")
-                    .arg(e.category).arg(e.step).arg(QFileInfo(abs).fileName());
+                const QString tag = (e.category == QStringLiteral("time_average"))
+                    ? QStringLiteral("Avg")
+                    : (e.category == QStringLiteral("snapshot") ? QStringLiteral("Snap") : QStringLiteral("Step"));
+                e.displayLabel = QStringLiteral("%1 %2 (%3)")
+                    .arg(tag).arg(e.step).arg(e.format.toUpper());
                 seenPaths.insert(abs.toLower());
                 entries_.push_back(std::move(e));
             }

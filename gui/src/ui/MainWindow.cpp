@@ -882,7 +882,11 @@ bool MainWindow::openPath(const QString& path) {
         if (!model_.scenes.isEmpty()) onOpenSceneTab(model_.scenes.first().id);
         refreshAllViews(true, QStringLiteral("continua.models"));
         const QString resDir = QDir(workspaceDir_).filePath(QStringLiteral("results"));
-        if (QDir(resDir).exists()) loadResultsFromDir(resDir, true);
+        if (QDir(resDir).exists()) {
+            loadResultsFromDir(resDir, true);
+        } else if (!model_.activeResultPath.isEmpty() && QDir(model_.activeResultPath).exists()) {
+            loadResultsFromDir(model_.activeResultPath, true);
+        }
         toast_->showMessage(QStringLiteral("Opened simulation: %1").arg(fi.fileName()));
         return true;
     }
@@ -903,6 +907,11 @@ bool MainWindow::openPath(const QString& path) {
     closeAllSceneTabs();
     if (!model_.scenes.isEmpty()) onOpenSceneTab(model_.scenes.first().id);
     refreshAllViews(true, QStringLiteral("continua.models"));
+    const QString autoResDir = QDir(fi.absolutePath()).filePath(QString::fromStdString(deck.output_dir));
+    if (QFileInfo::exists(QDir(autoResDir).filePath(QStringLiteral("output_manifest.json")))) {
+        model_.activeResultPath = autoResDir;
+        loadResultsFromDir(autoResDir, true);
+    }
     toast_->showMessage(QStringLiteral("Imported .coollbm deck: %1").arg(fi.fileName()));
     return true;
 }
@@ -1013,6 +1022,55 @@ void MainWindow::loadResultsFromDir(const QString& dirPath, bool jumpToLatest) {
     if (!probes.isEmpty()) {
         QString csvErr;
         tableWidget_->loadCsv(probes.first().absolutePath, csvErr);
+
+        // Populate Probe Monitor 2D plot from point probe CSVs (time,point_index,x,y,z,ux,uy,uz)
+        PlotWidget* probePlot = nullptr;
+        for (const auto& ps : model_.plots) {
+            if (ps.kind == PlotKind::ProbeMonitor) {
+                probePlot = ensurePlotWidget(ps);
+                break;
+            }
+        }
+        if (probePlot) {
+            probePlot->clearSeries();
+            for (const auto& pe : probes) {
+                QFile pf(pe.absolutePath);
+                if (!pf.open(QIODevice::ReadOnly | QIODevice::Text)) continue;
+                const QString hdrLine = QString::fromUtf8(pf.readLine()).trimmed().toLower();
+                const QStringList hcols = hdrLine.split(',');
+                int iTime = hcols.indexOf(QStringLiteral("time"));
+                if (iTime < 0) iTime = hcols.indexOf(QStringLiteral("time_s"));
+                const int iPidx = hcols.indexOf(QStringLiteral("point_index"));
+                const int iUx = hcols.indexOf(QStringLiteral("ux"));
+                const int iUy = hcols.indexOf(QStringLiteral("uy"));
+                const int iUz = hcols.indexOf(QStringLiteral("uz"));
+                if (iTime < 0 || iUx < 0 || iUy < 0 || iUz < 0) continue;
+
+                // Read rows; only plot single-point probes (max point_index == 0) onto time-history monitor
+                QVector<QPair<double, double>> pts;
+                bool isMultiPointLine = false;
+                while (!pf.atEnd()) {
+                    const QString line = QString::fromUtf8(pf.readLine()).trimmed();
+                    if (line.isEmpty()) continue;
+                    const QStringList c = line.split(',');
+                    if (c.size() <= qMax(qMax(iTime, iUx), qMax(iUy, iUz))) continue;
+                    if (iPidx >= 0 && iPidx < c.size() && c[iPidx].toInt() > 0) {
+                        isMultiPointLine = true;
+                        break;
+                    }
+                    const double t = c[iTime].toDouble();
+                    const double ux = c[iUx].toDouble();
+                    const double uy = c[iUy].toDouble();
+                    const double uz = c[iUz].toDouble();
+                    pts.append({t, std::sqrt(ux * ux + uy * uy + uz * uz)});
+                }
+                if (isMultiPointLine || pts.isEmpty()) continue;
+                const QString seriesName = QFileInfo(pe.absolutePath).completeBaseName();
+                for (const auto& pt : pts) {
+                    probePlot->appendPoint(seriesName, pt.first, pt.second);
+                }
+            }
+        }
     }
     appendConsole(QStringLiteral("[Results] Indexed %1 field frame(s), %2 particle frame(s), %3 CSV table(s) from %4.")
                       .arg(activeFieldFrames_.size())

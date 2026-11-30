@@ -166,10 +166,10 @@ vtkDataArray* findArray(vtkDataSet* ds, const QString& preferredName, bool& isCe
             if (!a || !a->GetName()) continue;
             const QString an = QString::fromUtf8(a->GetName()).toLower();
             if (an == low ||
-                (low == QStringLiteral("velocity") && (an == QStringLiteral("u") || an.contains(QStringLiteral("vel")))) ||
+                (low == QStringLiteral("velocity") && (an == QStringLiteral("u") || an == QStringLiteral("u_avg") || an.contains(QStringLiteral("vel")))) ||
                 ((low == QStringLiteral("q-criterion") || low == QStringLiteral("qcriterion") || low == QStringLiteral("q_criterion")) &&
                  (an == QStringLiteral("q-criterion") || an == QStringLiteral("qcriterion"))) ||
-                (low == QStringLiteral("density") && (an == QStringLiteral("rho") || an == QStringLiteral("density")))) {
+                (low == QStringLiteral("density") && (an == QStringLiteral("rho") || an == QStringLiteral("rho_avg") || an == QStringLiteral("density")))) {
                 return a;
             }
         }

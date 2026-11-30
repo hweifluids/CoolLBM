@@ -75,7 +75,7 @@ WorkflowToolbar::WorkflowToolbar(QWidget* parent)
     btnNext_ = makeBtn(QStringLiteral("Next Solution Frame"));
     btnLast_ = makeBtn(QStringLiteral("Latest Solution Frame"));
     frameCombo_ = new QComboBox(this);
-    frameCombo_->setFixedWidth(150);
+    frameCombo_->setFixedWidth(168);
     frameCombo_->setFixedHeight(24);
     frameCombo_->setToolTip(QStringLiteral("Active Solution Time / Step"));
     frameCombo_->addItem(QStringLiteral("No Solution"));
