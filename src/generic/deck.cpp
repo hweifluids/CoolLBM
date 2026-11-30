@@ -1140,6 +1140,373 @@ bool parse_coollbm_deck(const std::filesystem::path& deck_path,
     return true;
 }
 
+bool resolve_coollbm_deck(CoolLBMDeck& deck, std::string& error) {
+    return resolve_and_validate(deck, error);
+}
+
+namespace {
+
+std::string toml_quote(const std::string& s) {
+    std::string out = "\"";
+    for (const char ch : s) {
+        if (ch == '\\') out += "\\\\";
+        else if (ch == '"') out += "\\\"";
+        else if (ch == '\n') out += "\\n";
+        else if (ch == '\r') out += "\\r";
+        else if (ch == '\t') out += "\\t";
+        else out.push_back(ch);
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string toml_num(const double v) {
+    std::ostringstream ss;
+    ss << std::setprecision(12) << v;
+    std::string s = ss.str();
+    if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
+        s += ".0";
+    }
+    return s;
+}
+
+std::string toml_vec3(const std::array<double, 3>& v) {
+    return "[" + toml_num(v[0]) + ", " + toml_num(v[1]) + ", " + toml_num(v[2]) + "]";
+}
+
+const char* vk_uc_mode_toml(const coollbm::bc::VkInletUcMode mode) noexcept {
+    return mode == coollbm::bc::VkInletUcMode::NORMAL_COMPONENT ? "normal_component" : "norm_mean";
+}
+
+const char* vk_face_mode_toml(const coollbm::bc::VkInletFaceMode mode) noexcept {
+    switch (mode) {
+    case coollbm::bc::VkInletFaceMode::AUTO_SIDES: return "auto_sides";
+    case coollbm::bc::VkInletFaceMode::TARGET_INFLOW: return "target_inflow";
+    case coollbm::bc::VkInletFaceMode::EXCLUDE_DOWNSTREAM: return "exclude_downstream";
+    case coollbm::bc::VkInletFaceMode::EXCLUDE_DOWNSTREAM_SIDES: return "exclude_downstream_sides";
+    case coollbm::bc::VkInletFaceMode::ALL_SIDES: return "all_sides";
+    case coollbm::bc::VkInletFaceMode::ALL_SELECTED: return "all_selected";
+    }
+    return "auto_sides";
+}
+
+const char* particle_integrator_toml_name(const coollbm::particle_advection::Integrator ig) noexcept {
+    switch (ig) {
+    case coollbm::particle_advection::Integrator::Euler: return "euler";
+    case coollbm::particle_advection::Integrator::HeunRk2: return "rk2";
+    case coollbm::particle_advection::Integrator::Rk4: return "rk4";
+    case coollbm::particle_advection::Integrator::Rk6: return "rk6";
+    }
+    return "rk4";
+}
+
+} // namespace
+
+std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
+    std::ostringstream out;
+    out << "# CoolLBM Simulation Deck (.coollbm)\n\n";
+
+    out << "[case]\n";
+    out << "name = " << toml_quote(deck.case_name) << "\n\n";
+
+    out << "[units]\n";
+    out << "mode = " << toml_quote(unit_mode_name(deck.unit_mode)) << "\n";
+    if (deck.unit_mode == UnitMode::SI) {
+        out << "reference_velocity = " << toml_num(deck.reference_velocity) << "\n";
+        out << "lbm_reference_velocity = " << toml_num(deck.lbm_reference_velocity) << "\n";
+        out << "density = " << toml_num(deck.density) << "\n";
+        out << "reference_temperature = " << toml_num(deck.reference_temperature) << "\n";
+        out << "temperature_scale = " << toml_num(deck.temperature_scale) << "\n";
+    }
+    out << "\n";
+
+    out << "[domain]\n";
+    if (deck.has_size && deck.size[0] > 0.0 && deck.size[1] > 0.0 && deck.size[2] > 0.0) {
+        out << "size = " << toml_vec3(deck.size) << "\n";
+    }
+    out << "origin = " << toml_vec3(deck.origin) << "\n";
+    if (deck.has_resolution && deck.resolution[0] > 0u && deck.resolution[1] > 0u && deck.resolution[2] > 0u) {
+        out << "resolution = [" << deck.resolution[0] << ", " << deck.resolution[1] << ", " << deck.resolution[2] << "]\n";
+    } else if (deck.cell_size > 0.0) {
+        out << "cell_size = " << toml_num(deck.cell_size) << "\n";
+    } else if (deck.resolved_grid[0] > 0u) {
+        out << "resolution = [" << deck.resolved_grid[0] << ", " << deck.resolved_grid[1] << ", " << deck.resolved_grid[2] << "]\n";
+    }
+    out << "gpu_split = [" << deck.gpu_split[0] << ", " << deck.gpu_split[1] << ", " << deck.gpu_split[2] << "]\n\n";
+
+    out << "[lattice]\n";
+    out << "velocity_set = " << toml_quote(deck.velocity_set == Momentum_Lattice::Q27 ? "D3Q27" : "D3Q19") << "\n";
+    out << "ddf_storage = " << toml_quote(
+        deck.ddf_storage == DDF_Storage::FP16S ? "FP16S"
+        : (deck.ddf_storage == DDF_Storage::FP16C ? "FP16C" : "FP32")) << "\n";
+    out << "thermal_enabled = " << (deck.thermal_enabled ? "true" : "false") << "\n";
+    out << "thermal_lattice = " << toml_quote(deck.thermal_lattice == Temperature_Lattice::Q19 ? "D3Q19" : "D3Q7") << "\n\n";
+
+    out << "[time]\n";
+    if (deck.has_duration && deck.duration > 0.0 && !deck.has_steps) {
+        out << "duration = " << toml_num(deck.duration) << "\n\n";
+    } else {
+        const std::uint64_t s = deck.has_steps ? deck.steps : deck.resolved_steps;
+        out << "steps = " << s << "\n\n";
+    }
+
+    out << "[physics]\n";
+    out << "kinematic_viscosity = " << toml_num(deck.kinematic_viscosity) << "\n";
+    if (deck.thermal_enabled) {
+        out << "thermal_diffusivity = " << toml_num(deck.thermal_diffusivity) << "\n";
+    }
+    if (deck.body_force[0] != 0.0 || deck.body_force[1] != 0.0 || deck.body_force[2] != 0.0) {
+        out << "body_force = " << toml_vec3(deck.body_force) << "\n";
+    }
+    if (deck.rotation[0] != 0.0 || deck.rotation[1] != 0.0 || deck.rotation[2] != 0.0) {
+        out << "rotation = " << toml_vec3(deck.rotation) << "\n";
+    }
+    if (deck.buoyancy) {
+        out << "buoyancy = true\n";
+        out << "gravity = " << toml_vec3(deck.gravity) << "\n";
+        out << "thermal_expansion = " << toml_num(deck.thermal_expansion) << "\n";
+    }
+    out << "\n";
+
+    out << "[physics.sgs]\n";
+    out << "enabled = " << (deck.sgs.enabled ? "true" : "false") << "\n";
+    out << "cs = " << toml_num(deck.sgs.smagorinsky_constant) << "\n";
+    out << "scalar_coupling = " << (deck.sgs.scalar_coupling ? "true" : "false") << "\n";
+    out << "turbulent_prandtl = " << toml_num(deck.sgs.turbulent_prandtl) << "\n";
+    out << "diagnostics_interval = " << deck.sgs_diagnostics_interval << "\n\n";
+
+    out << "[physics.wall_model]\n";
+    out << "enabled = " << (deck.wall_model.enabled ? "true" : "false") << "\n";
+    out << "kappa = " << toml_num(deck.wall_model.kappa) << "\n";
+    out << "smooth_wall_b = " << toml_num(deck.wall_model.smooth_wall_B) << "\n";
+    out << "z0_horizontal = " << toml_num(deck.wall_model.z0_ground_m) << "\n";
+    out << "z0_vertical = " << toml_num(deck.wall_model.z0_building_m) << "\n";
+    out << "sgs_layers = " << deck.wall_model.sgs_layers << "\n";
+    out << "apply_to_ibm = " << (deck.wall_model.surface_ibm ? "true" : "false") << "\n\n";
+
+    out << "[physics.surface_ibm]\n";
+    out << "enabled = " << (deck.surface_ibm.enabled ? "true" : "false") << "\n";
+    out << "delta_kernel = \"roma3_point\"\n";
+    out << "geometry_policy = " << toml_quote(
+        deck.surface_ibm.geometry_policy == coollbm::surface_ibm::GeometryPolicy::AllTriangles
+            ? "all_triangles" : "exterior_union") << "\n";
+    out << "marker_spacing_lu = " << toml_num(deck.surface_ibm.marker_spacing_lu) << "\n";
+    out << "forcing_iterations = " << deck.surface_ibm.forcing_iterations << "\n";
+    out << "relaxation = " << toml_num(deck.surface_ibm.relaxation) << "\n";
+    out << "residual_tolerance = " << toml_num(deck.surface_ibm.residual_tolerance) << "\n";
+    out << "retraction_lu = " << toml_num(deck.surface_ibm.retraction_lu) << "\n";
+    out << "support_thickness_lu = " << toml_num(deck.surface_ibm.support_thickness_lu) << "\n";
+    out << "max_markers = " << deck.surface_ibm.max_markers << "\n";
+    out << "strict_geometry = " << (deck.surface_ibm.strict_geometry ? "true" : "false") << "\n";
+    out << "diagnostics_interval = " << deck.surface_ibm.diagnostics_interval << "\n\n";
+
+    out << "[initial]\n";
+    out << "velocity = " << toml_vec3(deck.initial_velocity) << "\n";
+    if (deck.initial_density.has_value()) {
+        out << "density = " << toml_num(*deck.initial_density) << "\n";
+    }
+    if (deck.initial_temperature.has_value()) {
+        out << "temperature = " << toml_num(*deck.initial_temperature) << "\n";
+    }
+    if (!deck.initial_profile_file.empty()) {
+        out << "profile_file = " << toml_quote(deck.initial_profile_file) << "\n";
+    }
+    out << "\n";
+
+    for (int i = 0; i < 6; ++i) {
+        const auto& f = deck.faces[i];
+        out << "[boundaries." << face_name(static_cast<FaceId>(i)) << "]\n";
+        out << "type = " << toml_quote(boundary_type_name(f.type)) << "\n";
+        if (f.type == BoundaryType::Velocity || f.type == BoundaryType::Wall) {
+            if (f.type == BoundaryType::Velocity ||
+                f.velocity[0] != 0.0 || f.velocity[1] != 0.0 || f.velocity[2] != 0.0) {
+                out << "velocity = " << toml_vec3(f.velocity) << "\n";
+            }
+        }
+        if (f.type == BoundaryType::Velocity) {
+            const char* pstr = (f.profile == VelocityProfileKind::Parabolic) ? "parabolic"
+                : (f.profile == VelocityProfileKind::Table ? "table" : "uniform");
+            out << "profile = " << toml_quote(pstr) << "\n";
+            if (!f.profile_file.empty()) {
+                out << "profile_file = " << toml_quote(f.profile_file) << "\n";
+            }
+        }
+        if (f.density.has_value()) {
+            out << "density = " << toml_num(*f.density) << "\n";
+        }
+        if (f.temperature.has_value()) {
+            out << "temperature = " << toml_num(*f.temperature) << "\n";
+        }
+        out << "\n";
+    }
+
+    if (deck.buffer_nudging.enabled) {
+        out << "[boundaries.buffer_nudging]\n";
+        out << "enabled = true\n";
+        if (deck.buffer_nudging.cells > 0) out << "cells = " << deck.buffer_nudging.cells << "\n";
+        else out << "thickness = " << toml_num(deck.buffer_nudging.thickness) << "\n";
+        out << "tau = " << toml_num(deck.buffer_nudging.tau) << "\n";
+        out << "nudge_vertical = " << (deck.buffer_nudging.nudge_vertical ? "true" : "false") << "\n";
+        out << "downstream_face = " << toml_quote(deck.buffer_nudging.downstream_face) << "\n\n";
+    }
+
+    if (deck.top_sponge.enabled) {
+        out << "[boundaries.top_sponge]\n";
+        out << "enabled = true\n";
+        if (deck.top_sponge.cells > 0) out << "cells = " << deck.top_sponge.cells << "\n";
+        else out << "thickness = " << toml_num(deck.top_sponge.thickness) << "\n";
+        out << "tau = " << toml_num(deck.top_sponge.tau) << "\n\n";
+    }
+
+    if (deck.vk_inlet.enable) {
+        out << "[boundaries.vk_inlet]\n";
+        out << "enabled = true\n";
+        out << "ti = " << toml_num(deck.vk_inlet.ti) << "\n";
+        out << "sigma = " << toml_num(deck.vk_inlet.sigma_si) << "\n";
+        out << "length_scale = " << toml_num(deck.vk_inlet.L_si) << "\n";
+        out << "nmodes = " << deck.vk_inlet.nmodes << "\n";
+        out << "seed = " << deck.vk_inlet.seed << "\n";
+        out << "update_stride = " << deck.vk_inlet.update_stride << "\n";
+        out << "uc_mode = " << toml_quote(vk_uc_mode_toml(deck.vk_inlet.uc_mode)) << "\n";
+        out << "same_realization_all_faces = " << (deck.vk_inlet.same_realization_all_faces ? "true" : "false") << "\n";
+        out << "stride_interpolation = " << (deck.vk_inlet.stride_interpolation ? "true" : "false") << "\n";
+        out << "inflow_only = " << (deck.vk_inlet.inflow_only ? "true" : "false") << "\n";
+        out << "face_mode = " << toml_quote(vk_face_mode_toml(deck.vk_inlet.face_mode)) << "\n";
+        out << "anisotropy = " << toml_vec3({deck.vk_inlet.anisotropy_scale.x, deck.vk_inlet.anisotropy_scale.y, deck.vk_inlet.anisotropy_scale.z}) << "\n\n";
+    }
+
+    for (const auto& g : deck.geometries) {
+        out << "[[geometry]]\n";
+        const char* kind = (g.kind == GeometryKind::Box) ? "box"
+            : (g.kind == GeometryKind::Sphere ? "sphere"
+            : (g.kind == GeometryKind::Cylinder ? "cylinder" : "stl"));
+        out << "type = " << toml_quote(kind) << "\n";
+        if (!g.name.empty()) out << "name = " << toml_quote(g.name) << "\n";
+        if (g.kind == GeometryKind::Box) {
+            if (g.has_min_max) {
+                out << "min = " << toml_vec3(g.min_corner) << "\n";
+                out << "max = " << toml_vec3(g.max_corner) << "\n";
+            } else {
+                out << "center = " << toml_vec3(g.center) << "\n";
+                out << "size = " << toml_vec3(g.size) << "\n";
+            }
+        } else if (g.kind == GeometryKind::Sphere) {
+            out << "center = " << toml_vec3(g.center) << "\n";
+            out << "radius = " << toml_num(g.radius) << "\n";
+            out << "tessellation = " << g.tessellation << "\n";
+        } else if (g.kind == GeometryKind::Cylinder) {
+            out << "center = " << toml_vec3(g.center) << "\n";
+            out << "radius = " << toml_num(g.radius) << "\n";
+            out << "height = " << toml_num(g.height) << "\n";
+            out << "axis = " << toml_quote(std::string(1u, g.axis)) << "\n";
+            out << "tessellation = " << g.tessellation << "\n";
+        } else if (g.kind == GeometryKind::Stl) {
+            out << "file = " << toml_quote(g.file) << "\n";
+            out << "translate = " << toml_vec3(g.translate) << "\n";
+            out << "scale = " << toml_num(g.scale) << "\n";
+        }
+        if (g.velocity[0] != 0.0 || g.velocity[1] != 0.0 || g.velocity[2] != 0.0) {
+            out << "velocity = " << toml_vec3(g.velocity) << "\n";
+        }
+        if (g.angular_velocity[0] != 0.0 || g.angular_velocity[1] != 0.0 || g.angular_velocity[2] != 0.0) {
+            out << "angular_velocity = " << toml_vec3(g.angular_velocity) << "\n";
+        }
+        out << "surface_ibm = " << (g.surface_ibm ? "true" : "false") << "\n";
+        out << "flag = " << toml_quote(g.flag == GeometryFlag::Equilibrium ? "equilibrium" : "solid") << "\n";
+        if (g.temperature.has_value()) {
+            out << "temperature = " << toml_num(*g.temperature) << "\n";
+        }
+        out << "\n";
+    }
+
+    if (deck.nesting_enabled || !deck.nesting_z_interfaces.empty()) {
+        out << "[nesting]\n";
+        out << "enabled = " << (deck.nesting_enabled ? "true" : "false") << "\n";
+        out << "z_interfaces = [";
+        for (std::size_t i = 0u; i < deck.nesting_z_interfaces.size(); ++i) {
+            if (i > 0u) out << ", ";
+            out << toml_num(deck.nesting_z_interfaces[i]);
+        }
+        out << "]\n\n";
+    }
+
+    if (deck.particles.enabled) {
+        out << "[particles]\n";
+        out << "enabled = true\n";
+        out << "mode = " << toml_quote(deck.particles.mode == coollbm::particle_advection::Mode::Automatic ? "automatic" : "prescribed") << "\n";
+        out << "integrator = " << toml_quote(particle_integrator_toml_name(deck.particles.integrator)) << "\n";
+        if (!deck.particles.particle_file.empty()) {
+            out << "seed_file = " << toml_quote(deck.particles.particle_file.generic_string()) << "\n";
+        }
+        if (deck.particles.release_time_s.has_value()) out << "release_time = " << toml_num(*deck.particles.release_time_s) << "\n";
+        if (deck.particles.release_interval_s.has_value()) out << "release_interval = " << toml_num(*deck.particles.release_interval_s) << "\n";
+        if (deck.particles.automatic_spacing_m.has_value()) out << "automatic_spacing = " << toml_vec3(*deck.particles.automatic_spacing_m) << "\n";
+        if (deck.particles.output_interval_s.has_value()) out << "output_interval = " << toml_num(*deck.particles.output_interval_s) << "\n";
+        if (deck.particles.lifetime_s.has_value()) out << "lifetime = " << toml_num(*deck.particles.lifetime_s) << "\n";
+        out << "max_particles = " << deck.particles.max_particles << "\n\n";
+    }
+
+    for (const auto& pr : deck.probes) {
+        out << "[[probes]]\n";
+        out << "name = " << toml_quote(pr.name) << "\n";
+        if (pr.is_line) {
+            out << "start = " << toml_vec3(pr.start) << "\n";
+            out << "end = " << toml_vec3(pr.end) << "\n";
+            out << "count = " << pr.count << "\n";
+        } else {
+            out << "position = " << toml_vec3(pr.position) << "\n";
+        }
+        out << "interval = " << pr.interval << "\n\n";
+    }
+
+    out << "[statistics]\n";
+    out << "enabled = " << (deck.statistics_enabled ? "true" : "false") << "\n";
+    if (deck.has_statistics_start_step) out << "start_step = " << deck.statistics_start_step << "\n";
+    if (deck.statistics_window_steps > 0u) out << "window_steps = " << deck.statistics_window_steps << "\n";
+    out << "stride = " << std::max<std::uint64_t>(1u, deck.statistics_stride) << "\n";
+    out << "turbulence_fields = [";
+    bool first_tf = true;
+    auto push_tf = [&](const char* name, bool en) {
+        if (!en) return;
+        if (!first_tf) out << ", ";
+        out << toml_quote(name);
+        first_tf = false;
+    };
+    push_tf("tke", deck.statistics_turbulence.tke);
+    push_tf("ti", deck.statistics_turbulence.ti);
+    push_tf("tls", deck.statistics_turbulence.tls);
+    out << "]\n\n";
+
+    out << "[output]\n";
+    out << "directory = " << toml_quote(deck.output_dir) << "\n";
+    if (!deck.output_prefix.empty()) out << "prefix = " << toml_quote(deck.output_prefix) << "\n";
+    out << "vtk = " << (deck.output_vtk ? "true" : "false") << "\n";
+    out << "vtkhdf = " << (deck.output_vtkhdf ? "true" : "false") << "\n";
+    out << "netcdf = " << (deck.output_netcdf ? "true" : "false") << "\n";
+    out << "raw_vtk = " << (deck.output_raw_vtk ? "true" : "false") << "\n";
+    out << "unsteady_interval = " << deck.unsteady_interval << "\n";
+    out << "unsteady_start_step = " << deck.unsteady_start_step << "\n";
+
+    return out.str();
+}
+
+bool write_coollbm_deck_toml(const CoolLBMDeck& deck,
+                             const std::filesystem::path& path,
+                             std::string& error) {
+    if (path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        error = "could not open deck file '" + path.string() + "' for writing";
+        return false;
+    }
+    const std::string text = format_coollbm_deck_toml(deck);
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return out.good();
+}
+
 std::string format_coollbm_deck_dump(const CoolLBMDeck& deck) {
     std::ostringstream out;
     out << std::setprecision(12);

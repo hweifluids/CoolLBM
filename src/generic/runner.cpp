@@ -1,6 +1,8 @@
 #include "runner.hpp"
 #include "boundary_builder.hpp"
 #include "geometry_builder.hpp"
+#include "manifest_writer.hpp"
+#include "solver_control.hpp"
 
 #include "app/progress.hpp"
 #include "app/run_report.hpp"
@@ -56,9 +58,39 @@ std::string format_step_suffix(const std::uint64_t step) {
     return ss.str();
 }
 
+std::vector<ManifestQuantity> field_manifest_quantities(const CoolLBMDeck& deck) {
+    const bool si = (deck.unit_mode == UnitMode::SI);
+    std::vector<ManifestQuantity> qtys = {
+        {"velocity", "point", 3u, si ? "m/s" : "lu/ts"},
+        {"rho", "point", 1u, si ? "kg/m^3" : "lbm"},
+        {"flags", "point", 1u, ""}
+    };
+    if (deck.thermal_enabled) {
+        qtys.push_back({"temperature", "point", 1u, si ? "K" : "lbm"});
+    }
+    return qtys;
+}
+
+std::vector<ManifestQuantity> avg_manifest_quantities(const CoolLBMDeck& deck) {
+    const bool si = (deck.unit_mode == UnitMode::SI);
+    std::vector<ManifestQuantity> qtys = {
+        {"u_avg", "point", 3u, si ? "m/s" : "lu/ts"},
+        {"rho_avg", "point", 1u, si ? "kg/m^3" : "lbm"},
+        {"fluid", "point", 1u, ""}
+    };
+    if (deck.thermal_enabled) qtys.push_back({"T_avg", "point", 1u, si ? "K" : "lbm"});
+    if (deck.statistics_turbulence.tke) qtys.push_back({"tke", "point", 1u, si ? "m^2/s^2" : "lbm"});
+    if (deck.statistics_turbulence.ti) qtys.push_back({"TI", "point", 1u, ""});
+    if (deck.statistics_turbulence.tls) qtys.push_back({"TLS", "point", 1u, si ? "m" : "lu"});
+    return qtys;
+}
+
 void write_probe_csvs(const std::filesystem::path& output_dir,
                       const std::string& prefix,
-                      const std::vector<ResolvedGenericProbe>& probes) {
+                      const std::vector<ResolvedGenericProbe>& probes,
+                      OutputManifestBuilder* manifest = nullptr,
+                      const std::uint64_t step = 0u,
+                      const double time_s = 0.0) {
     if (!coollbm::mpi_is_root() || probes.empty()) return;
     const std::filesystem::path probe_dir = output_dir / "probes";
     std::filesystem::create_directories(probe_dir);
@@ -77,22 +109,50 @@ void write_probe_csvs(const std::filesystem::path& output_dir,
                     << p.velocities[base] << ',' << p.velocities[base + 1u] << ',' << p.velocities[base + 2u] << '\n';
             }
         }
+        if (manifest) {
+            ManifestArtifact art;
+            art.category = "probe_csv";
+            art.format = "csv";
+            art.relative_path = file.string();
+            art.step = step;
+            art.time_s = time_s;
+            manifest->record(std::move(art));
+        }
     }
 }
 
 void write_physical_field_products(const CoolLBMDeck& deck,
                                    const coollbm::PhysicalGridView& view,
                                    const std::filesystem::path& output_dir,
-                                   const std::uint64_t step) {
+                                   const std::uint64_t step,
+                                   OutputManifestBuilder* manifest = nullptr,
+                                   const std::string& category = "instantaneous") {
     if (!coollbm::mpi_is_root()) return;
     const std::string suffix = format_step_suffix(step);
+    const double time_s = static_cast<double>(step) * deck.resolved_dt;
+    const auto qtys = field_manifest_quantities(deck);
     std::string io_err;
+    auto record_art = [&](const std::string& fmt, const std::string& path) {
+        if (!manifest) return;
+        ManifestArtifact art;
+        art.category = category;
+        art.format = fmt;
+        art.relative_path = path;
+        art.step = step;
+        art.time_s = time_s;
+        art.dimensions = {view.nx, view.ny, view.nz};
+        art.origin = {view.origin_x, view.origin_y, view.origin_z};
+        art.spacing = view.spacing_x;
+        art.quantities = qtys;
+        manifest->record(std::move(art));
+    };
     if (deck.output_vtk) {
         const std::filesystem::path dir = output_dir / "vtk";
         std::filesystem::create_directories(dir);
         const std::string path = (dir / (deck.output_prefix + "_" + suffix + ".vtk")).string();
         if (coollbm::write_global_structured_vtk(path, view, io_err)) {
             log_info("Saved VTK field: " + path);
+            record_art("vtk", path);
         } else {
             log_warning("Failed to write VTK field: " + io_err);
         }
@@ -103,6 +163,7 @@ void write_physical_field_products(const CoolLBMDeck& deck,
         const std::string path = (dir / (deck.output_prefix + "_" + suffix + ".vtkhdf")).string();
         if (coollbm::write_global_structured_vtkhdf(path, view, io_err)) {
             log_info("Saved VTKHDF field: " + path);
+            record_art("vtkhdf", path);
         } else {
             log_warning("Failed to write VTKHDF field: " + io_err);
         }
@@ -113,6 +174,7 @@ void write_physical_field_products(const CoolLBMDeck& deck,
         const std::string path = (dir / (deck.output_prefix + "_" + suffix + ".nc")).string();
         if (coollbm::write_global_structured_netcdf(path, view, io_err)) {
             log_info("Saved NetCDF field: " + path);
+            record_art("netcdf", path);
         } else {
             log_warning("Failed to write NetCDF field: " + io_err);
         }
@@ -227,6 +289,8 @@ bool run_uniform_case(const CoolLBMDeck& deck,
                       const BoundarySetupSummary& bsummary_in,
                       const std::filesystem::path& output_dir,
                       const double preprocess_before_solver,
+                      CooperativeController& controller,
+                      OutputManifestBuilder& manifest,
                       RunSummary& summary) {
     Clock prep_clock;
     BoundarySetupSummary bsummary = bsummary_in;
@@ -354,6 +418,8 @@ bool run_uniform_case(const CoolLBMDeck& deck,
     }
 
     summary.preprocess_seconds = preprocess_before_solver + prep_clock.stop();
+    controller.emit_stage("preprocess", "finished");
+    controller.emit_stage("solve", "started");
 
     // Main time loop
     Clock solve_clock;
@@ -363,10 +429,13 @@ bool run_uniform_case(const CoolLBMDeck& deck,
     const double u_si_factor = 1.0 / deck.resolved_u_scale;
     const double rho_si_factor = deck.density;
     std::uint64_t avg_count = 0u;
+    std::uint64_t completed_steps = 0u;
+    double prev_mean_u_lbm = -1.0;
     const bool need_macros_every_step =
         (particles != nullptr) || solver.has_immersed_forcing() || (bsummary.free_slip_face_mask != 0u);
+    const bool light_field_telemetry = (solver.grid().cells() <= 2000000ull);
 
-    auto write_uniform_snapshot = [&](const std::uint64_t snap_step) {
+    auto write_uniform_snapshot = [&](const std::uint64_t snap_step, const std::string& category) {
         solver.velocity().download();
         solver.density().download();
         solver.flags().download();
@@ -409,7 +478,7 @@ bool run_uniform_case(const CoolLBMDeck& deck,
             view.temperature_offset = (deck.unit_mode == UnitMode::SI)
                 ? (deck.reference_temperature - deck.temperature_scale) : 0.0;
         }
-        write_physical_field_products(deck, view, output_dir, snap_step);
+        write_physical_field_products(deck, view, output_dir, snap_step, &manifest, category);
     };
 
     for (std::uint64_t step = 0u; step < deck.resolved_steps; ++step) {
@@ -426,8 +495,10 @@ bool run_uniform_case(const CoolLBMDeck& deck,
         }
         const bool need_unsteady = deck.unsteady_interval > 0u &&
             next_step >= deck.unsteady_start_step && (next_step % deck.unsteady_interval) == 0u;
+        const bool telemetry_now = controller.telemetry_due(next_step == deck.resolved_steps);
         solver.set_step_writes_macros(
-            need_macros_every_step || need_stats || need_probe || need_unsteady || next_step == deck.resolved_steps);
+            need_macros_every_step || need_stats || need_probe || need_unsteady ||
+            (telemetry_now && light_field_telemetry) || next_step == deck.resolved_steps);
 
         solver.step();
         if (bsummary.free_slip_face_mask != 0u) {
@@ -490,26 +561,95 @@ bool run_uniform_case(const CoolLBMDeck& deck,
             }
         }
         if (need_unsteady) {
-            write_uniform_snapshot(next_step);
+            write_uniform_snapshot(next_step, "instantaneous");
         }
+        completed_steps = next_step;
         coollbm::app::run_progress().advance(next_step);
+
+        if (telemetry_now) {
+            const auto snap = coollbm::app::run_progress().snapshot();
+            LiveTelemetrySample sample;
+            sample.step = next_step;
+            sample.total_steps = deck.resolved_steps;
+            sample.time_s = static_cast<double>(next_step) * deck.resolved_dt;
+            sample.elapsed_s = snap.elapsed;
+            sample.steps_per_second = snap.steps_per_second;
+            sample.mlups = snap.mlups();
+            sample.bandwidth_gbs = snap.bandwidth_gbs();
+            sample.eta_s = snap.eta;
+            sample.active_particles = particles ? particles->particle_count() : 0u;
+            sample.levels = 1u;
+
+            if (light_field_telemetry) {
+                solver.velocity().download();
+                const ulong total_c = solver.grid().cells();
+                const ulong stride_c = std::max<ulong>(1u, total_c / 32768u);
+                double sum_u = 0.0;
+                double max_u_lbm = 0.0;
+                std::uint64_t cnt = 0u;
+                for (ulong c = 0u; c < total_c; c += stride_c) {
+                    const double ux = solver.velocity().x[c];
+                    const double uy = solver.velocity().y[c];
+                    const double uz = solver.velocity().z[c];
+                    const double m = std::sqrt(ux * ux + uy * uy + uz * uz);
+                    if (std::isfinite(m)) {
+                        sum_u += m;
+                        if (m > max_u_lbm) max_u_lbm = m;
+                        ++cnt;
+                    }
+                }
+                const double mean_u_lbm = cnt > 0u ? (sum_u / static_cast<double>(cnt)) : 0.0;
+                sample.max_u = max_u_lbm * u_si_factor;
+                sample.mean_u = mean_u_lbm * u_si_factor;
+                sample.max_mach = max_u_lbm * std::sqrt(3.0);
+                if (prev_mean_u_lbm >= 0.0) {
+                    sample.residual_u = std::fabs(mean_u_lbm - prev_mean_u_lbm) / std::max(mean_u_lbm, 1.0e-12);
+                }
+                prev_mean_u_lbm = mean_u_lbm;
+            }
+            for (const auto& p : probes) {
+                if (p.velocities.size() >= 3u) {
+                    const std::size_t n = p.velocities.size();
+                    const double ux = p.velocities[n - 3u];
+                    const double uy = p.velocities[n - 2u];
+                    const double uz = p.velocities[n - 1u];
+                    sample.probes.push_back({p.name, ux, uy, uz, std::sqrt(ux * ux + uy * uy + uz * uz)});
+                }
+            }
+            controller.emit_telemetry(sample);
+        }
+
+        const CooperativePollResult ctl = controller.poll_between_steps(next_step);
+        if (ctl.snapshot_requested) {
+            solver.refresh_macros();
+            write_uniform_snapshot(next_step, "snapshot");
+            std::string merr;
+            if (coollbm::mpi_is_root()) manifest.write(merr);
+            controller.emit_event("snapshot", next_step, "on-demand snapshot written");
+        }
+        if (ctl.stop_and_save) {
+            summary.stopped_clean = true;
+            break;
+        }
     }
     solver.synchronize();
     coollbm::app::run_progress().end(&solver);
+    controller.emit_stage("solve", "finished");
+    controller.emit_stage("output", "started");
     summary.solve_seconds = solve_clock.stop();
-    summary.steps_completed = deck.resolved_steps;
+    summary.steps_completed = completed_steps;
     summary.avg_samples = avg_count;
 
     // Final particle snapshot
     if (particles) {
-        particles->write_snapshot_if_due(deck.resolved_steps, true);
+        particles->write_snapshot_if_due(completed_steps, true);
         summary.particles_migrated = particles->migrated_particles();
         log_info("Particle migrations: " + std::to_string(summary.particles_migrated));
     }
 
     // Final field outputs
     solver.refresh_macros();
-    write_uniform_snapshot(deck.resolved_steps);
+    write_uniform_snapshot(completed_steps, "instantaneous");
 
     if (deck.output_raw_vtk && coollbm::mpi_is_root()) {
         const std::string raw_dir = (output_dir / "vtk").string() + "/";
@@ -532,7 +672,7 @@ bool run_uniform_case(const CoolLBMDeck& deck,
         const std::filesystem::path vtk_dir = output_dir / "vtk";
         std::filesystem::create_directories(vtk_dir);
         const std::string avg_path =
-            (vtk_dir / (deck.output_prefix + "_avg_" + format_step_suffix(deck.resolved_steps) + ".vtk")).string();
+            (vtk_dir / (deck.output_prefix + "_avg_" + format_step_suffix(completed_steps) + ".vtk")).string();
         const float3 origin_f(
             static_cast<float>(deck.origin[0] + 0.5 * deck.resolved_dx),
             static_cast<float>(deck.origin[1] + 0.5 * deck.resolved_dx),
@@ -543,9 +683,22 @@ bool run_uniform_case(const CoolLBMDeck& deck,
             m2u.data(), m2v.data(), m2w.data(), static_cast<ulong>(avg_count),
             deck.unit_mode == UnitMode::SI, deck.statistics_turbulence, true, 0u,
             static_cast<float>(deck.resolved_dx), &origin_f);
+        ManifestArtifact avg_art;
+        avg_art.category = "time_average";
+        avg_art.format = "vtk";
+        avg_art.relative_path = avg_path;
+        avg_art.step = completed_steps;
+        avg_art.time_s = static_cast<double>(completed_steps) * deck.resolved_dt;
+        avg_art.dimensions = {nx_s, ny_s, nz_s};
+        avg_art.origin = {origin_f.x, origin_f.y, origin_f.z};
+        avg_art.spacing = deck.resolved_dx;
+        avg_art.quantities = avg_manifest_quantities(deck);
+        manifest.record(std::move(avg_art));
     }
 
-    write_probe_csvs(output_dir, deck.output_prefix, probes);
+    write_probe_csvs(output_dir, deck.output_prefix, probes, &manifest, completed_steps,
+                     static_cast<double>(completed_steps) * deck.resolved_dt);
+    controller.emit_stage("output", "finished");
     summary.succeeded = true;
     return true;
 }
@@ -555,6 +708,8 @@ bool run_nested_case(const CoolLBMDeck& deck,
                      const BoundarySetupSummary& bsummary_in,
                      const std::filesystem::path& output_dir,
                      const double preprocess_before_solver,
+                     CooperativeController& controller,
+                     OutputManifestBuilder& manifest,
                      RunSummary& summary) {
     Clock prep_clock;
     BoundarySetupSummary bsummary = bsummary_in;
@@ -787,6 +942,8 @@ bool run_nested_case(const CoolLBMDeck& deck,
     }
 
     summary.preprocess_seconds = preprocess_before_solver + prep_clock.stop();
+    controller.emit_stage("preprocess", "finished");
+    controller.emit_stage("solve", "started");
 
     Clock solve_clock;
     coollbm::app::begin_nested_progress(
@@ -794,6 +951,41 @@ bool run_nested_case(const CoolLBMDeck& deck,
     const double u_si_factor = 1.0 / deck.resolved_u_scale;
     const double rho_si_factor = deck.density;
     std::uint64_t avg_count = 0u;
+    std::uint64_t completed_steps = 0u;
+
+    auto write_nested_snapshot = [&](const std::uint64_t snap_step, const std::string& category,
+                                     coollbm::NestedStitchedFields* stitched_out) -> bool {
+        coollbm::NestedStitchedFields local_stitched;
+        coollbm::NestedStitchedFields& stitched_ref = stitched_out ? *stitched_out : local_stitched;
+        std::string stitch_err;
+        if (!coollbm::stitch_nested_physical_fields(nested, stitched_ref, stitch_err)) {
+            summary.error = "nested field stitching failed: " + stitch_err;
+            return false;
+        }
+        coollbm::PhysicalGridView view;
+        view.nx = stitched_ref.nx;
+        view.ny = stitched_ref.ny;
+        view.nz = stitched_ref.nz;
+        view.origin_x = deck.origin[0] + 0.5 * static_cast<double>(stitched_ref.dx_si);
+        view.origin_y = deck.origin[1] + 0.5 * static_cast<double>(stitched_ref.dx_si);
+        view.origin_z = ground_top_z + 0.5 * static_cast<double>(stitched_ref.dx_si);
+        view.spacing_x = static_cast<double>(stitched_ref.dx_si);
+        view.spacing_y = static_cast<double>(stitched_ref.dx_si);
+        view.spacing_z = static_cast<double>(stitched_ref.dx_si);
+        view.velocity_xyz = stitched_ref.u.data();
+        view.density = stitched_ref.rho.data();
+        view.flags = stitched_ref.flags.data();
+        view.velocity_scale = u_si_factor;
+        view.density_scale = rho_si_factor;
+        if (deck.thermal_enabled && !stitched_ref.temperature.empty()) {
+            view.temperature = stitched_ref.temperature.data();
+            view.temperature_scale = (deck.unit_mode == UnitMode::SI) ? deck.temperature_scale : 1.0;
+            view.temperature_offset = (deck.unit_mode == UnitMode::SI)
+                ? (deck.reference_temperature - deck.temperature_scale) : 0.0;
+        }
+        write_physical_field_products(deck, view, output_dir, snap_step, &manifest, category);
+        return true;
+    };
 
     for (std::uint64_t step = 0u; step < deck.resolved_steps; ++step) {
         const std::uint64_t next_step = step + 1u;
@@ -803,9 +995,11 @@ bool run_nested_case(const CoolLBMDeck& deck,
         for (const auto& p : probes) {
             if (next_step % p.interval == 0u) { need_probe = true; break; }
         }
+        const bool need_unsteady = deck.unsteady_interval > 0u &&
+            next_step >= deck.unsteady_start_step && (next_step % deck.unsteady_interval) == 0u;
         for (auto& owned : nested.levels) {
             const bool need_macros = (particles != nullptr) || owned.solver->has_immersed_forcing() ||
-                need_stats || need_probe || next_step == deck.resolved_steps;
+                need_stats || need_probe || need_unsteady || next_step == deck.resolved_steps;
             owned.solver->set_step_writes_macros(need_macros);
         }
         scheduler->advance_one_coarse_step();
@@ -831,16 +1025,59 @@ bool run_nested_case(const CoolLBMDeck& deck,
                 }
             }
         }
+        if (need_unsteady) {
+            if (!write_nested_snapshot(next_step, "instantaneous", nullptr)) return false;
+        }
+        completed_steps = next_step;
         coollbm::app::run_progress().advance(next_step);
+
+        if (controller.telemetry_due(next_step == deck.resolved_steps)) {
+            const auto snap = coollbm::app::run_progress().snapshot();
+            LiveTelemetrySample sample;
+            sample.step = next_step;
+            sample.total_steps = deck.resolved_steps;
+            sample.time_s = static_cast<double>(next_step) * deck.resolved_dt;
+            sample.elapsed_s = snap.elapsed;
+            sample.steps_per_second = snap.steps_per_second;
+            sample.mlups = snap.mlups();
+            sample.bandwidth_gbs = snap.bandwidth_gbs();
+            sample.eta_s = snap.eta;
+            sample.active_particles = particles ? particles->particle_count() : 0u;
+            sample.levels = static_cast<std::uint32_t>(nested.levels.size());
+            for (const auto& p : probes) {
+                if (p.velocities.size() >= 3u) {
+                    const std::size_t n = p.velocities.size();
+                    const double ux = p.velocities[n - 3u];
+                    const double uy = p.velocities[n - 2u];
+                    const double uz = p.velocities[n - 1u];
+                    sample.probes.push_back({p.name, ux, uy, uz, std::sqrt(ux * ux + uy * uy + uz * uz)});
+                }
+            }
+            controller.emit_telemetry(sample);
+        }
+
+        const CooperativePollResult ctl = controller.poll_between_steps(next_step);
+        if (ctl.snapshot_requested) {
+            if (!write_nested_snapshot(next_step, "snapshot", nullptr)) return false;
+            std::string merr;
+            if (coollbm::mpi_is_root()) manifest.write(merr);
+            controller.emit_event("snapshot", next_step, "on-demand nested snapshot written");
+        }
+        if (ctl.stop_and_save) {
+            summary.stopped_clean = true;
+            break;
+        }
     }
 
     coollbm::app::run_progress().end(scheduler.get());
+    controller.emit_stage("solve", "finished");
+    controller.emit_stage("output", "started");
     summary.solve_seconds = solve_clock.stop();
-    summary.steps_completed = deck.resolved_steps;
+    summary.steps_completed = completed_steps;
     summary.avg_samples = avg_count;
 
     if (particles) {
-        particles->write_snapshot_if_due(deck.resolved_steps, true);
+        particles->write_snapshot_if_due(completed_steps, true);
         summary.particles_migrated = particles->migrated_particles();
         summary.particles_cross_level = particles->level_migrated_particles();
         log_info("Nested particle migrations: " + std::to_string(summary.particles_migrated) +
@@ -849,34 +1086,9 @@ bool run_nested_case(const CoolLBMDeck& deck,
 
     // Stitch physical fields across nested levels and write requested outputs
     coollbm::NestedStitchedFields stitched;
-    std::string stitch_err;
-    if (!coollbm::stitch_nested_physical_fields(nested, stitched, stitch_err)) {
-        summary.error = "nested field stitching failed: " + stitch_err;
+    if (!write_nested_snapshot(completed_steps, "instantaneous", &stitched)) {
         return false;
     }
-
-    coollbm::PhysicalGridView view;
-    view.nx = stitched.nx;
-    view.ny = stitched.ny;
-    view.nz = stitched.nz;
-    view.origin_x = deck.origin[0] + 0.5 * static_cast<double>(stitched.dx_si);
-    view.origin_y = deck.origin[1] + 0.5 * static_cast<double>(stitched.dx_si);
-    view.origin_z = ground_top_z + 0.5 * static_cast<double>(stitched.dx_si);
-    view.spacing_x = static_cast<double>(stitched.dx_si);
-    view.spacing_y = static_cast<double>(stitched.dx_si);
-    view.spacing_z = static_cast<double>(stitched.dx_si);
-    view.velocity_xyz = stitched.u.data();
-    view.density = stitched.rho.data();
-    view.flags = stitched.flags.data();
-    view.velocity_scale = u_si_factor;
-    view.density_scale = rho_si_factor;
-    if (deck.thermal_enabled && !stitched.temperature.empty()) {
-        view.temperature = stitched.temperature.data();
-        view.temperature_scale = (deck.unit_mode == UnitMode::SI) ? deck.temperature_scale : 1.0;
-        view.temperature_offset = (deck.unit_mode == UnitMode::SI)
-            ? (deck.reference_temperature - deck.temperature_scale) : 0.0;
-    }
-    write_physical_field_products(deck, view, output_dir, deck.resolved_steps);
 
     // Stitched mean-field VTK if statistics were enabled
     if (avg_count > 0u && nested_stats_active && coollbm::mpi_is_root()) {
@@ -928,31 +1140,48 @@ bool run_nested_case(const CoolLBMDeck& deck,
         const std::filesystem::path vtk_dir = output_dir / "vtk";
         std::filesystem::create_directories(vtk_dir);
         const std::string avg_path =
-            (vtk_dir / (deck.output_prefix + "_avg_" + format_step_suffix(deck.resolved_steps) + ".vtk")).string();
+            (vtk_dir / (deck.output_prefix + "_avg_" + format_step_suffix(completed_steps) + ".vtk")).string();
         const float3 origin_f(
-            static_cast<float>(view.origin_x),
-            static_cast<float>(view.origin_y),
-            static_cast<float>(view.origin_z));
+            static_cast<float>(deck.origin[0] + 0.5 * static_cast<double>(stitched.dx_si)),
+            static_cast<float>(deck.origin[1] + 0.5 * static_cast<double>(stitched.dx_si)),
+            static_cast<float>(ground_top_z + 0.5 * static_cast<double>(stitched.dx_si)));
         coollbm::run::write_avg_vtk(
             avg_path, stitched.nx, stitched.ny, stitched.nz,
             avg_u.data(), avg_rho.data(), avg_T.empty() ? nullptr : avg_T.data(), stitched.flags.data(),
             m2u.data(), m2v.data(), m2w.data(), static_cast<ulong>(avg_count),
             deck.unit_mode == UnitMode::SI, deck.statistics_turbulence, true, 0u,
             stitched.dx_si, &origin_f);
+        ManifestArtifact avg_art;
+        avg_art.category = "time_average";
+        avg_art.format = "vtk";
+        avg_art.relative_path = avg_path;
+        avg_art.step = completed_steps;
+        avg_art.time_s = static_cast<double>(completed_steps) * deck.resolved_dt;
+        avg_art.dimensions = {stitched.nx, stitched.ny, stitched.nz};
+        avg_art.origin = {origin_f.x, origin_f.y, origin_f.z};
+        avg_art.spacing = stitched.dx_si;
+        avg_art.quantities = avg_manifest_quantities(deck);
+        manifest.record(std::move(avg_art));
     }
 
-    write_probe_csvs(output_dir, deck.output_prefix, probes);
+    write_probe_csvs(output_dir, deck.output_prefix, probes, &manifest, completed_steps,
+                     static_cast<double>(completed_steps) * deck.resolved_dt);
     scheduler->finish();
+    controller.emit_stage("output", "finished");
     summary.succeeded = true;
     return true;
 }
 
 } // namespace
 
-bool run_coollbm_case(const CoolLBMDeck& deck, RunSummary& summary) {
+bool run_coollbm_case(const CoolLBMDeck& deck,
+                      RunSummary& summary,
+                      const RunControlOptions& control) {
     summary = RunSummary();
     Clock total_clock;
+    CooperativeController controller(control);
     try {
+        controller.emit_stage("preprocess", "started");
         reset_runtime_field_controls();
         apply_global_solver_features(deck);
 
@@ -974,10 +1203,37 @@ bool run_coollbm_case(const CoolLBMDeck& deck, RunSummary& summary) {
             std::filesystem::create_directories(output_dir);
         }
 
+        OutputManifestBuilder manifest(deck, output_dir);
         const double prep_early = total_clock.stop();
         const bool ok = deck.nesting_enabled
-            ? run_nested_case(deck, geometries, bsummary, output_dir, prep_early, summary)
-            : run_uniform_case(deck, geometries, bsummary, output_dir, prep_early, summary);
+            ? run_nested_case(deck, geometries, bsummary, output_dir, prep_early, controller, manifest, summary)
+            : run_uniform_case(deck, geometries, bsummary, output_dir, prep_early, controller, manifest, summary);
+        if (ok && coollbm::mpi_is_root()) {
+            // Also index any generated particle snapshots in output_dir/particles
+            const std::filesystem::path pdir = output_dir / "particles";
+            std::error_code ec;
+            if (std::filesystem::is_directory(pdir, ec) && !ec) {
+                for (const auto& entry : std::filesystem::directory_iterator(pdir, ec)) {
+                    if (!entry.is_regular_file()) continue;
+                    const std::string ext = entry.path().extension().string();
+                    if (ext == ".vtp" || ext == ".vtk" || ext == ".csv") {
+                        ManifestArtifact pa;
+                        pa.category = "particles";
+                        pa.format = ext.substr(1u);
+                        pa.relative_path = entry.path().string();
+                        pa.step = summary.steps_completed;
+                        pa.time_s = static_cast<double>(summary.steps_completed) * deck.resolved_dt;
+                        manifest.record(std::move(pa));
+                    }
+                }
+            }
+            std::string merr;
+            if (manifest.write(merr)) {
+                summary.manifest_path = (output_dir / "output_manifest.json").string();
+            } else {
+                log_warning("Failed to write output_manifest.json: " + merr);
+            }
+        }
         summary.total_seconds = total_clock.stop();
         return ok;
     } catch (const std::exception& ex) {

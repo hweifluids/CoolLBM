@@ -1,0 +1,85 @@
+#include "app/CrashAndLog.hpp"
+#include "app/Preferences.hpp"
+#include "app/ThemeManager.hpp"
+#include "ui/MainWindow.hpp"
+#include "ui/StartupSplash.hpp"
+
+#include <QApplication>
+#include <QCommandLineParser>
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QSurfaceFormat>
+#include <QTimer>
+
+#include <QVTKOpenGLNativeWidget.h>
+#include <vtkOutputWindow.h>
+
+int main(int argc, char* argv[]) {
+    bool isOffscreen = false;
+    bool selfTest = false;
+    for (int i = 1; i < argc; ++i) {
+        const QString arg = QString::fromLocal8Bit(argv[i]);
+        if (arg == QStringLiteral("--self-test")) selfTest = true;
+        if (arg.contains(QStringLiteral("offscreen"), Qt::CaseInsensitive)) isOffscreen = true;
+    }
+
+    if (isOffscreen) {
+#ifdef Q_OS_WIN
+        if (qEnvironmentVariableIsEmpty("QT_QPA_FONTDIR")) {
+            qputenv("QT_QPA_FONTDIR", QByteArray("C:/Windows/Fonts"));
+        }
+#endif
+    } else {
+        QSurfaceFormat::setDefaultFormat(QVTKOpenGLNativeWidget::defaultFormat());
+    }
+
+    QApplication app(argc, argv);
+    app.setOrganizationName(QStringLiteral("CoolLBM"));
+    app.setApplicationName(QStringLiteral("CoolLBM"));
+    app.setApplicationVersion(QStringLiteral(COOLLBM_GUI_VERSION));
+
+    // Suppress noisy VTK popups in commercial desktop UI
+    vtkOutputWindow::SetGlobalWarningDisplay(0);
+
+    coollbm::gui::CrashAndLog::initialize(QStringLiteral("CoolLBM"));
+    const coollbm::gui::AppPreferences prefs = coollbm::gui::AppPreferences::load();
+    coollbm::gui::ThemeManager::apply(app, prefs.themeMode, prefs.fontDensity);
+
+    coollbm::gui::StartupSplash* splash = nullptr;
+    if (!isOffscreen && !selfTest) {
+        splash = new coollbm::gui::StartupSplash(prefs.themeMode);
+        splash->show();
+        splash->setStatus(QStringLiteral("Loading CoolLBM Simulation Workbench..."), 35);
+    }
+
+    coollbm::gui::MainWindow window(prefs);
+    if (splash) {
+        splash->setStatus(QStringLiteral("Initializing VTK 9.3 & Ecosystem Services..."), 85);
+    }
+
+    if (selfTest) {
+        const int rc = window.runSelfTest();
+        coollbm::gui::CrashAndLog::shutdown();
+        return rc;
+    }
+
+    // Open optional .clbm / .coollbm argument
+    const QStringList args = app.arguments();
+    for (int i = 1; i < args.size(); ++i) {
+        if (!args[i].startsWith('-') && QFileInfo::exists(args[i])) {
+            window.openPath(args[i]);
+            break;
+        }
+    }
+
+    window.show();
+    if (splash) {
+        splash->setStatus(QStringLiteral("Ready"), 100);
+        splash->close();
+        splash->deleteLater();
+    }
+
+    const int rc = app.exec();
+    coollbm::gui::CrashAndLog::shutdown();
+    return rc;
+}

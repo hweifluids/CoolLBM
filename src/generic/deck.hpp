@@ -238,6 +238,13 @@ bool parse_coollbm_deck(const std::filesystem::path& deck_path,
                         CoolLBMDeck& deck,
                         std::string& error);
 
+bool resolve_coollbm_deck(CoolLBMDeck& deck, std::string& error);
+
+std::string format_coollbm_deck_toml(const CoolLBMDeck& deck);
+bool write_coollbm_deck_toml(const CoolLBMDeck& deck,
+                             const std::filesystem::path& path,
+                             std::string& error);
+
 std::string format_coollbm_deck_dump(const CoolLBMDeck& deck);
 bool write_coollbm_deck_dump(const CoolLBMDeck& deck,
                              const std::filesystem::path& path,

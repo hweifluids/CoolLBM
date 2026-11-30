@@ -1,7 +1,11 @@
 #include "generic/deck.hpp"
+#include "generic/manifest_writer.hpp"
+#include "generic/solver_control.hpp"
 #include "generic/toml_parser.hpp"
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -234,6 +238,60 @@ netcdf = true
     require(dump.find("nesting_enabled = true") != std::string::npos &&
             dump.find("particles_enabled = true") != std::string::npos,
             "deck dump missing expected fields");
+
+    // Round-trip TOML serialization parity check
+    const std::string toml_out = coollbm::generic::format_coollbm_deck_toml(deck);
+    coollbm::generic::CoolLBMDeck reparsed;
+    require(coollbm::generic::parse_coollbm_deck_text(toml_out, {}, reparsed, err),
+            "round-trip TOML reparse failed: " + err);
+    require(reparsed.case_name == deck.case_name, "round-trip case_name mismatch");
+    require(reparsed.resolved_grid == deck.resolved_grid, "round-trip grid mismatch");
+    require(reparsed.resolved_steps == deck.resolved_steps, "round-trip steps mismatch");
+    require(reparsed.nesting_enabled == deck.nesting_enabled &&
+            reparsed.particles.enabled == deck.particles.enabled &&
+            reparsed.surface_ibm.enabled == deck.surface_ibm.enabled &&
+            reparsed.sgs.enabled == deck.sgs.enabled &&
+            reparsed.wall_model.enabled == deck.wall_model.enabled,
+            "round-trip feature flags mismatch");
+    require(reparsed.geometries.size() == deck.geometries.size() &&
+            reparsed.probes.size() == deck.probes.size(),
+            "round-trip geometry/probe counts mismatch");
+
+    // Output manifest v2 + cooperative controller command files
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "coollbm_generic_protocol_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    coollbm::generic::OutputManifestBuilder mb(reparsed, tmp);
+    coollbm::generic::ManifestArtifact art;
+    art.category = "instantaneous";
+    art.format = "vtk";
+    art.relative_path = (tmp / "vtk" / "flow_000000200.vtk").string();
+    art.step = 200u;
+    art.time_s = 2.0;
+    art.dimensions = reparsed.resolved_grid;
+    art.spacing = reparsed.resolved_dx;
+    art.quantities.push_back({"velocity", "point", 3u, "m/s"});
+    mb.record(art);
+    require(mb.write(err), "manifest write failed: " + err);
+    require(std::filesystem::is_regular_file(tmp / "output_manifest.json"), "manifest file missing");
+
+    coollbm::generic::RunControlOptions ctl_opt;
+    ctl_opt.control_dir = tmp / "ctl";
+    ctl_opt.emit_telemetry = true;
+    coollbm::generic::CooperativeController ctl(ctl_opt);
+    {
+        std::ofstream f(ctl_opt.control_dir / "snapshot");
+        f << "1";
+    }
+    const auto p1 = ctl.poll_between_steps(10u);
+    require(p1.snapshot_requested && !p1.stop_and_save, "snapshot command not consumed");
+    {
+        std::ofstream f(ctl_opt.control_dir / "stop_save");
+        f << "1";
+    }
+    const auto p2 = ctl.poll_between_steps(11u);
+    require(p2.stop_and_save, "stop_save command not consumed");
+    std::filesystem::remove_all(tmp, ec);
 }
 
 } // namespace

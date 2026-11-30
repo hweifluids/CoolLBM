@@ -25,6 +25,10 @@ option(
     "Build CoolLBM unit, GPU, MPI, and validation test suites"
     ${PROJECT_IS_TOP_LEVEL})
 option(
+    COOLLBM_BUILD_GUI
+    "Build the CoolLBM Qt6/VTK commercial desktop frontend under gui/"
+    OFF)
+option(
     COOLLBM_BUILD_PHYSICAL_OUTPUT_BENCHMARKS
     "Build manually-run large physical-output format benchmarks"
     OFF)
@@ -239,6 +243,8 @@ set(COOLLBM_GENERIC_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/src/generic/deck.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/generic/geometry_builder.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/generic/boundary_builder.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/generic/solver_control.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/generic/manifest_writer.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/generic/runner.cpp")
 
 add_library(coollbm_generic STATIC ${COOLLBM_GENERIC_SOURCES})
@@ -348,6 +354,11 @@ if(BUILD_TESTING AND COOLLBM_BUILD_TESTS)
         COMMAND $<TARGET_FILE:CoolLBM> --validate
                 "${CMAKE_CURRENT_LIST_DIR}/examples/lid_driven_cavity_3d.coollbm")
     set_tests_properties(CoolLBM.GenericCliValidate PROPERTIES LABELS "generic;cli")
+
+    add_test(
+        NAME CoolLBM.GenericCliSolverInfo
+        COMMAND $<TARGET_FILE:CoolLBM> --solver-info)
+    set_tests_properties(CoolLBM.GenericCliSolverInfo PROPERTIES LABELS "generic;cli")
 
     # --- Core CUDA Source Embedding ---
     add_executable(CoolLBM-cuda-source-embedding-test
@@ -741,4 +752,8 @@ if(BUILD_TESTING AND COOLLBM_BUILD_TESTS)
         set_tests_properties(CoolLBM.MPIRuntime CoolLBM.MPIAutoDetectRuntime PROPERTIES
             TIMEOUT 120 PROCESSORS 2 LABELS "mpi;concurrency")
     endif()
+endif()
+
+if(COOLLBM_BUILD_GUI)
+    add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/gui")
 endif()

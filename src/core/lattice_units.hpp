@@ -41,7 +41,7 @@ public:
 
 	// SI -> lattice
 	float x(const float si_x) const { return si_x/metre; } // length [m]
-	ulong t(const float si_t) const { return to_ulong(si_t/second); } // time [s], rounded to whole steps
+	coollbm::core::ulong t(const float si_t) const { return to_ulong(si_t/second); } // time [s], rounded to whole steps
 	float u(const float si_u) const { return si_u*second/metre; } // velocity [m/s]
 	float nu(const float si_nu) const { return si_nu*second/sq(metre); } // kinematic viscosity [m^2/s]
 	float g(const float si_g) const { return si_g/metre*sq(second); } // acceleration [m/s^2]
@@ -53,7 +53,7 @@ public:
 	// lattice -> SI
 	float si_x(const uint x) const { return (float)x*metre; }
 	float si_x(const float x) const { return x*metre; }
-	float si_t(const ulong t) const { return (float)t*second; }
+	float si_t(const coollbm::core::ulong t) const { return (float)t*second; }
 	float si_u(const float u) const { return u*metre/second; }
 	float si_rho(const float rho) const { return rho*kilogram/cb(metre); }
 	float si_nu(const float nu) const { return nu*sq(metre)/second; }

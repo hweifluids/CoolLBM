@@ -56,7 +56,9 @@ using uchar = coollbm::core::uchar;
 using ushort = coollbm::core::ushort;
 using uint = coollbm::core::uint;
 using slong = coollbm::core::slong;
+#ifndef COOLLBM_NO_GLOBAL_ULONG
 using ulong = coollbm::core::ulong;
+#endif
 
 using coollbm::core::pi;
 using coollbm::core::pif;

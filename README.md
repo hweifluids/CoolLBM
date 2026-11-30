@@ -15,12 +15,13 @@
 
 ## Architecture
 
-CoolLBM is structured into two CMake layers with zero domain-specific coupling:
+CoolLBM is structured into three CMake layers with zero domain-specific coupling and **zero Python dependencies**:
 
 1. **`coollbm_core` (static library)** — Pure CUDA LBM solver core (`src/core`, `src/gpu`, `src/device`, `src/solver`, `src/surface_ibm*`, `src/particle_advection*`, `src/nested_*`, `src/physical_output*`, `src/vk_inlet*`, `src/vtk_output*`, `src/coollbm_mpi*`).
-2. **`CoolLBM` (`bin/CoolLBM.exe` / `bin/CoolLBM`)** — Standalone general-purpose LBM executable consuming the zero-dependency TOML-based `.coollbm` deck protocol (`src/generic/`).
+2. **`CoolLBM` (`bin/CoolLBM.exe` / `bin/CoolLBM`)** — Standalone general-purpose LBM executable consuming the zero-dependency TOML-based `.coollbm` deck protocol (`src/generic/`), featuring `--solver-info`, cooperative IPC (`--control-dir` pause/resume/snapshot/stop-save), live JSON telemetry (`--telemetry`), and atomic `output_manifest.json` v2 indexing.
+3. **`CoolLBM Desktop` (`gui/bin/CoolLBM.exe`, optional via `-DCOOLLBM_BUILD_GUI=ON`)** — Native C++20 / Qt6 / VTK 9.3 commercial desktop workbench featuring a STAR-CCM+-style Simulation Tree and contextual Property Inspector, frameless chrome with 9 themes (Siemens STAR-CCM+ default + 8 StreamCenter+ themes), live 3D geometry preview and derived post-processing filters (Slice + 3D plane widget, Clip, BoxCrop, Isosurface, Streamlines, Vector Glyphs, Surface LIC, GPU Volume, Particle Cloud, optional Intel OSPRay + OIDN path tracing), live 2D monitor plots, CSV data tables, ZIP64 `.clbm` project archives, journaled run transactions, StreamCenter+ plugin ecosystem auto-discovery, A/B SHA-256 + Authenticode updater, and Slurm/PBS/MPI HPC cluster export.
 
-Downstream domain-specific solvers (such as [LatticeUrbanWind](https://github.com/hweifluids/LatticeUrbanWind)) include CoolLBM as a Git submodule and link directly against `coollbm_core` via CMake `add_subdirectory`.
+Downstream domain-specific solvers (such as [LatticeUrbanWind](https://github.com/hweifluids/LatticeUrbanWind)) include CoolLBM as a Git submodule and link directly against `coollbm_core` via CMake `add_subdirectory` (with `COOLLBM_BUILD_GUI=OFF` by default so headless/HPC builds remain zero-Qt/zero-VTK).
 
 ## Requirements
 
@@ -35,25 +36,37 @@ Downstream domain-specific solvers (such as [LatticeUrbanWind](https://github.co
 ```powershell
 # Windows (MSVC + CUDA 12/13 + optional MS-MPI & HDF5/VTKHDF)
 .\build.ps1
+
+# Windows Desktop Workbench (C++20 + Qt6 + VTK 9.3 + optional OSPRay/OIDN + ZLIB)
+.\gui\build_gui.ps1
 ```
 
 ```bash
-# Linux / HPC
+# Linux / HPC (headless solver only)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCOOLLBM_ENABLE_MPI=ON
 cmake --build build --parallel
+
+# Linux Desktop Workbench
+./gui/build_gui.sh
 ```
 
 ## Quick Start
 
 ```bash
+# Query solver identity and compiled capabilities (CUDA, MPI, VTKHDF)
+./bin/CoolLBM --solver-info
+
 # Validate a deck without allocating GPU memory
 ./bin/CoolLBM --validate examples/lid_driven_cavity_3d.coollbm
 
-# Run a 3D lid-driven cavity benchmark
-./bin/CoolLBM examples/lid_driven_cavity_3d.coollbm
+# Run a 3D lid-driven cavity benchmark with live telemetry & cooperative control
+./bin/CoolLBM examples/lid_driven_cavity_3d.coollbm --progress=json --telemetry
 
 # Run a vertically nested cylinder case with SurfaceIBM and GPU particles
 ./bin/CoolLBM examples/cylinder_nested_ibm_particles.coollbm
+
+# Launch CoolLBM Desktop Workbench
+./gui/bin/CoolLBM
 ```
 
 ## Testing

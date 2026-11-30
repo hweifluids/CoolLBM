@@ -36,7 +36,7 @@ struct VkInletSettings {
     float sigma_si = 0.0f;
     float L_si = 100.0f;
     int nmodes = k_vk_nmodes_default;
-    ulong seed = 100ull;
+    coollbm::core::ulong seed = 100ull;
     int update_stride = 1;
     VkInletUcMode uc_mode = VkInletUcMode::NORM_MEAN;
     bool same_realization_all_faces = true;
@@ -52,7 +52,7 @@ struct VkInletRuntimeConfig {
     float sigma_lbm = 0.0f;
     float L_lbm = 100.0f;
     int nmodes = k_vk_nmodes_default;
-    ulong seed = 100ull;
+    coollbm::core::ulong seed = 100ull;
     int update_stride = 1;
     VkInletUcMode uc_mode = VkInletUcMode::NORM_MEAN;
     bool same_realization_all_faces = true;

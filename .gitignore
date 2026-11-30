@@ -2,6 +2,9 @@
 /build/
 /build-*/
 /bin/
+/gui/build/
+/gui/build-*/
+/gui/bin/
 /test-output/
 /*.out
 /*.err

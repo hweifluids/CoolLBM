@@ -31,6 +31,28 @@ void print_banner() {
     coollbm::app::print_banner();
 }
 
+std::string solver_info_text() {
+    std::string info;
+    info += "coollbm_solver_identity=1\n";
+    info += "streamcenterplus_solver_identity=1\n";
+    info += "product=CoolLBM\n";
+    info += "type=structuredmesh\n";
+    info += "solver=CoolLBM\n";
+    info += "version=4.0.0\n";
+    info += "date=2026-11-30\n";
+    info += "cpu=0\n";
+    info += "cuda=1\n";
+    info += std::string("mpi=") + (coollbm::mpi_is_compiled() ? "1\n" : "0\n");
+#if COOLLBM_HAS_VTKHDF
+    info += "vtkhdf=1\n";
+#else
+    info += "vtkhdf=0\n";
+#endif
+    info += "deck_format=toml(.coollbm)\n";
+    info += "mesh_features=d3q19,d3q27,thermal_d3q7,thermal_d3q19,fp16c,fp16s,fp32,sgs_les,wall_model,surface_ibm,vertical_nesting,gpu_particles,ipc_control,manifest_v2\n";
+    return info;
+}
+
 std::string usage_text() {
     return
         "|----------------------------------------------------------------------------|\n"
@@ -43,19 +65,25 @@ std::string usage_text() {
         "|                     CoolLBM Version 4.0.0 - General LBM                    |\n"
         "|----------------------------------------------------------------------------|\n"
         "Usage: CoolLBM [options] <case.coollbm>\n"
-        "  --validate, --parse-only  parse and validate the .coollbm deck without running the GPU\n"
-        "  --dump-config <file>      write resolved configuration summary to <file> and exit\n"
-        "  --progress=line|json|off  console progress mode (default: line; also COOLLBM_PROGRESS)\n"
-        "  --progress-json           same as --progress=json\n"
-        "  --version                 print CoolLBM version and exit\n"
-        "  --help, -h                show this help text\n";
+        "  --validate, --parse-only    parse and validate the .coollbm deck without running the GPU\n"
+        "  --dump-config <file>        write resolved configuration summary to <file> and exit\n"
+        "  --progress=line|json|off    console progress mode (default: line; also COOLLBM_PROGRESS)\n"
+        "  --progress-json             same as --progress=json\n"
+        "  --control-dir <dir>         cooperative IPC control directory (pause/resume/snapshot/stop_save)\n"
+        "  --telemetry                 emit live [[COOLLBM_TELEMETRY]] JSON monitor records\n"
+        "  --telemetry-interval=<ms>   telemetry emit interval in milliseconds (default: 500)\n"
+        "  --solver-info               print machine-readable solver identity and capabilities\n"
+        "  --version                   print CoolLBM version and exit\n"
+        "  --help, -h                  show this help text\n";
 }
 
 struct CliOptions {
     bool help = false;
     bool version = false;
+    bool solver_info = false;
     bool validate_only = false;
     std::string dump_config;
+    coollbm::generic::RunControlOptions control;
     coollbm::app::ProgressOutput progress = coollbm::app::ProgressOutput::automatic;
     std::string deck_path;
     std::string error;
@@ -65,16 +93,22 @@ CliOptions parse_cli(int argc, char* argv[]) {
     CliOptions opt;
     const std::string prog_prefix = "--progress=";
     const std::string dump_prefix = "--dump-config=";
+    const std::string ctrl_prefix = "--control-dir=";
+    const std::string tel_prefix = "--telemetry-interval=";
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
             opt.help = true;
         } else if (arg == "--version") {
             opt.version = true;
+        } else if (arg == "--solver-info") {
+            opt.solver_info = true;
         } else if (arg == "--validate" || arg == "--parse-only") {
             opt.validate_only = true;
         } else if (arg == "--progress-json") {
             opt.progress = coollbm::app::ProgressOutput::json;
+        } else if (arg == "--telemetry") {
+            opt.control.emit_telemetry = true;
         } else if (arg.compare(0u, prog_prefix.size(), prog_prefix) == 0) {
             const std::string val = arg.substr(prog_prefix.size());
             if (!coollbm::app::parse_progress_output(val, opt.progress)) {
@@ -93,6 +127,26 @@ CliOptions parse_cli(int argc, char* argv[]) {
                 return opt;
             }
             opt.dump_config = argv[++i];
+        } else if (arg.compare(0u, ctrl_prefix.size(), ctrl_prefix) == 0) {
+            opt.control.control_dir = arg.substr(ctrl_prefix.size());
+            if (opt.control.control_dir.empty()) {
+                opt.error = "--control-dir requires a directory path";
+                return opt;
+            }
+        } else if (arg == "--control-dir") {
+            if (i + 1 >= argc) {
+                opt.error = "--control-dir requires a directory path";
+                return opt;
+            }
+            opt.control.control_dir = argv[++i];
+        } else if (arg.compare(0u, tel_prefix.size(), tel_prefix) == 0) {
+            try {
+                opt.control.telemetry_interval_ms = std::stoull(arg.substr(tel_prefix.size()));
+                opt.control.emit_telemetry = true;
+            } catch (...) {
+                opt.error = "invalid --telemetry-interval value";
+                return opt;
+            }
         } else if (!arg.empty() && arg[0] == '-') {
             opt.error = "unknown option '" + arg + "'";
             return opt;
@@ -124,6 +178,10 @@ int main(int argc, char* argv[]) {
     }
     if (opt.version) {
         if (coollbm::mpi_is_root()) std::cout << "CoolLBM 4.0.0\n";
+        return 0;
+    }
+    if (opt.solver_info) {
+        if (coollbm::mpi_is_root()) std::cout << solver_info_text();
         return 0;
     }
     if (opt.deck_path.empty()) {
@@ -194,7 +252,7 @@ int main(int argc, char* argv[]) {
     bool ok = false;
 
     std::thread worker([&]() {
-        ok = coollbm::generic::run_coollbm_case(deck, summary);
+        ok = coollbm::generic::run_coollbm_case(deck, summary, opt.control);
         if (coollbm::mpi_is_distributed()) coollbm::mpi_barrier();
         {
             std::lock_guard<std::mutex> lock(mu);
