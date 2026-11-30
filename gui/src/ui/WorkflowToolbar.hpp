@@ -2,13 +2,16 @@
 
 #include "app/ThemeManager.hpp"
 
-#include <QAction>
 #include <QComboBox>
-#include <QToolBar>
+#include <QMenu>
+#include <QToolButton>
+#include <QWidget>
 
 namespace coollbm::gui {
 
-class WorkflowToolbar : public QToolBar {
+// Single-row StreamCenter+-style industrial workflow bar with 3-dot separators
+// and hairline technical CAD glyphs (zero forced slice/post-processing clutter).
+class WorkflowToolbar : public QWidget {
     Q_OBJECT
 
 public:
@@ -19,6 +22,8 @@ public:
     void setUndoRedoState(bool canUndo, bool canRedo);
     void setFrameList(const QStringList& labels, int currentIndex);
     void setAnimationPlaying(bool playing);
+    void setLeftPanelCollapsed(bool collapsed);
+    void setConsoleVisible(bool visible);
 
 signals:
     void newProjectRequested();
@@ -40,40 +45,43 @@ signals:
     void lastFrameRequested();
     void frameIndexSelected(int index);
 
-    void cameraViewRequested(const QString& viewKey);
-    void quickAddDerivedPartRequested(const QString& kindName);
     void screenshotRequested();
+    void exportAnimationRequested();
+    void cameraViewRequested(const QString& viewKey);
+    void resetCameraRequested();
+    void newSceneRequested(const QString& kind); // "Geometry", "Scalar", "Vector", "Empty"
     void toggleLeftPaneRequested();
     void toggleConsoleRequested();
 
 private:
-    QAction* actNew_ = nullptr;
-    QAction* actOpen_ = nullptr;
-    QAction* actSave_ = nullptr;
-    QAction* actUndo_ = nullptr;
-    QAction* actRedo_ = nullptr;
+    QToolButton* makeBtn(const QString& tip, bool checkable = false);
 
-    QAction* actValidate_ = nullptr;
-    QAction* actRun_ = nullptr;
-    QAction* actPause_ = nullptr;
-    QAction* actSnapshot_ = nullptr;
-    QAction* actStop_ = nullptr;
+    QToolButton* btnNew_ = nullptr;
+    QToolButton* btnOpen_ = nullptr;
+    QToolButton* btnSave_ = nullptr;
+    QToolButton* btnUndo_ = nullptr;
+    QToolButton* btnRedo_ = nullptr;
 
-    QAction* actFirst_ = nullptr;
-    QAction* actPrev_ = nullptr;
-    QAction* actPlay_ = nullptr;
-    QAction* actNext_ = nullptr;
-    QAction* actLast_ = nullptr;
+    QToolButton* btnValidate_ = nullptr;
+    QToolButton* btnRun_ = nullptr;
+    QToolButton* btnPause_ = nullptr;
+    QToolButton* btnSnapshot_ = nullptr;
+    QToolButton* btnStop_ = nullptr;
+
+    QToolButton* btnFirst_ = nullptr;
+    QToolButton* btnPrev_ = nullptr;
+    QToolButton* btnPlay_ = nullptr;
+    QToolButton* btnNext_ = nullptr;
+    QToolButton* btnLast_ = nullptr;
     QComboBox* frameCombo_ = nullptr;
 
-    QComboBox* cameraCombo_ = nullptr;
-    QAction* actSlice_ = nullptr;
-    QAction* actIso_ = nullptr;
-    QAction* actStreamline_ = nullptr;
-    QAction* actGlyph_ = nullptr;
-    QAction* actScreenshot_ = nullptr;
-    QAction* actToggleLeft_ = nullptr;
-    QAction* actToggleConsole_ = nullptr;
+    QToolButton* btnScreenshot_ = nullptr;
+    QToolButton* btnVideo_ = nullptr;
+    QToolButton* btnCamera_ = nullptr;
+    QToolButton* btnNewScene_ = nullptr;
+
+    QToolButton* btnToggleLeft_ = nullptr;
+    QToolButton* btnToggleConsole_ = nullptr;
 
     bool paused_ = false;
     bool playing_ = false;

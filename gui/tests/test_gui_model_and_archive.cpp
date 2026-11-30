@@ -9,6 +9,7 @@
 #include "runner/SolverController.hpp"
 #include "runner/UpdateManager.hpp"
 #include "viz/ColorMapCatalog.hpp"
+#include "viz/VtkSceneWidget.hpp"
 
 #include <QApplication>
 #include <QDir>
@@ -17,6 +18,11 @@
 #include <QJsonObject>
 #include <QTemporaryDir>
 #include <QUndoStack>
+
+#include <vtkFloatArray.h>
+#include <vtkImageData.h>
+#include <vtkNew.h>
+#include <vtkPointData.h>
 
 #include <iostream>
 
@@ -50,8 +56,9 @@ int main(int argc, char* argv[]) {
         expect(qss.contains(QStringLiteral("QTreeWidget")), "Theme stylesheet contains tree styling");
     }
 
-    // 2. All 5 templates, diagnostics, JSON round-trip, and TOML parity
+    // 2. EmptySimulation + 5 templates, ZERO forced derived parts, Scene/Displayer v2 JSON round-trip
     const QVector<CaseTemplateKind> templates = {
+        CaseTemplateKind::EmptySimulation,
         CaseTemplateKind::LidDrivenCavity3D,
         CaseTemplateKind::CylinderWakeNestedIbmParticles,
         CaseTemplateKind::TurbulentChannelWallModel,
@@ -59,18 +66,64 @@ int main(int argc, char* argv[]) {
         CaseTemplateKind::BluffBodyAerodynamics
     };
     for (CaseTemplateKind k : templates) {
-        const SimulationModel m = SimulationModel::createTemplate(k);
+        SimulationModel m = SimulationModel::createTemplate(k);
+        expect(m.derivedParts.isEmpty(), "Template creates zero forced derived parts");
+        expect(m.scenes.size() == 1, "Template creates clean Geometry Scene 1");
+        expect(m.scenes.first().displayers.size() == 2, "Geometry Scene 1 has Outline + Geometry displayers");
         const SimulationDiagnostics d = m.computeDiagnostics();
         expect(d.valid, "Template diagnostics valid");
         expect(d.baseCells > 0u, "Template baseCells > 0");
         expect(d.estimatedVramMiBPerGpu > 0.0, "Template VRAM estimate > 0");
 
+        // Add user-defined DerivedPart + Scalar Scene and test v2 JSON round-trip
+        DerivedPartSpec plane;
+        plane.id = QStringLiteral("p_test01");
+        plane.name = QStringLiteral("Plane Section 1");
+        plane.kind = DerivedPartKind::PlaneSection;
+        plane.planeOrigin = {0.5, 0.5, 0.5};
+        plane.planeNormal = {0.0, 0.0, 1.0};
+        m.derivedParts.append(plane);
+        m.scenes.append(SceneSpec::createScalarScene(
+            QStringLiteral("Scalar Scene 2"), QStringLiteral("Vorticity"), {QStringLiteral("derived:p_test01")}));
+
         const QJsonObject j = m.toJson();
+        expect(j.value(QStringLiteral("schema")).toString() == QStringLiteral("coollbm.project.v2"), "Project schema v2");
         SimulationModel restored;
         QString err;
-        expect(SimulationModel::fromJson(j, restored, err), "SimulationModel JSON round-trip");
+        expect(SimulationModel::fromJson(j, restored, err), "SimulationModel v2 JSON round-trip");
         expect(restored.deck.case_name == m.deck.case_name, "Restored case_name matches");
-        expect(restored.derivedParts.size() == m.derivedParts.size(), "Restored derivedParts count matches");
+        expect(restored.derivedParts.size() == 1, "Restored derivedParts count matches");
+        expect(restored.scenes.size() == 2, "Restored scenes count matches");
+        expect(restored.scenes[1].displayers.size() == 2, "Restored Scalar Scene displayers match");
+    }
+
+    // 2b. On-the-fly derived field functions (Vorticity, Q-Criterion, Divergence)
+    {
+        vtkNew<vtkImageData> img;
+        img->SetDimensions(6, 6, 6);
+        img->SetSpacing(0.2, 0.2, 0.2);
+        vtkNew<vtkFloatArray> vel;
+        vel->SetName("velocity");
+        vel->SetNumberOfComponents(3);
+        vel->SetNumberOfTuples(6 * 6 * 6);
+        vtkIdType idx = 0;
+        for (int k = 0; k < 6; ++k) {
+            for (int j = 0; j < 6; ++j) {
+                for (int i = 0; i < 6; ++i) {
+                    // Solid-body rotation around Z: u = (-y, x, 0) => vorticity = (0, 0, 2)
+                    vel->SetTuple3(idx++, -0.2 * j, 0.2 * i, 0.0);
+                }
+            }
+        }
+        img->GetPointData()->AddArray(vel);
+        auto aug = VtkSceneWidget::ensureDerivedFields(img, QStringLiteral("Vorticity"));
+        expect(aug != nullptr, "ensureDerivedFields returned valid augmented dataset");
+        auto* vort = aug ? aug->GetPointData()->GetArray("Vorticity") : nullptr;
+        auto* qcrit = aug ? aug->GetPointData()->GetArray("Q-Criterion") : nullptr;
+        auto* div = aug ? aug->GetPointData()->GetArray("Divergence") : nullptr;
+        expect(vort != nullptr && vort->GetNumberOfComponents() == 3, "Computed 3-component Vorticity array");
+        expect(qcrit != nullptr && qcrit->GetNumberOfComponents() == 1, "Computed scalar Q-Criterion array");
+        expect(div != nullptr && div->GetNumberOfComponents() == 1, "Computed scalar Divergence array");
     }
 
     // 3. Undo / Redo command stack

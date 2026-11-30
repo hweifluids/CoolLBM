@@ -14,6 +14,7 @@
 namespace coollbm::gui {
 
 enum class CaseTemplateKind {
+    EmptySimulation,
     LidDrivenCavity3D,
     CylinderWakeNestedIbmParticles,
     TurbulentChannelWallModel,
@@ -21,71 +22,108 @@ enum class CaseTemplateKind {
     BluffBodyAerodynamics
 };
 
+// Pure STAR-CCM+ Derived Part geometry/extraction objects (NO display styling here).
 enum class DerivedPartKind {
-    DomainSurface,
-    Slice,
+    PlaneSection,
     Clip,
-    BoxCrop,
+    BoxThreshold,
     Isosurface,
-    Streamline,
-    VectorGlyph,
-    SurfaceLic,
-    Volume,
-    ParticleCloud
+    StreamlinePart
 };
 
 struct DerivedPartSpec {
     QString id;
     QString name;
-    DerivedPartKind kind = DerivedPartKind::Slice;
-    bool visible = true;
-    bool applied = true;
-    QString fieldName = QStringLiteral("velocity");
-    int component = -1; // -1 = Magnitude, 0=X, 1=Y, 2=Z
-    QString colorMap = QStringLiteral("Cool to Warm");
-    bool autoRange = true;
-    double rangeMin = 0.0;
-    double rangeMax = 1.0;
-    double opacity = 1.0;
-    bool showWireframe = false;
-    bool showEdges = false;
-    bool solidColorMode = false;
-    QColor solidColor = QColor("#8ea8b8");
+    DerivedPartKind kind = DerivedPartKind::PlaneSection;
 
-    // Slice / Clip plane
+    // PlaneSection / Clip
     std::array<double, 3> planeOrigin = {0.0, 0.0, 0.0};
     std::array<double, 3> planeNormal = {0.0, 0.0, 1.0};
-    bool interactiveWidget = false;
+    bool clipInvert = false;
+    bool interactivePlane = false;
 
-    // Box crop
+    // BoxThreshold
     std::array<double, 3> boxMin = {0.0, 0.0, 0.0};
     std::array<double, 3> boxMax = {1.0, 1.0, 1.0};
 
     // Isosurface
+    QString isoField = QStringLiteral("velocity");
+    int isoComponent = -1; // -1 = Magnitude, 0=X, 1=Y, 2=Z
     QVector<double> isoValues;
     bool autoP90Iso = true;
 
-    // Streamlines
+    // StreamlinePart
+    QString vectorField = QStringLiteral("velocity");
     std::array<double, 3> seedStart = {0.0, 0.0, 0.0};
     std::array<double, 3> seedEnd = {0.0, 1.0, 0.0};
     int seedCount = 24;
-    double maxPropagation = 0.0; // 0 = auto domain diagonal
-    double tubeRadius = 0.0;     // 0 = auto dx * 0.15
+    int integrationDirection = 0; // 0=Both, 1=Forward, 2=Backward
+    double maxPropagation = 0.0;  // 0 = auto domain diagonal
 
-    // Vector Glyphs
+    QJsonObject toJson() const;
+    static DerivedPartSpec fromJson(const QJsonObject& obj);
+};
+
+// STAR-CCM+ Displayer types inside a Scene.
+enum class DisplayerKind {
+    Outline,
+    Geometry,
+    Scalar,
+    Vector,
+    Streamline,
+    SurfaceLic,
+    Volume,
+    Particle
+};
+
+enum class SurfaceRepresentation {
+    Surface,
+    Wireframe,
+    SurfaceWithEdges,
+    Points
+};
+
+struct DisplayerSpec {
+    QString id;
+    QString name;
+    DisplayerKind kind = DisplayerKind::Geometry;
+    bool visible = true;
+
+    // Part bindings: "domain_surface", "geometries", "boundaries", "nesting",
+    // "probes", "boundary:west".."boundary:top", "derived:<id>", "particles"
+    QStringList partRefs;
+
+    SurfaceRepresentation representation = SurfaceRepresentation::Surface;
+    QString fieldFunction = QStringLiteral("velocity");
+    int component = -1; // -1 = Magnitude, 0=X, 1=Y, 2=Z
+    QString colorMap = QStringLiteral("Cool to Warm");
+    bool invertColorMap = false;
+    bool autoRange = true;
+    double rangeMin = 0.0;
+    double rangeMax = 1.0;
+    bool bandedContour = false;
+    int contourLevels = 16;
+    double opacity = 1.0;
+    bool solidColorMode = false;
+    QColor solidColor = QColor("#8ea4b4");
+    bool showColorBar = true;
+
+    // Geometry displayer specifics
+    bool colorByBoundaryType = true;
+    bool showNestingPlanes = true;
+    bool showProbes = true;
+
+    // Vector / Streamline / LIC / Volume / Particle specifics
     double glyphScale = 1.0;
-    int glyphStride = 4;
-
-    // Surface LIC
+    int glyphStride = 6;
+    double tubeRadius = 0.0; // 0 = auto
     int licSteps = 20;
     double licStepSize = 1.0;
-
-    // Volume / Particles
     double volumeOpacityScale = 0.25;
     double particlePointSize = 4.0;
 
     QJsonObject toJson() const;
-    static DerivedPartSpec fromJson(const QJsonObject& obj);
+    static DisplayerSpec fromJson(const QJsonObject& obj);
 };
 
 struct CameraPreset {
@@ -102,19 +140,13 @@ struct CameraPreset {
 };
 
 struct SceneVisualSettings {
-    QColor backgroundTop = QColor("#dce6ee");
-    QColor backgroundBottom = QColor("#f7fafc");
+    QColor backgroundTop = QColor("#cfd8e2");
+    QColor backgroundBottom = QColor("#f5f7fa");
     bool useGradientBackground = true;
-    bool showDomainOutline = true;
-    bool showBoundaryBadges = true;
-    bool showNestingPlanes = true;
-    bool showGeometryParts = true;
-    bool showProbes = true;
     bool showOrientationAxes = true;
-    bool showScalarBar = true;
     QString lightingMode = QStringLiteral("Headlight"); // Headlight, SceneLight, Directional
-    double pbrMetallic = 0.08;
-    double pbrRoughness = 0.45;
+    double pbrMetallic = 0.06;
+    double pbrRoughness = 0.48;
     bool osprayEnabled = false;
     int ospraySamples = 8;
     bool osprayDenoiser = true;
@@ -123,13 +155,53 @@ struct SceneVisualSettings {
     static SceneVisualSettings fromJson(const QJsonObject& obj);
 };
 
+struct SceneSpec {
+    QString id;
+    QString name;
+    QVector<DisplayerSpec> displayers;
+    SceneVisualSettings attributes;
+    CameraPreset currentView;
+    bool hasSavedView = false;
+
+    static SceneSpec createGeometryScene(const QString& name = QStringLiteral("Geometry Scene 1"));
+    static SceneSpec createScalarScene(const QString& name = QStringLiteral("Scalar Scene 1"),
+                                       const QString& field = QStringLiteral("velocity"),
+                                       const QStringList& partRefs = {QStringLiteral("domain_surface")});
+    static SceneSpec createVectorScene(const QString& name = QStringLiteral("Vector Scene 1"),
+                                       const QStringList& partRefs = {QStringLiteral("domain_surface")});
+    static SceneSpec createEmptyScene(const QString& name = QStringLiteral("Scene"));
+
+    QJsonObject toJson() const;
+    static SceneSpec fromJson(const QJsonObject& obj);
+};
+
+enum class PlotKind {
+    Residuals,
+    Performance,
+    ProbeMonitor,
+    XYProfile
+};
+
+struct PlotSpec {
+    QString id;
+    QString name;
+    PlotKind kind = PlotKind::Residuals;
+    bool logScaleY = false;
+    QString xAxisTitle;
+    QString yAxisTitle;
+    QString sourceProbeName; // for XYProfile / ProbeMonitor
+
+    QJsonObject toJson() const;
+    static PlotSpec fromJson(const QJsonObject& obj);
+};
+
 struct ParametricRunItem {
     QString id;
     QString name;
     bool enabled = true;
     QString parameterKey = QStringLiteral("physics.kinematic_viscosity");
     QString parameterValue;
-    QString status = QStringLiteral("Pending"); // Pending, Running, Completed, Failed
+    QString status = QStringLiteral("Pending");
     QString resultDir;
 
     QJsonObject toJson() const;
@@ -170,16 +242,24 @@ struct SimulationDiagnostics {
 struct SimulationModel {
     coollbm::generic::CoolLBMDeck deck;
     QVector<DerivedPartSpec> derivedParts;
+    QVector<SceneSpec> scenes;
+    QVector<PlotSpec> plots;
     QVector<CameraPreset> cameraPresets;
-    SceneVisualSettings visual;
     QVector<ParametricRunItem> batchCases;
     QVector<PluginJobSpec> pluginJobs;
     QString activeResultPath;
     QString notes;
 
     static SimulationModel createTemplate(CaseTemplateKind kind);
+    void ensureDefaultScenesAndPlots();
     SimulationDiagnostics computeDiagnostics() const;
-    void syncDefaultDerivedPartsToDomain();
+
+    SceneSpec* findScene(const QString& sceneId);
+    const SceneSpec* findScene(const QString& sceneId) const;
+    DerivedPartSpec* findDerivedPart(const QString& partId);
+    const DerivedPartSpec* findDerivedPart(const QString& partId) const;
+    PlotSpec* findPlot(const QString& plotId);
+    const PlotSpec* findPlot(const QString& plotId) const;
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject& obj, SimulationModel& out, QString& error);
@@ -187,5 +267,11 @@ struct SimulationModel {
 
 QString derivedPartKindName(DerivedPartKind kind);
 DerivedPartKind derivedPartKindFromName(const QString& name);
+QString displayerKindName(DisplayerKind kind);
+DisplayerKind displayerKindFromName(const QString& name);
+QString representationName(SurfaceRepresentation rep);
+SurfaceRepresentation representationFromName(const QString& name);
+QString plotKindName(PlotKind kind);
+PlotKind plotKindFromName(const QString& name);
 
 } // namespace coollbm::gui

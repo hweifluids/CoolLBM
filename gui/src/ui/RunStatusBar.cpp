@@ -4,6 +4,8 @@
 #include <QDir>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QMouseEvent>
+#include <QPainter>
 #include <QProcess>
 #include <QStorageInfo>
 #include <QVBoxLayout>
@@ -20,6 +22,8 @@
 #include <winternl.h>
 #endif
 
+#include <algorithm>
+#include <cmath>
 #include <mutex>
 
 namespace coollbm::gui {
@@ -88,18 +92,12 @@ void sampleWindowsCpu(double& totalPctOut, QVector<double>& perCoreOut) {
         const ULONGLONG idle = static_cast<ULONGLONG>(cur[i].IdleTime.QuadPart);
         const ULONGLONG kernel = static_cast<ULONGLONG>(cur[i].KernelTime.QuadPart);
         const ULONGLONG user = static_cast<ULONGLONG>(cur[i].UserTime.QuadPart);
-
         const ULONGLONG dIdle = (idle >= st.prev[i].idle) ? (idle - st.prev[i].idle) : 0;
         const ULONGLONG dTotal = ((kernel + user) >= (st.prev[i].kernel + st.prev[i].user))
             ? ((kernel + user) - (st.prev[i].kernel + st.prev[i].user))
             : 0;
         st.prev[i] = {idle, kernel, user};
-
-        double pct = 0.0;
-        if (dTotal > 0) {
-            pct = 100.0 * (1.0 - static_cast<double>(dIdle) / static_cast<double>(dTotal));
-            pct = qBound(0.0, pct, 100.0);
-        }
+        double pct = (dTotal > 0) ? qBound(0.0, 100.0 * (1.0 - static_cast<double>(dIdle) / static_cast<double>(dTotal)), 100.0) : 0.0;
         perCoreOut.append(pct);
         sumPct += pct;
     }
@@ -109,10 +107,8 @@ void sampleWindowsCpu(double& totalPctOut, QVector<double>& perCoreOut) {
 
 HardwareSnapshot collectHardwareSnapshot(const QString& workspacePath) {
     HardwareSnapshot snap;
-
 #ifdef Q_OS_WIN
     sampleWindowsCpu(snap.cpuTotalPercent, snap.cpuPerCorePercent);
-
     MEMORYSTATUSEX mem{};
     mem.dwLength = sizeof(mem);
     if (GlobalMemoryStatusEx(&mem)) {
@@ -123,19 +119,14 @@ HardwareSnapshot collectHardwareSnapshot(const QString& workspacePath) {
         snap.ramPercent = static_cast<double>(mem.dwMemoryLoad);
     }
 #endif
-
-    // Query NVIDIA GPU metrics non-blockingly on worker thread
     QProcess nv;
     nv.start(QStringLiteral("nvidia-smi"),
              {QStringLiteral("--query-gpu=utilization.gpu,memory.used,memory.total"),
               QStringLiteral("--format=csv,noheader,nounits")});
     if (nv.waitForStarted(400) && nv.waitForFinished(900) && nv.exitCode() == 0) {
         const QString out = QString::fromUtf8(nv.readAllStandardOutput()).trimmed();
-        const QStringList lines = out.split('\n', Qt::SkipEmptyParts);
-        double peakUtil = 0.0;
-        double usedSum = 0.0;
-        double totalSum = 0.0;
-        for (const QString& line : lines) {
+        double peakUtil = 0.0, usedSum = 0.0, totalSum = 0.0;
+        for (const QString& line : out.split('\n', Qt::SkipEmptyParts)) {
             const QStringList cols = line.split(',');
             if (cols.size() >= 3) {
                 snap.gpuAvailable = true;
@@ -151,7 +142,6 @@ HardwareSnapshot collectHardwareSnapshot(const QString& workspacePath) {
             snap.vramPercent = (totalSum > 0.0) ? qBound(0.0, 100.0 * usedSum / totalSum, 100.0) : 0.0;
         }
     }
-
     const QStorageInfo storage(workspacePath.isEmpty() ? QDir::currentPath() : workspacePath);
     if (storage.isValid() && storage.bytesTotal() > 0) {
         snap.diskFreeGiB = static_cast<double>(storage.bytesAvailable()) / (1024.0 * 1024.0 * 1024.0);
@@ -170,78 +160,203 @@ QString formatEta(double seconds) {
     return QStringLiteral("%1h %2m").arg(m / 60).arg(m % 60);
 }
 
-QColor gaugeSeverityColor(double pct, const ThemeSpec& spec) {
-    if (pct >= 88.0) return QColor("#d83b3b");
-    if (pct >= 72.0) return QColor("#d98218");
-    return spec.text;
+QColor mixColors(const QColor& a, const QColor& b, double w) {
+    w = std::clamp(w, 0.0, 1.0);
+    return QColor(qRound(a.red() * (1.0 - w) + b.red() * w),
+                  qRound(a.green() * (1.0 - w) + b.green() * w),
+                  qRound(a.blue() * (1.0 - w) + b.blue() * w));
 }
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// LeftRunStatusWidget (StreamCenter+ exact bottom-of-left-dock run monitor)
+// ---------------------------------------------------------------------------
+LeftRunStatusWidget::LeftRunStatusWidget(QWidget* parent)
+    : QFrame(parent) {
+    setObjectName(QStringLiteral("left_run_status"));
+    setFrameShape(QFrame::NoFrame);
+    setFixedHeight(38);
+
+    auto* lay = new QVBoxLayout(this);
+    lay->setContentsMargins(6, 4, 6, 4);
+    lay->setSpacing(3);
+
+    auto* topRow = new QHBoxLayout();
+    topRow->setContentsMargins(0, 0, 0, 0);
+    topRow->setSpacing(6);
+    stageLabel_ = new QLabel(QStringLiteral("Idle"), this);
+    stageLabel_->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 11px;"));
+    metricLabel_ = new QLabel(QStringLiteral("Ready"), this);
+    metricLabel_->setObjectName(QStringLiteral("mutedLabel"));
+    metricLabel_->setStyleSheet(QStringLiteral("font-size: 11px;"));
+    metricLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    topRow->addWidget(stageLabel_);
+    topRow->addWidget(metricLabel_, 1);
+    lay->addLayout(topRow);
+
+    progressBar_ = new QProgressBar(this);
+    progressBar_->setRange(0, 100);
+    progressBar_->setValue(0);
+    progressBar_->setTextVisible(false);
+    progressBar_->setFixedHeight(5);
+    lay->addWidget(progressBar_);
+
+    applyTheme(ThemeMode::Siemens);
+}
+
+void LeftRunStatusWidget::applyTheme(ThemeMode mode) {
+    themeMode_ = mode;
+    const ThemeSpec s = ThemeManager::spec(mode);
+    const QColor border = ThemeManager::panelBorder(s);
+    setStyleSheet(QStringLiteral(
+        "QFrame#left_run_status { background: %1; border: 1px solid %2; }"
+        "QProgressBar { background: %3; border: none; border-radius: 2px; }"
+        "QProgressBar::chunk { background: %4; border-radius: 2px; }")
+                      .arg(s.base.name(), border.name(), s.window.name(), s.progressChunk.name()));
+}
+
+void LeftRunStatusWidget::resetStages() {
+    stageLabel_->setText(QStringLiteral("Idle"));
+    metricLabel_->setText(QStringLiteral("Ready"));
+    progressBar_->setValue(0);
+}
+
+void LeftRunStatusWidget::updateStage(const QString& stage, const QString& state) {
+    stageLabel_->setText(QStringLiteral("%1 (%2)").arg(stage, state));
+}
+
+void LeftRunStatusWidget::updateProgress(const SolverProgressInfo& info) {
+    progressBar_->setValue(qBound(0, qRound(info.percent), 100));
+}
+
+void LeftRunStatusWidget::updateTelemetry(const LiveTelemetry& sample) {
+    stageLabel_->setText(QStringLiteral("Step %1 / %2")
+                             .arg(static_cast<qulonglong>(sample.step))
+                             .arg(static_cast<qulonglong>(sample.totalSteps)));
+    metricLabel_->setText(QStringLiteral("%1 MLUPS | ETA %2")
+                              .arg(sample.mlups, 0, 'f', 1)
+                              .arg(formatEta(sample.etaS)));
+}
+
+void LeftRunStatusWidget::setSummaryText(const QString& text) {
+    metricLabel_->setText(text);
+}
+
+// ---------------------------------------------------------------------------
+// StreamCenter+ exact 40x7 px horizontal hardware gauge bar
+// ---------------------------------------------------------------------------
+class RunStatusBar::MiniGaugeBar final : public QWidget {
+public:
+    MiniGaugeBar(QString label, int index, bool clickable, QWidget* parent)
+        : QWidget(parent)
+        , label_(std::move(label))
+        , index_(index)
+        , clickable_(clickable) {
+        setFixedSize(44, 14);
+        if (clickable_) setCursor(Qt::PointingHandCursor);
+    }
+
+    void setValue(double percent, bool available, const QString& tooltip) {
+        percent_ = std::clamp(percent, 0.0, 100.0);
+        available_ = available;
+        setToolTip(tooltip);
+        update();
+    }
+
+    void setTheme(ThemeMode mode) {
+        mode_ = mode;
+        update();
+    }
+
+    std::function<void()> onClicked;
+
+protected:
+    void mousePressEvent(QMouseEvent* event) override {
+        if (clickable_ && event->button() == Qt::LeftButton && onClicked) {
+            onClicked();
+            event->accept();
+            return;
+        }
+        QWidget::mousePressEvent(event);
+    }
+
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, false);
+        const ThemeSpec s = ThemeManager::spec(mode_);
+        const bool dark = s.window.lightnessF() < 0.5;
+        const QColor track = mixColors(s.base, s.windowText, dark ? 0.28 : 0.12);
+        QColor border = mixColors(track, s.windowText, dark ? 0.40 : 0.26);
+        border.setAlpha(200);
+
+        float h = 0.53f, sat = 0.65f, val = 0.60f, a = 1.0f;
+        s.highlight.getHsvF(&h, &sat, &val, &a);
+        if (h < 0.0f) h = 0.53f;
+        const qreal steppedH = std::fmod(h + 0.055 * index_, 1.0);
+        const qreal steppedS = std::clamp(std::max<qreal>(sat, 0.45) - 0.025 * index_, 0.35, 0.85);
+        const qreal steppedV = dark ? std::clamp(0.76 - 0.02 * index_, 0.55, 0.90)
+                                    : std::clamp(0.56 - 0.02 * index_, 0.35, 0.68);
+        QColor fill = QColor::fromHsvF(steppedH, steppedS, steppedV);
+        if (percent_ >= 90.0) fill = QColor("#c43d3d");
+
+        const QRect barRect(2, 3, width() - 4, 7);
+        p.fillRect(barRect, track);
+        if (available_ && percent_ > 0.5) {
+            const int fillW = std::max(1, qRound(barRect.width() * (percent_ / 100.0)));
+            p.fillRect(QRect(barRect.left(), barRect.top(), fillW, barRect.height()), fill);
+        }
+        p.setPen(border);
+        p.drawRect(barRect);
+    }
+
+private:
+    QString label_;
+    int index_ = 0;
+    bool clickable_ = false;
+    double percent_ = 0.0;
+    bool available_ = true;
+    ThemeMode mode_ = ThemeMode::Siemens;
+};
+
+// ---------------------------------------------------------------------------
+// RunStatusBar (Slim 20px industrial bottom bar)
+// ---------------------------------------------------------------------------
 RunStatusBar::RunStatusBar(QWidget* parent)
     : QStatusBar(parent)
     , pollTimer_(new QTimer(this))
     , hwWatcher_(new QFutureWatcher<HardwareSnapshot>(this)) {
-    setSizeGripEnabled(true);
-    setMinimumHeight(28);
+    setSizeGripEnabled(false);
 
-    auto* leftHost = new QWidget(this);
-    auto* leftLay = new QHBoxLayout(leftHost);
-    leftLay->setContentsMargins(6, 0, 6, 0);
-    leftLay->setSpacing(6);
+    messageLabel_ = new QLabel(QStringLiteral("Ready"), this);
+    messageLabel_->setStyleSheet(QStringLiteral("font-size: 11px; padding-left: 6px;"));
+    addWidget(messageLabel_, 1);
 
-    auto makeStage = [&](const QString& label, QLabel*& dotOut) {
-        dotOut = new QLabel(leftHost);
-        dotOut->setFixedSize(9, 9);
-        auto* txt = new QLabel(label, leftHost);
-        txt->setStyleSheet(QStringLiteral("font-size: 11px;"));
-        leftLay->addWidget(dotOut);
-        leftLay->addWidget(txt);
+    auto* perfHost = new QWidget(this);
+    auto* lay = new QHBoxLayout(perfHost);
+    lay->setContentsMargins(0, 0, 8, 0);
+    lay->setSpacing(4);
+
+    auto addGauge = [&](const QString& lbl, int idx, bool clickable) -> MiniGaugeBar* {
+        auto* tag = new QLabel(lbl, perfHost);
+        tag->setStyleSheet(QStringLiteral("font-size: 10px; padding-left: 4px;"));
+        auto* bar = new MiniGaugeBar(lbl, idx, clickable, perfHost);
+        lay->addWidget(tag);
+        lay->addWidget(bar);
+        return bar;
     };
 
-    makeStage(QStringLiteral("Preprocess"), dotPre_);
-    makeStage(QStringLiteral("Solve"), dotSolve_);
-    makeStage(QStringLiteral("Output"), dotOutput_);
-    makeStage(QStringLiteral("Commit"), dotCommit_);
+    cpuBar_ = addGauge(QStringLiteral("CPU"), 0, true);
+    cpuBar_->onClicked = [this]() { showCpuCorePopup(); };
+    ramBar_ = addGauge(QStringLiteral("RAM"), 1, false);
+    gpuBar_ = addGauge(QStringLiteral("GPU"), 2, false);
+    vramBar_ = addGauge(QStringLiteral("VRAM"), 3, false);
+    diskBar_ = addGauge(QStringLiteral("Disk"), 4, false);
+    addPermanentWidget(perfHost, 0);
 
-    progressBar_ = new QProgressBar(leftHost);
-    progressBar_->setFixedSize(118, 12);
-    progressBar_->setRange(0, 100);
-    progressBar_->setValue(0);
-    progressBar_->setTextVisible(false);
-    leftLay->addWidget(progressBar_);
-
-    telemetryLabel_ = new QLabel(QStringLiteral("Ready"), leftHost);
-    telemetryLabel_->setStyleSheet(QStringLiteral("font-size: 11px; padding-left: 4px;"));
-    leftLay->addWidget(telemetryLabel_);
-    addWidget(leftHost, 1);
-
-    auto* rightHost = new QWidget(this);
-    auto* rightLay = new QHBoxLayout(rightHost);
-    rightLay->setContentsMargins(4, 0, 8, 0);
-    rightLay->setSpacing(8);
-
-    cpuGauge_ = new QPushButton(QStringLiteral("CPU --%"), rightHost);
-    cpuGauge_->setFlat(true);
-    cpuGauge_->setCursor(Qt::PointingHandCursor);
-    cpuGauge_->setToolTip(QStringLiteral("Click to inspect per-logical-core CPU utilization"));
-    ramGauge_ = new QLabel(QStringLiteral("RAM --%"), rightHost);
-    gpuGauge_ = new QLabel(QStringLiteral("GPU --%"), rightHost);
-    vramGauge_ = new QLabel(QStringLiteral("VRAM --%"), rightHost);
-    diskGauge_ = new QLabel(QStringLiteral("Disk --%"), rightHost);
-
-    rightLay->addWidget(cpuGauge_);
-    rightLay->addWidget(ramGauge_);
-    rightLay->addWidget(gpuGauge_);
-    rightLay->addWidget(vramGauge_);
-    rightLay->addWidget(diskGauge_);
-    addPermanentWidget(rightHost);
-
-    connect(cpuGauge_, &QPushButton::clicked, this, &RunStatusBar::showCpuCorePopup);
     connect(hwWatcher_, &QFutureWatcher<HardwareSnapshot>::finished, this, &RunStatusBar::onHardwareSampleReady);
     connect(pollTimer_, &QTimer::timeout, this, &RunStatusBar::pollHardwareAsync);
 
-    resetStages();
     applyTheme(ThemeMode::Siemens);
     pollTimer_->start(2000);
     QTimer::singleShot(300, this, &RunStatusBar::pollHardwareAsync);
@@ -249,9 +364,7 @@ RunStatusBar::RunStatusBar(QWidget* parent)
 
 RunStatusBar::~RunStatusBar() {
     pollTimer_->stop();
-    if (hwWatcher_->isRunning()) {
-        hwWatcher_->waitForFinished();
-    }
+    if (hwWatcher_->isRunning()) hwWatcher_->waitForFinished();
 }
 
 void RunStatusBar::setRefreshIntervalMs(int ms) {
@@ -262,58 +375,15 @@ void RunStatusBar::setWorkspacePath(const QString& path) {
     workspacePath_ = path;
 }
 
-QString RunStatusBar::stageDotStyle(const QString& state, const ThemeSpec& spec) {
-    QColor col = spec.muted;
-    if (state == QStringLiteral("running")) col = spec.highlight;
-    else if (state == QStringLiteral("done")) col = QColor("#1f9d63");
-    else if (state == QStringLiteral("failed")) col = QColor("#d83b3b");
-    else if (state == QStringLiteral("paused")) col = QColor("#d98218");
-    return QStringLiteral("background-color: %1; border-radius: 4px;").arg(col.name());
+void RunStatusBar::setStatusSummary(const QString& text) {
+    messageLabel_->setText(text);
 }
 
 void RunStatusBar::applyTheme(ThemeMode mode) {
     themeMode_ = mode;
-    const ThemeSpec spec = ThemeManager::spec(mode);
-    dotPre_->setStyleSheet(stageDotStyle(statePre_, spec));
-    dotSolve_->setStyleSheet(stageDotStyle(stateSolve_, spec));
-    dotOutput_->setStyleSheet(stageDotStyle(stateOutput_, spec));
-    dotCommit_->setStyleSheet(stageDotStyle(stateCommit_, spec));
-    refreshGaugeStyles();
-}
-
-void RunStatusBar::resetStages() {
-    statePre_ = stateSolve_ = stateOutput_ = stateCommit_ = QStringLiteral("idle");
-    progressBar_->setValue(0);
-    telemetryLabel_->setText(QStringLiteral("Ready"));
-    applyTheme(themeMode_);
-}
-
-void RunStatusBar::updateStage(const QString& stage, const QString& state) {
-    const QString low = stage.toLower();
-    if (low.contains(QStringLiteral("pre"))) statePre_ = state;
-    else if (low.contains(QStringLiteral("solve"))) stateSolve_ = state;
-    else if (low.contains(QStringLiteral("out")) || low.contains(QStringLiteral("stat"))) stateOutput_ = state;
-    else if (low.contains(QStringLiteral("commit"))) stateCommit_ = state;
-    applyTheme(themeMode_);
-}
-
-void RunStatusBar::updateProgress(const SolverProgressInfo& info) {
-    progressBar_->setValue(qBound(0, qRound(info.percent), 100));
-}
-
-void RunStatusBar::updateTelemetry(const LiveTelemetry& sample) {
-    telemetryLabel_->setText(QStringLiteral("Step %1/%2 | %3 MLUPS | %4 GB/s | Max|u|=%5 | Ma=%6 | ETA %7")
-                                 .arg(static_cast<qulonglong>(sample.step))
-                                 .arg(static_cast<qulonglong>(sample.totalSteps))
-                                 .arg(sample.mlups, 0, 'f', 1)
-                                 .arg(sample.bandwidthGbs, 0, 'f', 1)
-                                 .arg(sample.maxU, 0, 'g', 4)
-                                 .arg(sample.maxMach, 0, 'f', 3)
-                                 .arg(formatEta(sample.etaS)));
-}
-
-void RunStatusBar::setStatusSummary(const QString& text) {
-    telemetryLabel_->setText(text);
+    for (auto* b : {cpuBar_, ramBar_, gpuBar_, vramBar_, diskBar_}) {
+        if (b) b->setTheme(mode);
+    }
 }
 
 void RunStatusBar::pollHardwareAsync() {
@@ -324,70 +394,57 @@ void RunStatusBar::pollHardwareAsync() {
 
 void RunStatusBar::onHardwareSampleReady() {
     lastHw_ = hwWatcher_->result();
-    cpuGauge_->setText(QStringLiteral("CPU %1%").arg(qRound(lastHw_.cpuTotalPercent)));
-    ramGauge_->setText(QStringLiteral("RAM %1% (%2/%3G)")
-                           .arg(qRound(lastHw_.ramPercent))
-                           .arg(lastHw_.ramUsedGiB, 0, 'f', 1)
-                           .arg(lastHw_.ramTotalGiB, 0, 'f', 0));
-    if (lastHw_.gpuAvailable) {
-        gpuGauge_->setText(QStringLiteral("GPU %1%").arg(qRound(lastHw_.gpuUtilPercent)));
-        vramGauge_->setText(QStringLiteral("VRAM %1% (%2/%3G)")
-                                .arg(qRound(lastHw_.vramPercent))
-                                .arg(lastHw_.vramUsedMiB / 1024.0, 0, 'f', 1)
-                                .arg(lastHw_.vramTotalMiB / 1024.0, 0, 'f', 0));
-    } else {
-        gpuGauge_->setText(QStringLiteral("GPU N/A"));
-        vramGauge_->setText(QStringLiteral("VRAM N/A"));
-    }
-    diskGauge_->setText(QStringLiteral("Disk %1% (%2G free)")
-                            .arg(qRound(lastHw_.diskUsedPercent))
-                            .arg(lastHw_.diskFreeGiB, 0, 'f', 0));
-    refreshGaugeStyles();
-}
-
-void RunStatusBar::refreshGaugeStyles() {
-    const ThemeSpec spec = ThemeManager::spec(themeMode_);
-    auto applyCol = [&](QWidget* w, double pct) {
-        w->setStyleSheet(QStringLiteral("font-size: 11px; font-weight: 600; color: %1; padding: 0 3px;")
-                             .arg(gaugeSeverityColor(pct, spec).name()));
-    };
-    applyCol(cpuGauge_, lastHw_.cpuTotalPercent);
-    applyCol(ramGauge_, lastHw_.ramPercent);
-    applyCol(gpuGauge_, lastHw_.gpuAvailable ? lastHw_.gpuUtilPercent : 0.0);
-    applyCol(vramGauge_, lastHw_.gpuAvailable ? lastHw_.vramPercent : 0.0);
-    applyCol(diskGauge_, lastHw_.diskUsedPercent);
+    cpuBar_->setValue(lastHw_.cpuTotalPercent, true,
+                      QStringLiteral("CPU: %1% (%2 threads) - click for per-thread grid")
+                          .arg(qRound(lastHw_.cpuTotalPercent)).arg(lastHw_.cpuPerCorePercent.size()));
+    ramBar_->setValue(lastHw_.ramPercent, true,
+                      QStringLiteral("RAM: %1% (%2 / %3 GiB)")
+                          .arg(qRound(lastHw_.ramPercent))
+                          .arg(lastHw_.ramUsedGiB, 0, 'f', 1)
+                          .arg(lastHw_.ramTotalGiB, 0, 'f', 0));
+    gpuBar_->setValue(lastHw_.gpuUtilPercent, lastHw_.gpuAvailable,
+                      lastHw_.gpuAvailable
+                          ? QStringLiteral("Peak GPU Utilization: %1%").arg(qRound(lastHw_.gpuUtilPercent))
+                          : QStringLiteral("GPU: N/A"));
+    vramBar_->setValue(lastHw_.vramPercent, lastHw_.gpuAvailable,
+                       lastHw_.gpuAvailable
+                           ? QStringLiteral("GPU VRAM: %1% (%2 / %3 GiB)")
+                                 .arg(qRound(lastHw_.vramPercent))
+                                 .arg(lastHw_.vramUsedMiB / 1024.0, 0, 'f', 1)
+                                 .arg(lastHw_.vramTotalMiB / 1024.0, 0, 'f', 1)
+                           : QStringLiteral("GPU VRAM: N/A"));
+    diskBar_->setValue(lastHw_.diskUsedPercent, true,
+                       QStringLiteral("Workspace Volume: %1% used (%2 GiB free)")
+                           .arg(qRound(lastHw_.diskUsedPercent))
+                           .arg(lastHw_.diskFreeGiB, 0, 'f', 1));
 }
 
 void RunStatusBar::showCpuCorePopup() {
     QDialog dlg(this, Qt::Popup | Qt::FramelessWindowHint);
-    const ThemeSpec spec = ThemeManager::spec(themeMode_);
-    dlg.setStyleSheet(QStringLiteral("QDialog { background: %1; border: 1px solid %2; border-radius: 6px; }")
-                          .arg(spec.window.name(), ThemeManager::panelBorder(spec).name()));
+    const ThemeSpec s = ThemeManager::spec(themeMode_);
+    dlg.setStyleSheet(QStringLiteral("QDialog { background: %1; border: 1px solid %2; }")
+                          .arg(s.window.name(), ThemeManager::panelBorder(s).name()));
     auto* lay = new QVBoxLayout(&dlg);
-    lay->setContentsMargins(10, 10, 10, 10);
+    lay->setContentsMargins(8, 8, 8, 8);
     lay->setSpacing(6);
-    auto* title = new QLabel(QStringLiteral("Logical CPU Utilization (%1 threads)").arg(lastHw_.cpuPerCorePercent.size()), &dlg);
-    title->setStyleSheet(QStringLiteral("font-weight: 700;"));
+    auto* title = new QLabel(QStringLiteral("CPU Logical Processors (%1)").arg(lastHw_.cpuPerCorePercent.size()), &dlg);
+    title->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 11px;"));
     lay->addWidget(title);
 
     auto* grid = new QGridLayout();
-    grid->setSpacing(4);
-    const int cols = 4;
+    grid->setSpacing(3);
+    const int cols = (lastHw_.cpuPerCorePercent.size() > 16) ? 6 : 4;
     for (int i = 0; i < lastHw_.cpuPerCorePercent.size(); ++i) {
-        const int r = i / cols;
-        const int c = i % cols;
         auto* bar = new QProgressBar(&dlg);
         bar->setRange(0, 100);
         bar->setValue(qRound(lastHw_.cpuPerCorePercent[i]));
-        bar->setFormat(QStringLiteral("C%1: %p%").arg(i));
-        bar->setFixedWidth(92);
-        bar->setFixedHeight(16);
-        grid->addWidget(bar, r, c);
+        bar->setFormat(QStringLiteral("T%1 %p%").arg(i));
+        bar->setFixedSize(76, 14);
+        grid->addWidget(bar, i / cols, i % cols);
     }
     lay->addLayout(grid);
-
-    const QPoint globalPos = cpuGauge_->mapToGlobal(QPoint(0, -dlg.sizeHint().height() - 6));
-    dlg.move(globalPos);
+    const QPoint gp = cpuBar_->mapToGlobal(QPoint(-140, -dlg.sizeHint().height() - 6));
+    dlg.move(gp);
     dlg.exec();
 }
 

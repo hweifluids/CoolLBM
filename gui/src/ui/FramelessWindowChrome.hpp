@@ -2,16 +2,15 @@
 
 #include "app/ThemeManager.hpp"
 
+#include <QFrame>
 #include <QLabel>
 #include <QMenu>
-#include <QPushButton>
 #include <QToolButton>
 #include <QVector>
-#include <QWidget>
 
 namespace coollbm::gui {
 
-class FramelessTitleBar : public QWidget {
+class FramelessTitleBar : public QFrame {
     Q_OBJECT
 
 public:
@@ -38,13 +37,11 @@ protected:
 private:
     QWidget* parentWindow_ = nullptr;
     QLabel* logoIcon_ = nullptr;
-    QLabel* appLabel_ = nullptr;
     QWidget* menuContainer_ = nullptr;
-    QLabel* projectBadge_ = nullptr;
-    QLabel* watermarkLabel_ = nullptr;
-    QPushButton* minBtn_ = nullptr;
-    QPushButton* maxBtn_ = nullptr;
-    QPushButton* closeBtn_ = nullptr;
+    QLabel* titleLabel_ = nullptr;
+    QToolButton* minBtn_ = nullptr;
+    QToolButton* maxBtn_ = nullptr;
+    QToolButton* closeBtn_ = nullptr;
     QVector<QToolButton*> menuButtons_;
     bool maximized_ = false;
     ThemeMode themeMode_ = ThemeMode::Siemens;

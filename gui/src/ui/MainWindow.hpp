@@ -17,6 +17,7 @@
 #include "viz/VtkSceneWidget.hpp"
 
 #include <QFile>
+#include <QHash>
 #include <QLockFile>
 #include <QMainWindow>
 #include <QPlainTextEdit>
@@ -37,7 +38,7 @@ public:
     ~MainWindow() override;
 
     bool openPath(const QString& path);
-    int runSelfTest();
+    int runSelfTest(const QString& screenshotDumpPath = QString());
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -62,9 +63,10 @@ private slots:
 
     void onModelEdited(const SimulationModel& updated,
                        const QString& undoDescription,
-                       bool rebuildPreview,
-                       bool rebuildDerived);
+                       bool rebuildScenes);
     void onNodeSelected(const QString& nodeKey);
+    void onNodeActivated(const QString& nodeKey);
+    void onSelectModels();
     void onApplyRawToml();
     void onRevertRawToml();
 
@@ -79,9 +81,22 @@ private slots:
     void onRemoveGeometry(int index);
     void onAddDerivedPart(const QString& kindName);
     void onRemoveDerivedPart(const QString& partId);
-    void onToggleDerivedPartVisibility(const QString& partId, bool visible);
     void onAddProbe(bool isLine);
     void onRemoveProbe(int index);
+
+    void onNewScene(const QString& kind);
+    void onDeleteScene(const QString& sceneId);
+    void onOpenSceneTab(const QString& sceneId);
+    void onAddDisplayer(const QString& sceneId, const QString& kindName);
+    void onRemoveDisplayer(const QString& sceneId, const QString& displayerId);
+    void onToggleDisplayerVisibility(const QString& sceneId, const QString& displayerId, bool visible);
+
+    void onNewPlot(const QString& kindName);
+    void onDeletePlot(const QString& plotId);
+    void onOpenPlotTab(const QString& plotId);
+    void onOpenToolTab(const QString& toolKey);
+    void onWorkspaceTabCloseRequested(int index);
+
     void onCaptureCameraPreset(const QString& name);
     void onApplyCameraPreset(int index);
     void onDeleteCameraPreset(int index);
@@ -98,9 +113,15 @@ private:
     void setupWorkspaceLayout();
     void wireSignals();
     void applyThemeAndDensity(ThemeMode mode, FontDensity density);
-    void refreshAllViews(bool rebuildPreview, bool rebuildDerived, const QString& preserveNodeKey = QString());
+    void refreshAllViews(bool rebuildScenes, const QString& preserveNodeKey = QString());
+    void renderAllOpenScenes();
+    void closeAllSceneTabs();
+    VtkSceneWidget* activeSceneWidget() const;
+    QString activeSceneId() const;
+    PlotWidget* ensurePlotWidget(const PlotSpec& spec);
     void syncRawTomlView();
     void loadResultsFromDir(const QString& dirPath, bool jumpToLatest = true);
+    void broadcastDatasetsToScenes();
     void appendConsole(const QString& line, bool isError = false);
     void printWelcomeBanner();
     void setDirty(bool dirty);
@@ -128,21 +149,31 @@ private:
     UpdateManager* updateManager_ = nullptr;
     TransientNotification* toast_ = nullptr;
 
+    // Shared dataset holder & hidden background loader (zero duplicate RAM across scenes)
+    VtkSceneWidget* dataLoader_ = nullptr;
+    vtkSmartPointer<vtkDataSet> sharedFieldDataset_;
+    vtkSmartPointer<vtkDataSet> sharedParticleDataset_;
+    QString sharedFieldPath_;
+    QString sharedParticlePath_;
+    QVector<LoadedFieldInfo> availableFields_;
+
     // Chrome & menus
     FramelessTitleBar* titleBar_ = nullptr;
     WorkflowToolbar* toolbar_ = nullptr;
+    LeftRunStatusWidget* leftRunStatus_ = nullptr;
     RunStatusBar* statusBar_ = nullptr;
     QMenu* fileMenu_ = nullptr;
     QMenu* recentMenu_ = nullptr;
     QMenu* editMenu_ = nullptr;
     QMenu* simMenu_ = nullptr;
     QMenu* sceneMenu_ = nullptr;
-    QMenu* ecoMenu_ = nullptr;
+    QMenu* toolsMenu_ = nullptr;
     QMenu* viewMenu_ = nullptr;
     QMenu* helpMenu_ = nullptr;
 
     // Panels
     QSplitter* mainHorizontalSplitter_ = nullptr;
+    QWidget* leftColumnWidget_ = nullptr;
     QSplitter* leftVerticalSplitter_ = nullptr;
     QSplitter* rightVerticalSplitter_ = nullptr;
     QWidget* treePanelFrame_ = nullptr;
@@ -153,11 +184,12 @@ private:
     SimulationTreeWidget* simTree_ = nullptr;
     PropertyInspectorWidget* inspector_ = nullptr;
     QTabWidget* workspaceTabs_ = nullptr;
-    VtkSceneWidget* sceneWidget_ = nullptr;
-    PlotWidget* residualPlot_ = nullptr;
-    PlotWidget* throughputPlot_ = nullptr;
-    PlotWidget* probePlot_ = nullptr;
+
+    // Dynamic open tabs
+    QHash<QString, VtkSceneWidget*> openSceneWidgets_;
+    QHash<QString, PlotWidget*> plotWidgets_; // persistent monitor plots + custom plots
     SpreadsheetWidget* tableWidget_ = nullptr;
+    QWidget* rawTomlTab_ = nullptr;
     QPlainTextEdit* rawTomlEditor_ = nullptr;
     QPlainTextEdit* consoleOutput_ = nullptr;
 

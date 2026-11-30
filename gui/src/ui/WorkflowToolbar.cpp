@@ -2,159 +2,233 @@
 
 #include "app/VectorIcons.hpp"
 
-#include <QLabel>
+#include <QHBoxLayout>
+#include <QPainter>
 
 namespace coollbm::gui {
 
+namespace {
+
+// StreamCenter+ exact 3-dot subtle vertical separator
+class DotSeparatorWidget final : public QWidget {
+public:
+    explicit DotSeparatorWidget(QWidget* parent = nullptr)
+        : QWidget(parent) {
+        setFixedSize(10, 22);
+        setAttribute(Qt::WA_StyledBackground, true);
+        setStyleSheet(QStringLiteral("background: transparent;"));
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+        QColor c = palette().color(QPalette::ButtonText);
+        c.setAlpha(82);
+        p.setBrush(c);
+        const int cx = width() / 2;
+        for (int i = 0; i < 3; ++i) {
+            p.drawEllipse(QPointF(cx, 4.5 + 6.5 * i), 1.0, 1.0);
+        }
+    }
+};
+
+} // namespace
+
 WorkflowToolbar::WorkflowToolbar(QWidget* parent)
-    : QToolBar(QStringLiteral("Workflow"), parent) {
-    setObjectName(QStringLiteral("workflowToolbar"));
-    setMovable(false);
-    setFloatable(false);
-    setIconSize(QSize(18, 18));
-    setToolButtonStyle(Qt::ToolButtonIconOnly);
+    : QWidget(parent) {
+    setObjectName(QStringLiteral("workflow_bar"));
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
-    actNew_ = addAction(QStringLiteral("New Project"));
-    actOpen_ = addAction(QStringLiteral("Open Project / Deck"));
-    actSave_ = addAction(QStringLiteral("Save Project"));
-    addSeparator();
-    actUndo_ = addAction(QStringLiteral("Undo"));
-    actRedo_ = addAction(QStringLiteral("Redo"));
-    addSeparator();
+    auto* lay = new QHBoxLayout(this);
+    lay->setContentsMargins(8, 4, 8, 5);
+    lay->setSpacing(3);
 
-    actValidate_ = addAction(QStringLiteral("Validate Simulation Setup"));
-    actRun_ = addAction(QStringLiteral("Run Simulation"));
-    actPause_ = addAction(QStringLiteral("Pause / Resume Simulation"));
-    actSnapshot_ = addAction(QStringLiteral("Write Live Snapshot Now"));
-    actStop_ = addAction(QStringLiteral("Stop & Save Results"));
-    addSeparator();
+    btnNew_ = makeBtn(QStringLiteral("New Simulation (Ctrl+N)"));
+    btnOpen_ = makeBtn(QStringLiteral("Open Simulation / Deck (Ctrl+O)"));
+    btnSave_ = makeBtn(QStringLiteral("Save Simulation (Ctrl+S)"));
+    btnUndo_ = makeBtn(QStringLiteral("Undo (Ctrl+Z)"));
+    btnRedo_ = makeBtn(QStringLiteral("Redo (Ctrl+Y)"));
+    lay->addWidget(btnNew_);
+    lay->addWidget(btnOpen_);
+    lay->addWidget(btnSave_);
+    lay->addWidget(btnUndo_);
+    lay->addWidget(btnRedo_);
+    lay->addWidget(new DotSeparatorWidget(this));
 
-    actFirst_ = addAction(QStringLiteral("First Frame"));
-    actPrev_ = addAction(QStringLiteral("Previous Frame"));
-    actPlay_ = addAction(QStringLiteral("Play / Pause Time Sequence"));
-    actNext_ = addAction(QStringLiteral("Next Frame"));
-    actLast_ = addAction(QStringLiteral("Latest Frame"));
+    btnValidate_ = makeBtn(QStringLiteral("Check Simulation Setup (F7)"));
+    btnRun_ = makeBtn(QStringLiteral("Run Simulation (F5)"));
+    btnPause_ = makeBtn(QStringLiteral("Pause / Resume Simulation (F6)"));
+    btnSnapshot_ = makeBtn(QStringLiteral("Write Live Snapshot Now (F8)"));
+    btnStop_ = makeBtn(QStringLiteral("Stop & Save Results (Shift+F5)"));
+    lay->addWidget(btnValidate_);
+    lay->addWidget(btnRun_);
+    lay->addWidget(btnPause_);
+    lay->addWidget(btnSnapshot_);
+    lay->addWidget(btnStop_);
+    lay->addWidget(new DotSeparatorWidget(this));
 
+    btnFirst_ = makeBtn(QStringLiteral("First Solution Frame"));
+    btnPrev_ = makeBtn(QStringLiteral("Previous Solution Frame"));
+    btnPlay_ = makeBtn(QStringLiteral("Play / Pause Solution Sequence"), true);
+    btnNext_ = makeBtn(QStringLiteral("Next Solution Frame"));
+    btnLast_ = makeBtn(QStringLiteral("Latest Solution Frame"));
     frameCombo_ = new QComboBox(this);
-    frameCombo_->setMinimumWidth(145);
-    frameCombo_->setMaximumWidth(210);
-    frameCombo_->setToolTip(QStringLiteral("Active Result Time Frame"));
-    frameCombo_->addItem(QStringLiteral("No Result Frames"));
-    addWidget(frameCombo_);
-    addSeparator();
+    frameCombo_->setFixedWidth(150);
+    frameCombo_->setFixedHeight(24);
+    frameCombo_->setToolTip(QStringLiteral("Active Solution Time / Step"));
+    frameCombo_->addItem(QStringLiteral("No Solution"));
+    frameCombo_->setEnabled(false);
 
-    auto* camLbl = new QLabel(QStringLiteral(" View: "), this);
-    camLbl->setObjectName(QStringLiteral("mutedLabel"));
-    addWidget(camLbl);
-    cameraCombo_ = new QComboBox(this);
-    cameraCombo_->setMinimumWidth(72);
-    cameraCombo_->addItems({QStringLiteral("Iso"), QStringLiteral("+X"), QStringLiteral("-X"),
-                            QStringLiteral("+Y"), QStringLiteral("-Y"), QStringLiteral("+Z"), QStringLiteral("-Z")});
-    cameraCombo_->setToolTip(QStringLiteral("Standard 3D Camera Orientation"));
-    addWidget(cameraCombo_);
+    lay->addWidget(btnFirst_);
+    lay->addWidget(btnPrev_);
+    lay->addWidget(btnPlay_);
+    lay->addWidget(btnNext_);
+    lay->addWidget(btnLast_);
+    lay->addWidget(frameCombo_);
+    lay->addWidget(new DotSeparatorWidget(this));
 
-    actSlice_ = addAction(QStringLiteral("Add Slice Plane"));
-    actIso_ = addAction(QStringLiteral("Add Isosurface"));
-    actStreamline_ = addAction(QStringLiteral("Add Streamlines"));
-    actGlyph_ = addAction(QStringLiteral("Add Vector Glyphs"));
-    actScreenshot_ = addAction(QStringLiteral("Capture Scene Screenshot"));
-    addSeparator();
+    btnScreenshot_ = makeBtn(QStringLiteral("Save Scene Image (PNG)"));
+    btnVideo_ = makeBtn(QStringLiteral("Export Animation (PNG / MP4 / GIF)"));
+    btnCamera_ = makeBtn(QStringLiteral("Camera Orientation & Views"));
+    btnCamera_->setPopupMode(QToolButton::InstantPopup);
+    auto* camMenu = new QMenu(btnCamera_);
+    for (const auto& entry : QVector<QPair<QString, QString>>{
+             {QStringLiteral("+X"), QStringLiteral("(+X) Back")},
+             {QStringLiteral("-X"), QStringLiteral("(-X) Front")},
+             {QStringLiteral("+Y"), QStringLiteral("(+Y) Right")},
+             {QStringLiteral("-Y"), QStringLiteral("(-Y) Left")},
+             {QStringLiteral("+Z"), QStringLiteral("(+Z) Top")},
+             {QStringLiteral("-Z"), QStringLiteral("(-Z) Bottom")},
+             {QStringLiteral("Iso"), QStringLiteral("Isometric")}}) {
+        camMenu->addAction(entry.second, this, [this, key = entry.first]() { emit cameraViewRequested(key); });
+    }
+    camMenu->addSeparator();
+    camMenu->addAction(QStringLiteral("Reset Camera (R)"), this, &WorkflowToolbar::resetCameraRequested);
+    btnCamera_->setMenu(camMenu);
 
-    actToggleLeft_ = addAction(QStringLiteral("Toggle Simulation Tree"));
-    actToggleConsole_ = addAction(QStringLiteral("Toggle Output Console"));
+    btnNewScene_ = makeBtn(QStringLiteral("Create New Scene (Geometry / Scalar / Vector / Empty)"));
+    btnNewScene_->setPopupMode(QToolButton::InstantPopup);
+    auto* sceneMenu = new QMenu(btnNewScene_);
+    sceneMenu->addAction(QStringLiteral("New Geometry Scene"), this, [this]() { emit newSceneRequested(QStringLiteral("Geometry")); });
+    sceneMenu->addAction(QStringLiteral("New Scalar Scene"), this, [this]() { emit newSceneRequested(QStringLiteral("Scalar")); });
+    sceneMenu->addAction(QStringLiteral("New Vector Scene"), this, [this]() { emit newSceneRequested(QStringLiteral("Vector")); });
+    sceneMenu->addAction(QStringLiteral("New Empty Scene"), this, [this]() { emit newSceneRequested(QStringLiteral("Empty")); });
+    btnNewScene_->setMenu(sceneMenu);
 
-    connect(actNew_, &QAction::triggered, this, &WorkflowToolbar::newProjectRequested);
-    connect(actOpen_, &QAction::triggered, this, &WorkflowToolbar::openProjectRequested);
-    connect(actSave_, &QAction::triggered, this, &WorkflowToolbar::saveProjectRequested);
-    connect(actUndo_, &QAction::triggered, this, &WorkflowToolbar::undoRequested);
-    connect(actRedo_, &QAction::triggered, this, &WorkflowToolbar::redoRequested);
+    lay->addWidget(btnScreenshot_);
+    lay->addWidget(btnVideo_);
+    lay->addWidget(btnCamera_);
+    lay->addWidget(btnNewScene_);
 
-    connect(actValidate_, &QAction::triggered, this, &WorkflowToolbar::validateRequested);
-    connect(actRun_, &QAction::triggered, this, &WorkflowToolbar::runRequested);
-    connect(actPause_, &QAction::triggered, this, &WorkflowToolbar::pauseResumeRequested);
-    connect(actSnapshot_, &QAction::triggered, this, &WorkflowToolbar::snapshotRequested);
-    connect(actStop_, &QAction::triggered, this, &WorkflowToolbar::stopRequested);
+    lay->addStretch(1);
 
-    connect(actFirst_, &QAction::triggered, this, &WorkflowToolbar::firstFrameRequested);
-    connect(actPrev_, &QAction::triggered, this, &WorkflowToolbar::prevFrameRequested);
-    connect(actPlay_, &QAction::triggered, this, &WorkflowToolbar::playToggleRequested);
-    connect(actNext_, &QAction::triggered, this, &WorkflowToolbar::nextFrameRequested);
-    connect(actLast_, &QAction::triggered, this, &WorkflowToolbar::lastFrameRequested);
+    btnToggleLeft_ = makeBtn(QStringLiteral("Toggle Simulation Tree Panel"), true);
+    btnToggleConsole_ = makeBtn(QStringLiteral("Toggle Output Window"), true);
+    btnToggleConsole_->setChecked(true);
+    lay->addWidget(btnToggleLeft_);
+    lay->addWidget(btnToggleConsole_);
+
+    connect(btnNew_, &QToolButton::clicked, this, &WorkflowToolbar::newProjectRequested);
+    connect(btnOpen_, &QToolButton::clicked, this, &WorkflowToolbar::openProjectRequested);
+    connect(btnSave_, &QToolButton::clicked, this, &WorkflowToolbar::saveProjectRequested);
+    connect(btnUndo_, &QToolButton::clicked, this, &WorkflowToolbar::undoRequested);
+    connect(btnRedo_, &QToolButton::clicked, this, &WorkflowToolbar::redoRequested);
+
+    connect(btnValidate_, &QToolButton::clicked, this, &WorkflowToolbar::validateRequested);
+    connect(btnRun_, &QToolButton::clicked, this, &WorkflowToolbar::runRequested);
+    connect(btnPause_, &QToolButton::clicked, this, &WorkflowToolbar::pauseResumeRequested);
+    connect(btnSnapshot_, &QToolButton::clicked, this, &WorkflowToolbar::snapshotRequested);
+    connect(btnStop_, &QToolButton::clicked, this, &WorkflowToolbar::stopRequested);
+
+    connect(btnFirst_, &QToolButton::clicked, this, &WorkflowToolbar::firstFrameRequested);
+    connect(btnPrev_, &QToolButton::clicked, this, &WorkflowToolbar::prevFrameRequested);
+    connect(btnPlay_, &QToolButton::clicked, this, &WorkflowToolbar::playToggleRequested);
+    connect(btnNext_, &QToolButton::clicked, this, &WorkflowToolbar::nextFrameRequested);
+    connect(btnLast_, &QToolButton::clicked, this, &WorkflowToolbar::lastFrameRequested);
     connect(frameCombo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
         if (frameCombo_->signalsBlocked()) return;
         emit frameIndexSelected(idx);
     });
-    connect(cameraCombo_, &QComboBox::currentTextChanged, this, &WorkflowToolbar::cameraViewRequested);
 
-    connect(actSlice_, &QAction::triggered, this, [this]() { emit quickAddDerivedPartRequested(QStringLiteral("Slice")); });
-    connect(actIso_, &QAction::triggered, this, [this]() { emit quickAddDerivedPartRequested(QStringLiteral("Isosurface")); });
-    connect(actStreamline_, &QAction::triggered, this, [this]() { emit quickAddDerivedPartRequested(QStringLiteral("Streamline")); });
-    connect(actGlyph_, &QAction::triggered, this, [this]() { emit quickAddDerivedPartRequested(QStringLiteral("VectorGlyph")); });
-    connect(actScreenshot_, &QAction::triggered, this, &WorkflowToolbar::screenshotRequested);
-    connect(actToggleLeft_, &QAction::triggered, this, &WorkflowToolbar::toggleLeftPaneRequested);
-    connect(actToggleConsole_, &QAction::triggered, this, &WorkflowToolbar::toggleConsoleRequested);
+    connect(btnScreenshot_, &QToolButton::clicked, this, &WorkflowToolbar::screenshotRequested);
+    connect(btnVideo_, &QToolButton::clicked, this, &WorkflowToolbar::exportAnimationRequested);
+    connect(btnToggleLeft_, &QToolButton::clicked, this, &WorkflowToolbar::toggleLeftPaneRequested);
+    connect(btnToggleConsole_, &QToolButton::clicked, this, &WorkflowToolbar::toggleConsoleRequested);
 
     setSolverRunning(false, false);
     setUndoRedoState(false, false);
+    setFrameList({}, -1);
     applyTheme(ThemeMode::Siemens);
+}
+
+QToolButton* WorkflowToolbar::makeBtn(const QString& tip, bool checkable) {
+    auto* b = new QToolButton(this);
+    b->setObjectName(QStringLiteral("workflow_action"));
+    b->setAutoRaise(true);
+    b->setFixedSize(26, 26);
+    b->setIconSize(QSize(18, 18));
+    b->setToolTip(tip);
+    b->setCheckable(checkable);
+    b->setFocusPolicy(Qt::NoFocus);
+    b->setCursor(Qt::PointingHandCursor);
+    return b;
 }
 
 void WorkflowToolbar::applyTheme(ThemeMode mode) {
     themeMode_ = mode;
-    const ThemeSpec spec = ThemeManager::spec(mode);
-    const QColor fg = spec.text;
-    const QColor acc = spec.highlight;
-    const QColor runCol("#1f9d63");
-    const QColor stopCol("#d83b3b");
-    const QColor warnCol("#d98218");
+    const ThemeSpec s = ThemeManager::spec(mode);
+    const QColor fg = s.buttonText;
+    const QColor acc = s.highlight;
+    auto ic = [&](GlyphId g) { return VectorIcons::icon(g, fg, acc, 20); };
 
-    actNew_->setIcon(VectorIcons::icon(GlyphId::NewProject, fg, acc));
-    actOpen_->setIcon(VectorIcons::icon(GlyphId::OpenProject, fg, acc));
-    actSave_->setIcon(VectorIcons::icon(GlyphId::SaveProject, fg, acc));
-    actUndo_->setIcon(VectorIcons::icon(GlyphId::Undo, fg, acc));
-    actRedo_->setIcon(VectorIcons::icon(GlyphId::Redo, fg, acc));
+    btnNew_->setIcon(ic(GlyphId::NewProject));
+    btnOpen_->setIcon(ic(GlyphId::OpenProject));
+    btnSave_->setIcon(ic(GlyphId::SaveProject));
+    btnUndo_->setIcon(ic(GlyphId::Undo));
+    btnRedo_->setIcon(ic(GlyphId::Redo));
 
-    actValidate_->setIcon(VectorIcons::icon(GlyphId::Validate, acc, acc));
-    actRun_->setIcon(VectorIcons::icon(GlyphId::Run, runCol, runCol));
-    actPause_->setIcon(VectorIcons::icon(paused_ ? GlyphId::Run : GlyphId::Pause, warnCol, warnCol));
-    actSnapshot_->setIcon(VectorIcons::icon(GlyphId::Snapshot, acc, acc));
-    actStop_->setIcon(VectorIcons::icon(GlyphId::Stop, stopCol, stopCol));
+    btnValidate_->setIcon(ic(GlyphId::Validate));
+    btnRun_->setIcon(ic(GlyphId::Run));
+    btnPause_->setIcon(ic(paused_ ? GlyphId::PlayFrames : GlyphId::Pause));
+    btnSnapshot_->setIcon(ic(GlyphId::Snapshot));
+    btnStop_->setIcon(ic(GlyphId::Stop));
 
-    actFirst_->setIcon(VectorIcons::icon(GlyphId::FirstFrame, fg, acc));
-    actPrev_->setIcon(VectorIcons::icon(GlyphId::PrevFrame, fg, acc));
-    actPlay_->setIcon(VectorIcons::icon(playing_ ? GlyphId::Pause : GlyphId::PlayFrames, acc, acc));
-    actNext_->setIcon(VectorIcons::icon(GlyphId::NextFrame, fg, acc));
-    actLast_->setIcon(VectorIcons::icon(GlyphId::LastFrame, fg, acc));
+    btnFirst_->setIcon(ic(GlyphId::FirstFrame));
+    btnPrev_->setIcon(ic(GlyphId::PrevFrame));
+    btnPlay_->setIcon(ic(playing_ ? GlyphId::Pause : GlyphId::PlayFrames));
+    btnNext_->setIcon(ic(GlyphId::NextFrame));
+    btnLast_->setIcon(ic(GlyphId::LastFrame));
 
-    actSlice_->setIcon(VectorIcons::icon(GlyphId::Slice, fg, acc));
-    actIso_->setIcon(VectorIcons::icon(GlyphId::Isosurface, fg, acc));
-    actStreamline_->setIcon(VectorIcons::icon(GlyphId::Streamline, fg, acc));
-    actGlyph_->setIcon(VectorIcons::icon(GlyphId::VectorGlyph, fg, acc));
-    actScreenshot_->setIcon(VectorIcons::icon(GlyphId::Screenshot, fg, acc));
-    actToggleLeft_->setIcon(VectorIcons::icon(GlyphId::CollapseLeft, fg, acc));
-    actToggleConsole_->setIcon(VectorIcons::icon(GlyphId::ToggleConsole, fg, acc));
+    btnScreenshot_->setIcon(ic(GlyphId::Screenshot));
+    btnVideo_->setIcon(ic(GlyphId::VideoExport));
+    btnCamera_->setIcon(ic(GlyphId::CameraAxis));
+    btnNewScene_->setIcon(ic(GlyphId::Scene));
+    btnToggleLeft_->setIcon(ic(GlyphId::CollapseLeft));
+    btnToggleConsole_->setIcon(ic(GlyphId::ToggleConsole));
 }
 
 void WorkflowToolbar::setSolverRunning(bool running, bool paused) {
     paused_ = paused;
-    actRun_->setEnabled(!running);
-    actPause_->setEnabled(running);
-    actPause_->setToolTip(paused ? QStringLiteral("Resume Simulation") : QStringLiteral("Pause Simulation"));
-    actSnapshot_->setEnabled(running);
-    actStop_->setEnabled(running);
+    btnRun_->setEnabled(!running);
+    btnPause_->setEnabled(running);
+    btnPause_->setToolTip(paused ? QStringLiteral("Resume Simulation (F6)") : QStringLiteral("Pause Simulation (F6)"));
+    btnSnapshot_->setEnabled(running);
+    btnStop_->setEnabled(running);
     applyTheme(themeMode_);
 }
 
 void WorkflowToolbar::setUndoRedoState(bool canUndo, bool canRedo) {
-    actUndo_->setEnabled(canUndo);
-    actRedo_->setEnabled(canRedo);
+    btnUndo_->setEnabled(canUndo);
+    btnRedo_->setEnabled(canRedo);
 }
 
 void WorkflowToolbar::setFrameList(const QStringList& labels, int currentIndex) {
     frameCombo_->blockSignals(true);
     frameCombo_->clear();
     if (labels.isEmpty()) {
-        frameCombo_->addItem(QStringLiteral("No Result Frames"));
+        frameCombo_->addItem(QStringLiteral("No Solution"));
         frameCombo_->setEnabled(false);
     } else {
         frameCombo_->addItems(labels);
@@ -164,16 +238,26 @@ void WorkflowToolbar::setFrameList(const QStringList& labels, int currentIndex) 
     frameCombo_->blockSignals(false);
 
     const bool hasFrames = !labels.isEmpty();
-    actFirst_->setEnabled(hasFrames);
-    actPrev_->setEnabled(hasFrames);
-    actPlay_->setEnabled(labels.size() > 1);
-    actNext_->setEnabled(hasFrames);
-    actLast_->setEnabled(hasFrames);
+    btnFirst_->setEnabled(hasFrames);
+    btnPrev_->setEnabled(hasFrames);
+    btnPlay_->setEnabled(labels.size() > 1);
+    btnNext_->setEnabled(hasFrames);
+    btnLast_->setEnabled(hasFrames);
+    btnVideo_->setEnabled(labels.size() > 1);
 }
 
 void WorkflowToolbar::setAnimationPlaying(bool playing) {
     playing_ = playing;
+    btnPlay_->setChecked(playing);
     applyTheme(themeMode_);
+}
+
+void WorkflowToolbar::setLeftPanelCollapsed(bool collapsed) {
+    btnToggleLeft_->setChecked(collapsed);
+}
+
+void WorkflowToolbar::setConsoleVisible(bool visible) {
+    btnToggleConsole_->setChecked(visible);
 }
 
 } // namespace coollbm::gui

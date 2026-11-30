@@ -3,10 +3,10 @@
 #include "app/ThemeManager.hpp"
 #include "runner/SolverController.hpp"
 
+#include <QFrame>
 #include <QFutureWatcher>
 #include <QLabel>
 #include <QProgressBar>
-#include <QPushButton>
 #include <QStatusBar>
 #include <QTimer>
 #include <QVector>
@@ -29,6 +29,28 @@ struct HardwareSnapshot {
     double diskFreeGiB = 0.0;
 };
 
+// Compact StreamCenter+-style execution status card docked at bottom of left panel.
+class LeftRunStatusWidget : public QFrame {
+    Q_OBJECT
+
+public:
+    explicit LeftRunStatusWidget(QWidget* parent = nullptr);
+
+    void applyTheme(ThemeMode mode);
+    void resetStages();
+    void updateStage(const QString& stage, const QString& state);
+    void updateProgress(const SolverProgressInfo& info);
+    void updateTelemetry(const LiveTelemetry& sample);
+    void setSummaryText(const QString& text);
+
+private:
+    QLabel* stageLabel_ = nullptr;
+    QLabel* metricLabel_ = nullptr;
+    QProgressBar* progressBar_ = nullptr;
+    ThemeMode themeMode_ = ThemeMode::Siemens;
+};
+
+// Slim 20px industrial bottom status bar with StreamCenter+'s 5 exact 40x7px horizontal gauges.
 class RunStatusBar : public QStatusBar {
     Q_OBJECT
 
@@ -39,11 +61,6 @@ public:
     void applyTheme(ThemeMode mode);
     void setRefreshIntervalMs(int ms);
     void setWorkspacePath(const QString& path);
-
-    void resetStages();
-    void updateStage(const QString& stage, const QString& state);
-    void updateProgress(const SolverProgressInfo& info);
-    void updateTelemetry(const LiveTelemetry& sample);
     void setStatusSummary(const QString& text);
 
 private slots:
@@ -52,31 +69,20 @@ private slots:
     void showCpuCorePopup();
 
 private:
-    static QString stageDotStyle(const QString& state, const ThemeSpec& spec);
-    void refreshGaugeStyles();
+    class MiniGaugeBar;
 
-    QLabel* dotPre_ = nullptr;
-    QLabel* dotSolve_ = nullptr;
-    QLabel* dotOutput_ = nullptr;
-    QLabel* dotCommit_ = nullptr;
-    QProgressBar* progressBar_ = nullptr;
-    QLabel* telemetryLabel_ = nullptr;
-
-    QPushButton* cpuGauge_ = nullptr;
-    QLabel* ramGauge_ = nullptr;
-    QLabel* gpuGauge_ = nullptr;
-    QLabel* vramGauge_ = nullptr;
-    QLabel* diskGauge_ = nullptr;
+    QLabel* messageLabel_ = nullptr;
+    MiniGaugeBar* cpuBar_ = nullptr;
+    MiniGaugeBar* ramBar_ = nullptr;
+    MiniGaugeBar* gpuBar_ = nullptr;
+    MiniGaugeBar* vramBar_ = nullptr;
+    MiniGaugeBar* diskBar_ = nullptr;
 
     QTimer* pollTimer_ = nullptr;
     QFutureWatcher<HardwareSnapshot>* hwWatcher_ = nullptr;
     HardwareSnapshot lastHw_;
     QString workspacePath_;
     ThemeMode themeMode_ = ThemeMode::Siemens;
-    QString statePre_ = QStringLiteral("idle");
-    QString stateSolve_ = QStringLiteral("idle");
-    QString stateOutput_ = QStringLiteral("idle");
-    QString stateCommit_ = QStringLiteral("idle");
 };
 
 } // namespace coollbm::gui

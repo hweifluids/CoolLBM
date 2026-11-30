@@ -17,9 +17,13 @@
 int main(int argc, char* argv[]) {
     bool isOffscreen = false;
     bool selfTest = false;
+    QString dumpUiPath;
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
         if (arg == QStringLiteral("--self-test")) selfTest = true;
+        if (arg == QStringLiteral("--dump-ui") && i + 1 < argc) {
+            dumpUiPath = QString::fromLocal8Bit(argv[++i]);
+        }
         if (arg.contains(QStringLiteral("offscreen"), Qt::CaseInsensitive)) isOffscreen = true;
     }
 
@@ -58,7 +62,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (selfTest) {
-        const int rc = window.runSelfTest();
+        const int rc = window.runSelfTest(dumpUiPath);
         coollbm::gui::CrashAndLog::shutdown();
         return rc;
     }

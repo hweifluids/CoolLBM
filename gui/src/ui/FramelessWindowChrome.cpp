@@ -27,119 +27,100 @@
 namespace coollbm::gui {
 
 FramelessTitleBar::FramelessTitleBar(QWidget* parentWindow)
-    : QWidget(parentWindow)
+    : QFrame(parentWindow)
     , parentWindow_(parentWindow) {
     setObjectName(QStringLiteral("app_title_bar"));
+    setFrameShape(QFrame::NoFrame);
     setFixedHeight(42);
 
     auto* layout = new QHBoxLayout(this);
-    layout->setContentsMargins(10, 0, 6, 0);
+    layout->setContentsMargins(10, 0, 0, 0);
     layout->setSpacing(6);
 
     logoIcon_ = new QLabel(this);
+    logoIcon_->setObjectName(QStringLiteral("title_bar_logo"));
     logoIcon_->setFixedSize(22, 22);
+    logoIcon_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
     layout->addWidget(logoIcon_);
 
-    appLabel_ = new QLabel(QStringLiteral("CoolLBM"), this);
-    appLabel_->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 13px; letter-spacing: 0.4px;"));
-    layout->addWidget(appLabel_);
-
     menuContainer_ = new QWidget(this);
+    menuContainer_->setFixedHeight(42);
     auto* menuLayout = new QHBoxLayout(menuContainer_);
-    menuLayout->setContentsMargins(6, 0, 6, 0);
-    menuLayout->setSpacing(2);
-    layout->addWidget(menuContainer_);
+    menuLayout->setContentsMargins(2, 0, 4, 0);
+    menuLayout->setSpacing(0);
+    layout->addWidget(menuContainer_, 0, Qt::AlignVCenter);
 
     layout->addStretch(1);
 
-    projectBadge_ = new QLabel(QStringLiteral("Untitled Simulation"), this);
-    projectBadge_->setStyleSheet(QStringLiteral("font-size: 12px; padding: 2px 8px; border-radius: 3px;"));
-    layout->addWidget(projectBadge_);
+    // Exact StreamCenter+ restrained semi-transparent right brand title (no center pill!)
+    titleLabel_ = new QLabel(QStringLiteral("CoolLBM"), this);
+    titleLabel_->setObjectName(QStringLiteral("title_bar_title"));
+    titleLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    titleLabel_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    layout->addWidget(titleLabel_, 0, Qt::AlignVCenter);
 
-    layout->addStretch(1);
+    auto makeWinBtn = [this](const QString& objName, const QString& tip) {
+        auto* btn = new QToolButton(this);
+        btn->setObjectName(objName);
+        btn->setToolTip(tip);
+        btn->setAutoRaise(true);
+        btn->setFocusPolicy(Qt::NoFocus);
+        btn->setFixedSize(42, 42);
+        btn->setIconSize(QSize(18, 18));
+        btn->setCursor(Qt::PointingHandCursor);
+        return btn;
+    };
+    minBtn_ = makeWinBtn(QStringLiteral("title_minimize"), QStringLiteral("Minimize"));
+    maxBtn_ = makeWinBtn(QStringLiteral("title_maximize"), QStringLiteral("Maximize"));
+    closeBtn_ = makeWinBtn(QStringLiteral("title_close"), QStringLiteral("Close"));
+    layout->addWidget(minBtn_);
+    layout->addWidget(maxBtn_);
+    layout->addWidget(closeBtn_);
 
-    watermarkLabel_ = new QLabel(QStringLiteral("CoolLBM 4.0"), this);
-    watermarkLabel_->setStyleSheet(QStringLiteral("font-size: 11px; font-weight: 600; padding-right: 8px;"));
-    layout->addWidget(watermarkLabel_);
-
-    minBtn_ = new QPushButton(this);
-    maxBtn_ = new QPushButton(this);
-    closeBtn_ = new QPushButton(this);
-    closeBtn_->setObjectName(QStringLiteral("windowCloseButton"));
-    for (auto* b : {minBtn_, maxBtn_, closeBtn_}) {
-        b->setFlat(true);
-        b->setFixedSize(34, 28);
-        b->setFocusPolicy(Qt::NoFocus);
-        b->setIconSize(QSize(14, 14));
-        layout->addWidget(b);
-    }
-
-    minBtn_->setToolTip(QStringLiteral("Minimize"));
-    maxBtn_->setToolTip(QStringLiteral("Maximize / Restore"));
-    closeBtn_->setToolTip(QStringLiteral("Close"));
-
-    connect(minBtn_, &QPushButton::clicked, this, &FramelessTitleBar::minimizeRequested);
-    connect(maxBtn_, &QPushButton::clicked, this, &FramelessTitleBar::maximizeRestoreRequested);
-    connect(closeBtn_, &QPushButton::clicked, this, &FramelessTitleBar::closeRequested);
+    connect(minBtn_, &QToolButton::clicked, this, &FramelessTitleBar::minimizeRequested);
+    connect(maxBtn_, &QToolButton::clicked, this, &FramelessTitleBar::maximizeRestoreRequested);
+    connect(closeBtn_, &QToolButton::clicked, this, &FramelessTitleBar::closeRequested);
 
     applyTheme(ThemeMode::Siemens);
 }
 
 QToolButton* FramelessTitleBar::addMenuButton(const QString& title, QMenu* menu) {
     auto* btn = new QToolButton(menuContainer_);
+    btn->setObjectName(QStringLiteral("title_menu_button"));
     btn->setText(title);
+    btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
     btn->setMenu(menu);
     btn->setPopupMode(QToolButton::InstantPopup);
     btn->setAutoRaise(true);
     btn->setFocusPolicy(Qt::NoFocus);
-    btn->setStyleSheet(QStringLiteral("QToolButton::menu-indicator { image: none; } QToolButton { padding: 4px 8px; }"));
+    btn->setFixedHeight(30);
+    btn->setCursor(Qt::PointingHandCursor);
     menuContainer_->layout()->addWidget(btn);
     menuButtons_.append(btn);
-    applyTheme(themeMode_);
     return btn;
 }
 
 void FramelessTitleBar::setProjectTitle(const QString& projectName, bool dirty) {
-    const QString label = projectName.trimmed().isEmpty() ? QStringLiteral("Untitled Simulation") : projectName;
-    projectBadge_->setText(dirty ? (label + QStringLiteral(" *")) : label);
+    Q_UNUSED(projectName);
+    Q_UNUSED(dirty);
 }
 
 void FramelessTitleBar::setMaximizedState(bool maximized) {
     maximized_ = maximized;
     const QColor fg = ThemeManager::contrastTextOn(ThemeManager::titleBarBase(themeMode_));
-    maxBtn_->setIcon(VectorIcons::icon(maximized_ ? GlyphId::WinRestore : GlyphId::WinMaximize, fg, fg, 14));
+    maxBtn_->setIcon(VectorIcons::icon(maximized_ ? GlyphId::WinRestore : GlyphId::WinMaximize, fg, fg, 18));
+    maxBtn_->setToolTip(maximized_ ? QStringLiteral("Restore") : QStringLiteral("Maximize"));
 }
 
 void FramelessTitleBar::applyTheme(ThemeMode mode) {
     themeMode_ = mode;
     const QColor bg = ThemeManager::titleBarBase(mode);
-    const QColor hover = ThemeManager::titleBarHover(mode);
-    const QColor pressed = ThemeManager::titleBarPressed(mode);
     const QColor fg = ThemeManager::contrastTextOn(bg);
     const QColor accent = ThemeManager::spec(mode).highlight;
-    QColor mutedFg = fg;
-    mutedFg.setAlpha(150);
-
-    setStyleSheet(QStringLiteral(
-        "#app_title_bar { background-color: %1; border-bottom: 1px solid %2; }"
-        "#app_title_bar QLabel { color: %3; background: transparent; }"
-        "#app_title_bar QToolButton, #app_title_bar QPushButton {"
-        "  color: %3; background: transparent; border: none; border-radius: 3px; }"
-        "#app_title_bar QToolButton:hover, #app_title_bar QPushButton:hover { background-color: %4; }"
-        "#app_title_bar QToolButton:pressed, #app_title_bar QPushButton:pressed { background-color: %5; }"
-        "#app_title_bar QPushButton#windowCloseButton:hover { background-color: #d83b3b; color: #ffffff; }")
-                      .arg(bg.name(),
-                           ThemeManager::panelBorder(ThemeManager::spec(mode)).name(),
-                           fg.name(),
-                           hover.name(),
-                           pressed.name()));
-
-    watermarkLabel_->setStyleSheet(QStringLiteral("color: %1; font-size: 11px; font-weight: 600; padding-right: 8px;")
-                                       .arg(mutedFg.name(QColor::HexArgb)));
     logoIcon_->setPixmap(VectorIcons::pixmap(GlyphId::AppLogo, 22, fg, accent));
-    minBtn_->setIcon(VectorIcons::icon(GlyphId::WinMinimize, fg, accent, 14));
-    maxBtn_->setIcon(VectorIcons::icon(maximized_ ? GlyphId::WinRestore : GlyphId::WinMaximize, fg, accent, 14));
-    closeBtn_->setIcon(VectorIcons::icon(GlyphId::WinClose, fg, accent, 14));
+    minBtn_->setIcon(VectorIcons::icon(GlyphId::WinMinimize, fg, fg, 18));
+    maxBtn_->setIcon(VectorIcons::icon(maximized_ ? GlyphId::WinRestore : GlyphId::WinMaximize, fg, fg, 18));
+    closeBtn_->setIcon(VectorIcons::icon(GlyphId::WinClose, fg, fg, 18));
 }
 
 bool FramelessTitleBar::isInteractiveChildAt(const QPoint& localPos) const {
@@ -159,7 +140,7 @@ void FramelessTitleBar::mousePressEvent(QMouseEvent* event) {
             return;
         }
     }
-    QWidget::mousePressEvent(event);
+    QFrame::mousePressEvent(event);
 }
 
 void FramelessTitleBar::mouseDoubleClickEvent(QMouseEvent* event) {
@@ -168,7 +149,7 @@ void FramelessTitleBar::mouseDoubleClickEvent(QMouseEvent* event) {
         event->accept();
         return;
     }
-    QWidget::mouseDoubleClickEvent(event);
+    QFrame::mouseDoubleClickEvent(event);
 }
 
 void FramelessTitleBar::applyWindowsDwmFrame(QWidget* window, bool frameless) {

@@ -6,6 +6,7 @@
 #include "runner/UpdateManager.hpp"
 
 #include <QDialog>
+#include <QStringList>
 #include <functional>
 
 namespace coollbm::gui {
@@ -18,7 +19,33 @@ public:
     CaseTemplateKind selectedTemplate() const { return selected_; }
 
 private:
-    CaseTemplateKind selected_ = CaseTemplateKind::LidDrivenCavity3D;
+    CaseTemplateKind selected_ = CaseTemplateKind::EmptySimulation;
+};
+
+// Authentic Simcenter STAR-CCM+ "Select Models" dialog for Physics Continua.
+class SelectModelsDialog : public QDialog {
+    Q_OBJECT
+
+public:
+    explicit SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck, QWidget* parent = nullptr);
+    coollbm::generic::CoolLBMDeck updatedDeck() const { return working_; }
+
+private:
+    coollbm::generic::CoolLBMDeck working_;
+};
+
+// Authentic STAR-CCM+ Part Selection dialog for Scene Displayers.
+class PartPickerDialog : public QDialog {
+    Q_OBJECT
+
+public:
+    explicit PartPickerDialog(const SimulationModel& model,
+                              const QStringList& selectedRefs,
+                              QWidget* parent = nullptr);
+    QStringList selectedPartRefs() const { return selected_; }
+
+private:
+    QStringList selected_;
 };
 
 class PreferencesDialog : public QDialog {

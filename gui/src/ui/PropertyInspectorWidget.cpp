@@ -1,5 +1,6 @@
 #include "PropertyInspectorWidget.hpp"
 
+#include "ui/Dialogs.hpp"
 #include "viz/ColorMapCatalog.hpp"
 
 #include <QCheckBox>
@@ -7,73 +8,57 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QFileDialog>
-#include <QFormLayout>
-#include <QGroupBox>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QLineEdit>
-#include <QListWidget>
-#include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSpinBox>
-#include <QTableWidget>
 #include <QUuid>
+#include <QVBoxLayout>
 
+#include <algorithm>
 #include <cmath>
 
 namespace coollbm::gui {
 
 namespace {
 
-QDoubleSpinBox* makeDoubleSpin(double val, double lo, double hi, int decimals, double step, QWidget* parent) {
-    auto* s = new QDoubleSpinBox(parent);
-    s->setRange(lo, hi);
-    s->setDecimals(decimals);
-    s->setSingleStep(step);
-    s->setValue(val);
-    return s;
+bool parseVec3Text(const QString& raw, std::array<double, 3>& out) {
+    QString cleaned = raw;
+    cleaned.remove('[').remove(']').remove('(').remove(')');
+    const QStringList parts = cleaned.split(QRegularExpression(QStringLiteral("[,;\\s]+")), Qt::SkipEmptyParts);
+    if (parts.size() != 3) return false;
+    bool ok0 = false, ok1 = false, ok2 = false;
+    const double x = parts[0].toDouble(&ok0);
+    const double y = parts[1].toDouble(&ok1);
+    const double z = parts[2].toDouble(&ok2);
+    if (!ok0 || !ok1 || !ok2) return false;
+    out = {x, y, z};
+    return true;
 }
 
-QSpinBox* makeIntSpin(int val, int lo, int hi, QWidget* parent) {
-    auto* s = new QSpinBox(parent);
-    s->setRange(lo, hi);
-    s->setValue(val);
-    return s;
+QString formatVec3(const std::array<double, 3>& v, int decimals) {
+    return QStringLiteral("%1, %2, %3")
+        .arg(v[0], 0, 'g', decimals)
+        .arg(v[1], 0, 'g', decimals)
+        .arg(v[2], 0, 'g', decimals);
 }
 
-QWidget* makeVec3Row(const std::array<double, 3>& val,
-                     double lo,
-                     double hi,
-                     int decimals,
-                     double step,
-                     QWidget* parent,
-                     std::function<void(std::array<double, 3>)> onChanged) {
-    auto* w = new QWidget(parent);
-    auto* h = new QHBoxLayout(w);
-    h->setContentsMargins(0, 0, 0, 0);
-    h->setSpacing(4);
-    auto* sx = makeDoubleSpin(val[0], lo, hi, decimals, step, w);
-    auto* sy = makeDoubleSpin(val[1], lo, hi, decimals, step, w);
-    auto* sz = makeDoubleSpin(val[2], lo, hi, decimals, step, w);
-    h->addWidget(sx);
-    h->addWidget(sy);
-    h->addWidget(sz);
-    auto emitVec = [sx, sy, sz, onChanged]() {
-        onChanged({sx->value(), sy->value(), sz->value()});
-    };
-    QObject::connect(sx, &QDoubleSpinBox::editingFinished, emitVec);
-    QObject::connect(sy, &QDoubleSpinBox::editingFinished, emitVec);
-    QObject::connect(sz, &QDoubleSpinBox::editingFinished, emitVec);
-    return w;
-}
-
-QGroupBox* makeGroup(const QString& title, QVBoxLayout* parentLay, QFormLayout*& formOut) {
-    auto* box = new QGroupBox(title);
-    formOut = new QFormLayout(box);
-    formOut->setContentsMargins(8, 12, 8, 8);
-    formOut->setSpacing(6);
-    formOut->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
-    parentLay->addWidget(box);
-    return box;
+bool parseUint3Text(const QString& raw, int lo, int hi, std::array<std::uint32_t, 3>& out) {
+    QString cleaned = raw;
+    cleaned.remove('[').remove(']').remove('(').remove(')');
+    const QStringList parts = cleaned.split(QRegularExpression(QStringLiteral("[,;\\s]+")), Qt::SkipEmptyParts);
+    if (parts.size() != 3) return false;
+    bool ok0 = false, ok1 = false, ok2 = false;
+    const int x = parts[0].toInt(&ok0);
+    const int y = parts[1].toInt(&ok1);
+    const int z = parts[2].toInt(&ok2);
+    if (!ok0 || !ok1 || !ok2) return false;
+    out = {static_cast<std::uint32_t>(std::clamp(x, lo, hi)),
+           static_cast<std::uint32_t>(std::clamp(y, lo, hi)),
+           static_cast<std::uint32_t>(std::clamp(z, lo, hi))};
+    return true;
 }
 
 } // namespace
@@ -81,26 +66,31 @@ QGroupBox* makeGroup(const QString& title, QVBoxLayout* parentLay, QFormLayout*&
 PropertyInspectorWidget::PropertyInspectorWidget(QWidget* parent)
     : QWidget(parent) {
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(6, 6, 6, 6);
-    root->setSpacing(6);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
 
-    headerTitle_ = new QLabel(QStringLiteral("Properties"), this);
-    headerTitle_->setStyleSheet(QStringLiteral("font-weight: 700; font-size: 13px;"));
-    headerSubtitle_ = new QLabel(QStringLiteral("Select a node in the Simulation Tree"), this);
-    headerSubtitle_->setObjectName(QStringLiteral("mutedLabel"));
-    headerSubtitle_->setWordWrap(true);
-    root->addWidget(headerTitle_);
-    root->addWidget(headerSubtitle_);
+    auto* hdr = new QWidget(this);
+    hdr->setObjectName(QStringLiteral("panel_header"));
+    auto* hl = new QHBoxLayout(hdr);
+    hl->setContentsMargins(6, 0, 6, 0);
+    titleLabel_ = new QLabel(QStringLiteral("Properties"), hdr);
+    titleLabel_->setObjectName(QStringLiteral("panel_title"));
+    hl->addWidget(titleLabel_, 1);
+    root->addWidget(hdr);
 
-    scrollArea_ = new QScrollArea(this);
-    scrollArea_->setWidgetResizable(true);
-    scrollArea_->setFrameShape(QFrame::NoFrame);
-    bodyWidget_ = new QWidget(scrollArea_);
-    bodyLayout_ = new QVBoxLayout(bodyWidget_);
-    bodyLayout_->setContentsMargins(0, 0, 4, 0);
-    bodyLayout_->setSpacing(8);
-    scrollArea_->setWidget(bodyWidget_);
-    root->addWidget(scrollArea_, 1);
+    grid_ = new QTableWidget(0, 2, this);
+    grid_->setObjectName(QStringLiteral("property_grid"));
+    grid_->setHorizontalHeaderLabels({QStringLiteral("Property"), QStringLiteral("Value")});
+    grid_->verticalHeader()->setVisible(false);
+    grid_->verticalHeader()->setDefaultSectionSize(23);
+    grid_->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    grid_->horizontalHeader()->setStretchLastSection(true);
+    grid_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
+    grid_->setColumnWidth(0, 155);
+    grid_->setAlternatingRowColors(true);
+    grid_->setSelectionMode(QAbstractItemView::NoSelection);
+    grid_->setShowGrid(true);
+    root->addWidget(grid_, 1);
 }
 
 void PropertyInspectorWidget::setContextData(const QVector<LoadedFieldInfo>& fields,
@@ -109,1381 +99,1502 @@ void PropertyInspectorWidget::setContextData(const QVector<LoadedFieldInfo>& fie
     discoveredPlugins_ = plugins;
 }
 
-void PropertyInspectorWidget::clearBody() {
-    while (QLayoutItem* item = bodyLayout_->takeAt(0)) {
-        if (auto* w = item->widget()) {
-            w->deleteLater();
-        }
-        delete item;
+void PropertyInspectorWidget::resetGrid(const QString& title) {
+    titleLabel_->setText(title + QStringLiteral(" - Properties"));
+    grid_->clearContents();
+    grid_->setRowCount(0);
+}
+
+int PropertyInspectorWidget::appendRow(const QString& label, QWidget* editor) {
+    const int row = grid_->rowCount();
+    grid_->insertRow(row);
+    grid_->setRowHeight(row, 23);
+    auto* item = new QTableWidgetItem(label);
+    item->setFlags(Qt::ItemIsEnabled);
+    grid_->setItem(row, 0, item);
+    if (editor) {
+        grid_->setCellWidget(row, 1, editor);
     }
+    return row;
+}
+
+void PropertyInspectorWidget::addSection(const QString& sectionTitle) {
+    const int row = grid_->rowCount();
+    grid_->insertRow(row);
+    grid_->setRowHeight(row, 22);
+    grid_->setSpan(row, 0, 1, 2);
+    auto* item = new QTableWidgetItem(sectionTitle);
+    item->setFlags(Qt::ItemIsEnabled);
+    QFont f = item->font();
+    f.setBold(true);
+    item->setFont(f);
+    item->setBackground(palette().color(QPalette::Window));
+    grid_->setItem(row, 0, item);
+}
+
+void PropertyInspectorWidget::addReadOnly(const QString& label, const QString& value, const QColor& textColor) {
+    const int row = appendRow(label, nullptr);
+    auto* valItem = new QTableWidgetItem(value);
+    valItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    if (textColor.isValid()) valItem->setForeground(QBrush(textColor));
+    grid_->setItem(row, 1, valItem);
+}
+
+void PropertyInspectorWidget::addText(const QString& label, const QString& value, std::function<void(const QString&)> onChanged) {
+    auto* edit = new QLineEdit(value);
+    connect(edit, &QLineEdit::editingFinished, this, [edit, value, onChanged]() {
+        if (edit->text() != value) onChanged(edit->text());
+    });
+    appendRow(label, edit);
+}
+
+void PropertyInspectorWidget::addBool(const QString& label, bool value, std::function<void(bool)> onChanged) {
+    auto* host = new QWidget();
+    auto* h = new QHBoxLayout(host);
+    h->setContentsMargins(5, 0, 4, 0);
+    auto* chk = new QCheckBox(host);
+    chk->setChecked(value);
+    h->addWidget(chk);
+    h->addStretch(1);
+    connect(chk, &QCheckBox::toggled, this, [onChanged](bool on) { onChanged(on); });
+    appendRow(label, host);
+}
+
+void PropertyInspectorWidget::addCombo(const QString& label, const QStringList& items, int currentIndex, std::function<void(int)> onChanged) {
+    auto* cb = new QComboBox();
+    cb->addItems(items);
+    if (currentIndex >= 0 && currentIndex < items.size()) cb->setCurrentIndex(currentIndex);
+    connect(cb, &QComboBox::currentIndexChanged, this, [onChanged](int idx) { onChanged(idx); });
+    appendRow(label, cb);
+}
+
+void PropertyInspectorWidget::addEditableCombo(const QString& label, const QStringList& items, const QString& currentText, std::function<void(const QString&)> onChanged) {
+    auto* cb = new QComboBox();
+    cb->setEditable(true);
+    cb->addItems(items);
+    cb->setCurrentText(currentText);
+    connect(cb, &QComboBox::currentTextChanged, this, [onChanged](const QString& t) { onChanged(t.trimmed()); });
+    appendRow(label, cb);
+}
+
+void PropertyInspectorWidget::addDouble(const QString& label, double value, double lo, double hi, int decimals, double step, const QString& suffix, std::function<void(double)> onChanged) {
+    auto* sp = new QDoubleSpinBox();
+    sp->setRange(lo, hi);
+    sp->setDecimals(decimals);
+    sp->setSingleStep(step);
+    if (!suffix.isEmpty()) sp->setSuffix(QStringLiteral(" ") + suffix);
+    sp->setValue(value);
+    connect(sp, &QDoubleSpinBox::editingFinished, this, [sp, value, onChanged]() {
+        if (std::abs(sp->value() - value) > 1e-12) onChanged(sp->value());
+    });
+    appendRow(label, sp);
+}
+
+void PropertyInspectorWidget::addInt(const QString& label, int value, int lo, int hi, const QString& suffix, std::function<void(int)> onChanged) {
+    auto* sp = new QSpinBox();
+    sp->setRange(lo, hi);
+    if (!suffix.isEmpty()) sp->setSuffix(QStringLiteral(" ") + suffix);
+    sp->setValue(value);
+    connect(sp, &QSpinBox::editingFinished, this, [sp, value, onChanged]() {
+        if (sp->value() != value) onChanged(sp->value());
+    });
+    appendRow(label, sp);
+}
+
+void PropertyInspectorWidget::addOptionalDouble(const QString& label,
+                                                const std::optional<double>& optVal,
+                                                double defaultVal,
+                                                double lo,
+                                                double hi,
+                                                int decimals,
+                                                const QString& suffix,
+                                                std::function<void(std::optional<double>)> onChanged) {
+    auto* host = new QWidget();
+    auto* h = new QHBoxLayout(host);
+    h->setContentsMargins(4, 0, 2, 0);
+    h->setSpacing(4);
+    auto* chk = new QCheckBox(host);
+    chk->setChecked(optVal.has_value());
+    auto* sp = new QDoubleSpinBox(host);
+    sp->setRange(lo, hi);
+    sp->setDecimals(decimals);
+    if (!suffix.isEmpty()) sp->setSuffix(QStringLiteral(" ") + suffix);
+    sp->setValue(optVal.value_or(defaultVal));
+    sp->setEnabled(optVal.has_value());
+    h->addWidget(chk);
+    h->addWidget(sp, 1);
+    connect(chk, &QCheckBox::toggled, this, [sp, onChanged](bool on) {
+        sp->setEnabled(on);
+        if (on) onChanged(sp->value());
+        else onChanged(std::nullopt);
+    });
+    connect(sp, &QDoubleSpinBox::editingFinished, this, [chk, sp, onChanged]() {
+        if (chk->isChecked()) onChanged(sp->value());
+    });
+    appendRow(label, host);
+}
+
+void PropertyInspectorWidget::addVec3(const QString& label, const std::array<double, 3>& value, int decimals, std::function<void(std::array<double, 3>)> onChanged) {
+    auto* edit = new QLineEdit(formatVec3(value, decimals));
+    edit->setToolTip(QStringLiteral("Vector [x, y, z]"));
+    connect(edit, &QLineEdit::editingFinished, this, [edit, value, decimals, onChanged]() {
+        std::array<double, 3> parsed{};
+        if (parseVec3Text(edit->text(), parsed)) {
+            if (parsed != value) onChanged(parsed);
+        } else {
+            edit->setText(formatVec3(value, decimals));
+        }
+    });
+    appendRow(label, edit);
+}
+
+void PropertyInspectorWidget::addUint3(const QString& label, const std::array<std::uint32_t, 3>& value, int lo, int hi, std::function<void(std::array<std::uint32_t, 3>)> onChanged) {
+    const QString init = QStringLiteral("%1, %2, %3").arg(value[0]).arg(value[1]).arg(value[2]);
+    auto* edit = new QLineEdit(init);
+    connect(edit, &QLineEdit::editingFinished, this, [edit, value, lo, hi, init, onChanged]() {
+        std::array<std::uint32_t, 3> parsed{};
+        if (parseUint3Text(edit->text(), lo, hi, parsed)) {
+            if (parsed != value) onChanged(parsed);
+        } else {
+            edit->setText(init);
+        }
+    });
+    appendRow(label, edit);
+}
+
+void PropertyInspectorWidget::addFile(const QString& label, const QString& path, const QString& filter, std::function<void(const QString&)> onChanged) {
+    auto* host = new QWidget();
+    auto* h = new QHBoxLayout(host);
+    h->setContentsMargins(0, 0, 2, 0);
+    h->setSpacing(2);
+    auto* edit = new QLineEdit(path, host);
+    auto* btn = new QPushButton(QStringLiteral("..."), host);
+    btn->setFixedSize(24, 19);
+    h->addWidget(edit, 1);
+    h->addWidget(btn);
+    connect(edit, &QLineEdit::editingFinished, this, [edit, path, onChanged]() {
+        if (edit->text().trimmed() != path) onChanged(edit->text().trimmed());
+    });
+    connect(btn, &QPushButton::clicked, this, [this, edit, filter, onChanged]() {
+        const QString p = QFileDialog::getOpenFileName(this, QStringLiteral("Select File"), edit->text(), filter);
+        if (!p.isEmpty()) {
+            edit->setText(p);
+            onChanged(p);
+        }
+    });
+    appendRow(label, host);
+}
+
+void PropertyInspectorWidget::addColor(const QString& label, const QColor& color, std::function<void(const QColor&)> onChanged) {
+    auto* btn = new QPushButton(color.name());
+    btn->setFixedHeight(20);
+    btn->setStyleSheet(QStringLiteral("QPushButton { background: %1; color: %2; border: 1px solid #808080; text-align: left; padding-left: 6px; }")
+                           .arg(color.name(), color.lightness() < 128 ? QStringLiteral("#ffffff") : QStringLiteral("#111111")));
+    connect(btn, &QPushButton::clicked, this, [this, color, onChanged]() {
+        const QColor chosen = QColorDialog::getColor(color, this, QStringLiteral("Select Color"));
+        if (chosen.isValid()) onChanged(chosen);
+    });
+    appendRow(label, btn);
+}
+
+void PropertyInspectorWidget::addColorMap(const QString& label, const QString& currentMap, std::function<void(const QString&)> onChanged) {
+    auto* cb = new QComboBox();
+    cb->setItemDelegate(new ColorMapItemDelegate(cb));
+    cb->addItems(ColorMapCatalog::instance().names());
+    cb->setCurrentText(currentMap);
+    connect(cb, &QComboBox::currentTextChanged, this, [onChanged](const QString& cm) { onChanged(cm); });
+    appendRow(label, cb);
+}
+
+void PropertyInspectorWidget::addAction(const QString& label, const QString& buttonText, std::function<void()> onClick) {
+    auto* btn = new QPushButton(buttonText);
+    btn->setFixedHeight(20);
+    connect(btn, &QPushButton::clicked, this, [onClick]() { onClick(); });
+    appendRow(label, btn);
+}
+
+QStringList PropertyInspectorWidget::allFieldFunctionNames() const {
+    QStringList out;
+    for (const auto& f : availableFields_) out << f.name;
+    for (const QString& builtin : {QStringLiteral("velocity"),
+                                   QStringLiteral("Vorticity"),
+                                   QStringLiteral("Q-Criterion"),
+                                   QStringLiteral("Divergence"),
+                                   QStringLiteral("rho"),
+                                   QStringLiteral("temperature")}) {
+        if (!out.contains(builtin, Qt::CaseInsensitive)) out << builtin;
+    }
+    return out;
+}
+
+QString PropertyInspectorWidget::formatPartRefsSummary(const QStringList& refs) const {
+    if (refs.isEmpty()) return QStringLiteral("(None)");
+    QStringList labels;
+    for (const QString& r : refs) {
+        if (r == QStringLiteral("domain_surface")) labels << QStringLiteral("Domain Surface");
+        else if (r == QStringLiteral("domain_outline")) labels << QStringLiteral("Domain Outline");
+        else if (r == QStringLiteral("boundaries")) labels << QStringLiteral("Boundaries");
+        else if (r == QStringLiteral("geometries")) labels << QStringLiteral("Geometries");
+        else if (r == QStringLiteral("nesting")) labels << QStringLiteral("Nesting");
+        else if (r == QStringLiteral("probes")) labels << QStringLiteral("Probes");
+        else if (r == QStringLiteral("particles")) labels << QStringLiteral("Particles");
+        else if (r.startsWith(QStringLiteral("derived:"))) {
+            const auto* dp = model_.findDerivedPart(r.mid(8));
+            labels << (dp ? dp->name : r);
+        } else {
+            labels << r;
+        }
+    }
+    return labels.join(QStringLiteral(", "));
 }
 
 void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const SimulationModel& model) {
     currentNodeKey_ = nodeKey;
     model_ = model;
-    clearBody();
 
-    auto commit = [this](const SimulationModel& next, const QString& desc, bool preview = true, bool derived = false) {
+    auto commit = [this](const SimulationModel& next, const QString& desc, bool rebuildScenes = true) {
         model_ = next;
-        emit modelEdited(next, desc, preview, derived);
+        emit modelEdited(next, desc, rebuildScenes);
     };
 
-    if (nodeKey == QStringLiteral("sim.root") || nodeKey == QStringLiteral("monitors.diagnostics") ||
-        nodeKey == QStringLiteral("monitors.root") || nodeKey.isEmpty()) {
-        headerTitle_->setText(QStringLiteral("Simulation Overview & Diagnostics"));
-        headerSubtitle_->setText(QStringLiteral("Live CoolLBM grid resolution, dimensionless numbers, VRAM estimate, and validation status."));
+    const bool si = (model_.deck.unit_mode == coollbm::generic::UnitMode::SI);
+    const QString lenUnit = si ? QStringLiteral("m") : QStringLiteral("lu");
+    const QString velUnit = si ? QStringLiteral("m/s") : QStringLiteral("lu/ts");
+    const QString timeUnit = si ? QStringLiteral("s") : QStringLiteral("ts");
 
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("Case Metadata"), bodyLayout_, form);
-        auto* caseEdit = new QLineEdit(QString::fromStdString(model_.deck.case_name));
-        connect(caseEdit, &QLineEdit::editingFinished, this, [this, caseEdit, commit]() {
-            if (caseEdit->text().toStdString() == model_.deck.case_name) return;
+    if (nodeKey == QStringLiteral("sim.root") || nodeKey == QStringLiteral("reports.diagnostics") ||
+        nodeKey == QStringLiteral("reports.root") || nodeKey.isEmpty()) {
+        resetGrid(QStringLiteral("Simulation Diagnostics"));
+        addSection(QStringLiteral("Case"));
+        addText(QStringLiteral("Case Name"), QString::fromStdString(model_.deck.case_name), [this, commit](const QString& v) {
             SimulationModel next = model_;
-            next.deck.case_name = caseEdit->text().trimmed().toStdString();
-            commit(next, QStringLiteral("Rename Case"), false, false);
+            next.deck.case_name = v.trimmed().toStdString();
+            commit(next, QStringLiteral("Rename Case"), false);
         });
-        form->addRow(QStringLiteral("Case Name"), caseEdit);
-
-        auto* notesEdit = new QPlainTextEdit(model_.notes);
-        notesEdit->setMaximumHeight(68);
-        connect(notesEdit, &QPlainTextEdit::textChanged, this, [this, notesEdit, commit]() {
-            if (notesEdit->toPlainText() == model_.notes) return;
+        addText(QStringLiteral("Notes"), model_.notes, [this, commit](const QString& v) {
             SimulationModel next = model_;
-            next.notes = notesEdit->toPlainText();
-            commit(next, QStringLiteral("Edit Case Notes"), false, false);
+            next.notes = v;
+            commit(next, QStringLiteral("Edit Notes"), false);
         });
-        form->addRow(QStringLiteral("Engineering Notes"), notesEdit);
 
         const SimulationDiagnostics d = model_.computeDiagnostics();
-        QFormLayout* dform = nullptr;
-        makeGroup(QStringLiteral("Resolved Solver Diagnostics"), bodyLayout_, dform);
-        auto* statusLbl = new QLabel(d.valid ? QStringLiteral("VALID") : QStringLiteral("INVALID: %1").arg(d.errorMessage));
-        statusLbl->setWordWrap(true);
-        statusLbl->setStyleSheet(QStringLiteral("font-weight: 700; color: %1;").arg(d.valid ? QStringLiteral("#1f9d63") : QStringLiteral("#d83b3b")));
-        dform->addRow(QStringLiteral("Status"), statusLbl);
-        dform->addRow(QStringLiteral("Base Grid"), new QLabel(QStringLiteral("%1 x %2 x %3 (%4 cells)")
-                                                                 .arg(d.grid[0]).arg(d.grid[1]).arg(d.grid[2])
-                                                                 .arg(static_cast<qulonglong>(d.baseCells))));
-        dform->addRow(QStringLiteral("Total Nested Cells"), new QLabel(QString::number(static_cast<qulonglong>(d.totalNestedCells))));
-        dform->addRow(QStringLiteral("Cell Size / Time Step"), new QLabel(QStringLiteral("dx = %1,  dt = %2").arg(d.dx, 0, 'g', 6).arg(d.dt, 0, 'g', 6)));
-        dform->addRow(QStringLiteral("Total Steps"), new QLabel(QString::number(static_cast<qulonglong>(d.steps))));
-        dform->addRow(QStringLiteral("Relaxation Time tau"), new QLabel(QString::number(d.tau, 'f', 5)));
-        dform->addRow(QStringLiteral("Lattice Mach Number"), new QLabel(QString::number(d.mach, 'f', 4)));
-        dform->addRow(QStringLiteral("Reynolds Number"), new QLabel(QString::number(d.reynolds, 'g', 5)));
-        dform->addRow(QStringLiteral("Est. VRAM / GPU"), new QLabel(QStringLiteral("~%1 MiB (%2 GPU rank(s))")
-                                                                        .arg(d.estimatedVramMiBPerGpu, 0, 'f', 1).arg(d.totalGpus)));
+        addSection(QStringLiteral("Resolved Grid & Stability"));
+        addReadOnly(QStringLiteral("Validation"),
+                    d.valid ? QStringLiteral("Valid") : d.errorMessage,
+                    d.valid ? QColor("#1f8b4c") : QColor("#c43d3d"));
+        addReadOnly(QStringLiteral("Base Grid (Nx, Ny, Nz)"), QStringLiteral("%1 x %2 x %3").arg(d.grid[0]).arg(d.grid[1]).arg(d.grid[2]));
+        addReadOnly(QStringLiteral("Base Cells"), QString::number(static_cast<qulonglong>(d.baseCells)));
+        addReadOnly(QStringLiteral("Total Nested Cells"), QString::number(static_cast<qulonglong>(d.totalNestedCells)));
+        addReadOnly(QStringLiteral("Cell Size dx"), QStringLiteral("%1 %2").arg(d.dx, 0, 'g', 6).arg(lenUnit));
+        addReadOnly(QStringLiteral("Time Step dt"), QStringLiteral("%1 %2").arg(d.dt, 0, 'g', 6).arg(timeUnit));
+        addReadOnly(QStringLiteral("Total Steps"), QString::number(static_cast<qulonglong>(d.steps)));
+        addReadOnly(QStringLiteral("Relaxation Time tau"), QString::number(d.tau, 'f', 5));
+        addReadOnly(QStringLiteral("Lattice Mach Number"), QString::number(d.mach, 'f', 4));
+        addReadOnly(QStringLiteral("Reynolds Number"), QString::number(d.reynolds, 'g', 5));
+        addReadOnly(QStringLiteral("Est. VRAM / GPU"), QStringLiteral("%1 MiB (%2 GPU rank(s))").arg(d.estimatedVramMiBPerGpu, 0, 'f', 1).arg(d.totalGpus));
         if (!d.warnings.isEmpty()) {
-            auto* warnLbl = new QLabel(d.warnings.join('\n'));
-            warnLbl->setWordWrap(true);
-            warnLbl->setStyleSheet(QStringLiteral("color: #d98218; font-weight: 600;"));
-            dform->addRow(QStringLiteral("Warnings"), warnLbl);
+            addSection(QStringLiteral("Warnings"));
+            for (int i = 0; i < d.warnings.size(); ++i) {
+                addReadOnly(QStringLiteral("Warning %1").arg(i + 1), d.warnings[i], QColor("#b86b00"));
+            }
         }
-    } else if (nodeKey == QStringLiteral("continua.units")) {
-        headerTitle_->setText(QStringLiteral("Units & Reference Scales"));
-        headerSubtitle_->setText(QStringLiteral("Configure SI physical scaling or dimensionless lattice units."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[units]"), bodyLayout_, form);
+        return;
+    }
 
-        auto* modeCombo = new QComboBox();
-        modeCombo->addItems({QStringLiteral("si"), QStringLiteral("lattice")});
-        modeCombo->setCurrentIndex(model_.deck.unit_mode == coollbm::generic::UnitMode::SI ? 0 : 1);
-        connect(modeCombo, &QComboBox::currentIndexChanged, this, [this, commit](int idx) {
+    if (nodeKey == QStringLiteral("continua.models") || nodeKey == QStringLiteral("continua.physics_root")) {
+        resetGrid(QStringLiteral("Physics 1 - Models"));
+        addSection(QStringLiteral("Model Selection"));
+        addAction(QStringLiteral("Physics Models"), QStringLiteral("Select Models..."), [this]() { emit selectModelsRequested(); });
+        addSection(QStringLiteral("Active Models"));
+        addReadOnly(QStringLiteral("Space"), QStringLiteral("Three Dimensional"));
+        addReadOnly(QStringLiteral("Time"), QStringLiteral("Explicit Unsteady LBM"));
+        addReadOnly(QStringLiteral("Momentum Lattice"), model_.deck.velocity_set == Momentum_Lattice::Q27 ? QStringLiteral("D3Q27") : QStringLiteral("D3Q19"));
+        addReadOnly(QStringLiteral("DDF Storage"), model_.deck.ddf_storage == DDF_Storage::FP32 ? QStringLiteral("FP32") : (model_.deck.ddf_storage == DDF_Storage::FP16S ? QStringLiteral("FP16S") : QStringLiteral("FP16C")));
+        addReadOnly(QStringLiteral("Unit System"), si ? QStringLiteral("Physical (SI)") : QStringLiteral("Lattice"));
+        addReadOnly(QStringLiteral("Viscous Regime"), model_.deck.sgs.enabled ? QStringLiteral("Smagorinsky-Lilly LES") : QStringLiteral("Laminar"));
+        addReadOnly(QStringLiteral("Wall Treatment"), model_.deck.wall_model.enabled ? QStringLiteral("Equilibrium Wall Model") : QStringLiteral("No-Slip"));
+        addReadOnly(QStringLiteral("Immersed Boundary"), model_.deck.surface_ibm.enabled ? QStringLiteral("SurfaceIBM") : QStringLiteral("Voxelized"));
+        addReadOnly(QStringLiteral("Thermal Energy"), model_.deck.thermal_enabled ? (model_.deck.thermal_lattice == Temperature_Lattice::Q19 ? QStringLiteral("D3Q19") : QStringLiteral("D3Q7")) : QStringLiteral("Disabled"));
+        addReadOnly(QStringLiteral("Lagrangian Particles"), model_.deck.particles.enabled ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("continua.units")) {
+        resetGrid(QStringLiteral("Reference Values & Units"));
+        addSection(QStringLiteral("[units]"));
+        addCombo(QStringLiteral("Unit Mode"), {QStringLiteral("si"), QStringLiteral("lattice")}, si ? 0 : 1, [this, commit](int idx) {
             SimulationModel next = model_;
             next.deck.unit_mode = (idx == 0) ? coollbm::generic::UnitMode::SI : coollbm::generic::UnitMode::Lattice;
-            commit(next, QStringLiteral("Change Unit Mode"), true, false);
+            commit(next, QStringLiteral("Change Unit Mode"), true);
         });
-        form->addRow(QStringLiteral("Unit Mode"), modeCombo);
-
-        auto* refU = makeDoubleSpin(model_.deck.reference_velocity, 1.0e-6, 1.0e5, 5, 0.1, this);
-        connect(refU, &QDoubleSpinBox::editingFinished, this, [this, refU, commit]() {
-            SimulationModel next = model_;
-            next.deck.reference_velocity = refU->value();
-            commit(next, QStringLiteral("Change Reference Velocity"), false, false);
+        addDouble(QStringLiteral("Reference Velocity"), model_.deck.reference_velocity, 1e-6, 1e6, 5, 0.1, QStringLiteral("m/s"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.reference_velocity = v; commit(next, QStringLiteral("Edit Reference Velocity"), false);
         });
-        form->addRow(QStringLiteral("Reference Velocity (m/s)"), refU);
-
-        auto* lbmU = makeDoubleSpin(model_.deck.lbm_reference_velocity, 1.0e-4, 0.35, 4, 0.01, this);
-        connect(lbmU, &QDoubleSpinBox::editingFinished, this, [this, lbmU, commit]() {
-            SimulationModel next = model_;
-            next.deck.lbm_reference_velocity = lbmU->value();
-            commit(next, QStringLiteral("Change LBM Reference Velocity"), false, false);
+        addDouble(QStringLiteral("LBM Reference Velocity"), model_.deck.lbm_reference_velocity, 1e-4, 0.35, 5, 0.01, QStringLiteral("lu/ts"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.lbm_reference_velocity = v; commit(next, QStringLiteral("Edit LBM Reference Velocity"), false);
         });
-        form->addRow(QStringLiteral("LBM Reference Velocity"), lbmU);
-
-        auto* rho = makeDoubleSpin(model_.deck.density, 1.0e-4, 50000.0, 4, 0.1, this);
-        connect(rho, &QDoubleSpinBox::editingFinished, this, [this, rho, commit]() {
-            SimulationModel next = model_;
-            next.deck.density = rho->value();
-            commit(next, QStringLiteral("Change Reference Density"), false, false);
+        addDouble(QStringLiteral("Reference Density"), model_.deck.density, 1e-5, 1e5, 5, 0.1, si ? QStringLiteral("kg/m^3") : QStringLiteral("lbm"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.density = v; commit(next, QStringLiteral("Edit Density"), false);
         });
-        form->addRow(QStringLiteral("Density (kg/m^3)"), rho);
-
-        auto* refT = makeDoubleSpin(model_.deck.reference_temperature, 0.0, 10000.0, 2, 1.0, this);
-        connect(refT, &QDoubleSpinBox::editingFinished, this, [this, refT, commit]() {
-            SimulationModel next = model_;
-            next.deck.reference_temperature = refT->value();
-            commit(next, QStringLiteral("Change Reference Temperature"), false, false);
+        addDouble(QStringLiteral("Reference Temperature"), model_.deck.reference_temperature, 0.0, 1e5, 2, 1.0, QStringLiteral("K"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.reference_temperature = v; commit(next, QStringLiteral("Edit Ref Temperature"), false);
         });
-        form->addRow(QStringLiteral("Reference Temperature (K)"), refT);
-
-        auto* tScale = makeDoubleSpin(model_.deck.temperature_scale, 1.0e-4, 1.0e5, 4, 0.1, this);
-        connect(tScale, &QDoubleSpinBox::editingFinished, this, [this, tScale, commit]() {
-            SimulationModel next = model_;
-            next.deck.temperature_scale = tScale->value();
-            commit(next, QStringLiteral("Change Temperature Scale"), false, false);
+        addDouble(QStringLiteral("Temperature Scale"), model_.deck.temperature_scale, 1e-5, 1e5, 4, 0.5, QStringLiteral("K"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.temperature_scale = v; commit(next, QStringLiteral("Edit Temperature Scale"), false);
         });
-        form->addRow(QStringLiteral("Temperature Scale"), tScale);
-    } else if (nodeKey == QStringLiteral("continua.domain")) {
-        headerTitle_->setText(QStringLiteral("Domain & Multi-GPU Split"));
-        headerSubtitle_->setText(QStringLiteral("Define physical size + cell size or explicit lattice resolution, plus MPI GPU topology."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[domain]"), bodyLayout_, form);
+        return;
+    }
 
-        auto* useSizeChk = new QCheckBox(QStringLiteral("Specify Physical Size + Cell Size (dx)"));
-        useSizeChk->setChecked(model_.deck.has_size);
-        connect(useSizeChk, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.has_size = on;
-            next.deck.has_resolution = !on;
-            if (on && next.deck.cell_size <= 0.0) next.deck.cell_size = next.deck.resolved_dx;
-            commit(next, QStringLiteral("Toggle Domain Sizing Mode"), true, false);
+    if (nodeKey == QStringLiteral("continua.lattice")) {
+        resetGrid(QStringLiteral("Lattice & Precision"));
+        addSection(QStringLiteral("[lattice]"));
+        addCombo(QStringLiteral("Momentum Velocity Set"), {QStringLiteral("D3Q19"), QStringLiteral("D3Q27")},
+                 model_.deck.velocity_set == Momentum_Lattice::Q27 ? 1 : 0, [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.velocity_set = (idx == 1) ? Momentum_Lattice::Q27 : Momentum_Lattice::Q19;
+                     commit(next, QStringLiteral("Change Velocity Set"), false);
+                 });
+        addCombo(QStringLiteral("DDF Storage"), {QStringLiteral("FP16C"), QStringLiteral("FP16S"), QStringLiteral("FP32")},
+                 model_.deck.ddf_storage == DDF_Storage::FP16C ? 0 : (model_.deck.ddf_storage == DDF_Storage::FP16S ? 1 : 2),
+                 [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.ddf_storage = (idx == 0) ? DDF_Storage::FP16C : (idx == 1 ? DDF_Storage::FP16S : DDF_Storage::FP32);
+                     commit(next, QStringLiteral("Change DDF Storage"), false);
+                 });
+        addBool(QStringLiteral("Thermal Transport"), model_.deck.thermal_enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.thermal_enabled = on; commit(next, QStringLiteral("Toggle Thermal"), false);
         });
-        form->addRow(useSizeChk);
+        addCombo(QStringLiteral("Thermal Lattice"), {QStringLiteral("D3Q7"), QStringLiteral("D3Q19")},
+                 model_.deck.thermal_lattice == Temperature_Lattice::Q19 ? 1 : 0, [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.thermal_lattice = (idx == 1) ? Temperature_Lattice::Q19 : Temperature_Lattice::Q7;
+                     commit(next, QStringLiteral("Change Thermal Lattice"), false);
+                 });
+        return;
+    }
 
-        form->addRow(QStringLiteral("Origin (x,y,z)"),
-                     makeVec3Row(model_.deck.origin, -1e6, 1e6, 4, 0.1, this, [this, commit](auto v) {
-                         SimulationModel next = model_;
-                         next.deck.origin = v;
-                         commit(next, QStringLiteral("Change Domain Origin"), true, false);
-                     }));
-
-        form->addRow(QStringLiteral("Physical Size (Lx,Ly,Lz)"),
-                     makeVec3Row(model_.deck.size, 1e-4, 1e6, 4, 0.1, this, [this, commit](auto v) {
-                         SimulationModel next = model_;
-                         next.deck.size = v;
-                         next.deck.has_size = true;
-                         commit(next, QStringLiteral("Change Domain Size"), true, false);
-                     }));
-
-        auto* dxSpin = makeDoubleSpin(model_.deck.cell_size > 0.0 ? model_.deck.cell_size : model_.deck.resolved_dx,
-                                      1e-5, 1e4, 5, 0.01, this);
-        connect(dxSpin, &QDoubleSpinBox::editingFinished, this, [this, dxSpin, commit]() {
-            SimulationModel next = model_;
-            next.deck.cell_size = dxSpin->value();
-            commit(next, QStringLiteral("Change Cell Size dx"), true, false);
+    if (nodeKey == QStringLiteral("continua.domain") || nodeKey == QStringLiteral("continua.mesh_root") || nodeKey == QStringLiteral("continua.gpu_split")) {
+        resetGrid(QStringLiteral("Mesh 1 - Domain & Decomposition"));
+        addSection(QStringLiteral("[domain]"));
+        addCombo(QStringLiteral("Sizing Method"), {QStringLiteral("Physical Size + Cell Size (dx)"), QStringLiteral("Explicit Resolution (Nx, Ny, Nz)")},
+                 model_.deck.has_size ? 0 : 1, [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.has_size = (idx == 0);
+                     next.deck.has_resolution = (idx == 1);
+                     if (next.deck.has_size && next.deck.cell_size <= 0.0) next.deck.cell_size = next.deck.resolved_dx;
+                     commit(next, QStringLiteral("Change Sizing Method"), true);
+                 });
+        addVec3(QStringLiteral("Origin (x, y, z)"), model_.deck.origin, 5, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.origin = v; commit(next, QStringLiteral("Edit Domain Origin"), true);
         });
-        form->addRow(QStringLiteral("Cell Size dx"), dxSpin);
-
-        auto* resRow = new QWidget(this);
-        auto* rh = new QHBoxLayout(resRow);
-        rh->setContentsMargins(0, 0, 0, 0);
-        auto* nx = makeIntSpin(static_cast<int>(model_.deck.resolution[0] ? model_.deck.resolution[0] : model_.deck.resolved_grid[0]), 4, 4096, resRow);
-        auto* ny = makeIntSpin(static_cast<int>(model_.deck.resolution[1] ? model_.deck.resolution[1] : model_.deck.resolved_grid[1]), 4, 4096, resRow);
-        auto* nz = makeIntSpin(static_cast<int>(model_.deck.resolution[2] ? model_.deck.resolution[2] : model_.deck.resolved_grid[2]), 4, 4096, resRow);
-        rh->addWidget(nx); rh->addWidget(ny); rh->addWidget(nz);
-        auto onRes = [this, nx, ny, nz, commit]() {
-            SimulationModel next = model_;
-            next.deck.has_resolution = true;
-            next.deck.has_size = false;
-            next.deck.resolution = {static_cast<std::uint32_t>(nx->value()),
-                                    static_cast<std::uint32_t>(ny->value()),
-                                    static_cast<std::uint32_t>(nz->value())};
-            commit(next, QStringLiteral("Change Grid Resolution"), true, false);
-        };
-        connect(nx, &QSpinBox::editingFinished, onRes);
-        connect(ny, &QSpinBox::editingFinished, onRes);
-        connect(nz, &QSpinBox::editingFinished, onRes);
-        form->addRow(QStringLiteral("Explicit Resolution (Nx,Ny,Nz)"), resRow);
-
-        auto* gpuRow = new QWidget(this);
-        auto* gh = new QHBoxLayout(gpuRow);
-        gh->setContentsMargins(0, 0, 0, 0);
-        auto* gx = makeIntSpin(static_cast<int>(model_.deck.gpu_split[0]), 1, 64, gpuRow);
-        auto* gy = makeIntSpin(static_cast<int>(model_.deck.gpu_split[1]), 1, 64, gpuRow);
-        auto* gz = makeIntSpin(static_cast<int>(model_.deck.gpu_split[2]), 1, 64, gpuRow);
-        gh->addWidget(gx); gh->addWidget(gy); gh->addWidget(gz);
-        auto onGpu = [this, gx, gy, gz, commit]() {
-            SimulationModel next = model_;
-            next.deck.gpu_split = {static_cast<std::uint32_t>(gx->value()),
-                                   static_cast<std::uint32_t>(gy->value()),
-                                   static_cast<std::uint32_t>(gz->value())};
-            commit(next, QStringLiteral("Change GPU Split"), false, false);
-        };
-        connect(gx, &QSpinBox::editingFinished, onGpu);
-        connect(gy, &QSpinBox::editingFinished, onGpu);
-        connect(gz, &QSpinBox::editingFinished, onGpu);
-        form->addRow(QStringLiteral("Multi-GPU MPI Split (X,Y,Z)"), gpuRow);
-    } else if (nodeKey == QStringLiteral("continua.lattice")) {
-        headerTitle_->setText(QStringLiteral("Lattice Velocity Set & DDF Precision"));
-        headerSubtitle_->setText(QStringLiteral("Select D3Q19 / D3Q27 momentum stencil, FP32 / FP16C storage, and optional thermal D3Q7."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[lattice]"), bodyLayout_, form);
-
-        auto* velSet = new QComboBox();
-        velSet->addItems({QStringLiteral("D3Q19"), QStringLiteral("D3Q27")});
-        velSet->setCurrentIndex(model_.deck.velocity_set == Momentum_Lattice::Q27 ? 1 : 0);
-        connect(velSet, &QComboBox::currentIndexChanged, this, [this, commit](int idx) {
-            SimulationModel next = model_;
-            next.deck.velocity_set = (idx == 1) ? Momentum_Lattice::Q27 : Momentum_Lattice::Q19;
-            commit(next, QStringLiteral("Change Velocity Set"), false, false);
+        addVec3(QStringLiteral("Size (Lx, Ly, Lz)"), model_.deck.size, 5, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.size = v; next.deck.has_size = true; next.deck.has_resolution = false;
+            commit(next, QStringLiteral("Edit Domain Size"), true);
         });
-        form->addRow(QStringLiteral("Velocity Set"), velSet);
-
-        auto* ddf = new QComboBox();
-        ddf->addItems({QStringLiteral("FP32"), QStringLiteral("FP16S"), QStringLiteral("FP16C")});
-        ddf->setCurrentIndex(model_.deck.ddf_storage == DDF_Storage::FP32 ? 0
-                               : (model_.deck.ddf_storage == DDF_Storage::FP16S ? 1 : 2));
-        connect(ddf, &QComboBox::currentIndexChanged, this, [this, commit](int idx) {
-            SimulationModel next = model_;
-            next.deck.ddf_storage = (idx == 0) ? DDF_Storage::FP32
-                                               : (idx == 1 ? DDF_Storage::FP16S : DDF_Storage::FP16C);
-            commit(next, QStringLiteral("Change DDF Storage Precision"), false, false);
+        addDouble(QStringLiteral("Cell Size dx"), model_.deck.cell_size > 0.0 ? model_.deck.cell_size : model_.deck.resolved_dx,
+                  1e-6, 1e5, 6, 0.01, lenUnit, [this, commit](double v) {
+                      SimulationModel next = model_; next.deck.cell_size = v; next.deck.has_size = true; next.deck.has_resolution = false;
+                      commit(next, QStringLiteral("Edit Cell Size"), true);
+                  });
+        const std::array<std::uint32_t, 3> curRes = {
+            model_.deck.resolution[0] ? model_.deck.resolution[0] : model_.deck.resolved_grid[0],
+            model_.deck.resolution[1] ? model_.deck.resolution[1] : model_.deck.resolved_grid[1],
+            model_.deck.resolution[2] ? model_.deck.resolution[2] : model_.deck.resolved_grid[2]};
+        addUint3(QStringLiteral("Resolution (Nx, Ny, Nz)"), curRes, 4, 8192, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.resolution = v; next.deck.has_resolution = true; next.deck.has_size = false;
+            commit(next, QStringLiteral("Edit Resolution"), true);
         });
-        form->addRow(QStringLiteral("DDF Storage Precision"), ddf);
-
-        auto* thermalChk = new QCheckBox(QStringLiteral("Enable Thermal Energy Transport (D3Q7)"));
-        thermalChk->setChecked(model_.deck.thermal_enabled);
-        connect(thermalChk, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.thermal_enabled = on;
-            commit(next, QStringLiteral("Toggle Thermal Transport"), false, false);
+        addSection(QStringLiteral("Domain Decomposition"));
+        addUint3(QStringLiteral("GPU Split (Dx, Dy, Dz)"), model_.deck.gpu_split, 1, 64, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.gpu_split = v; commit(next, QStringLiteral("Edit GPU Split"), false);
         });
-        form->addRow(thermalChk);
-    } else if (nodeKey == QStringLiteral("continua.nesting")) {
-        headerTitle_->setText(QStringLiteral("Vertical Grid Nesting"));
-        headerSubtitle_->setText(QStringLiteral("Configure 2:1 multi-level Z refinement interfaces (live cyan planes in 3D Scene)."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[nesting]"), bodyLayout_, form);
+        const SimulationDiagnostics d = model_.computeDiagnostics();
+        addReadOnly(QStringLiteral("Total GPU Ranks"), QString::number(d.totalGpus));
+        addReadOnly(QStringLiteral("Est. VRAM / GPU"), QStringLiteral("%1 MiB").arg(d.estimatedVramMiBPerGpu, 0, 'f', 1));
+        return;
+    }
 
-        auto* en = new QCheckBox(QStringLiteral("Enable Vertical Nesting"));
-        en->setChecked(model_.deck.nesting_enabled);
-        connect(en, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.nesting_enabled = on;
-            commit(next, QStringLiteral("Toggle Vertical Nesting"), true, false);
+    if (nodeKey == QStringLiteral("continua.nesting")) {
+        resetGrid(QStringLiteral("Vertical Grid Nesting"));
+        addSection(QStringLiteral("[nesting]"));
+        addBool(QStringLiteral("Enabled"), model_.deck.nesting_enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.nesting_enabled = on; commit(next, QStringLiteral("Toggle Nesting"), true);
         });
-        form->addRow(en);
-
-        QStringList zParts;
-        for (double z : model_.deck.nesting_z_interfaces) zParts << QString::number(z, 'g', 6);
-        auto* zEdit = new QLineEdit(zParts.join(QStringLiteral(", ")));
-        zEdit->setPlaceholderText(QStringLiteral("e.g. 0.4, 0.8"));
-        connect(zEdit, &QLineEdit::editingFinished, this, [this, zEdit, commit]() {
+        QStringList zList;
+        for (double z : model_.deck.nesting_z_interfaces) zList << QString::number(z, 'g', 6);
+        addText(QStringLiteral("Z Interfaces"), zList.join(QStringLiteral(", ")), [this, commit](const QString& txt) {
             SimulationModel next = model_;
             next.deck.nesting_z_interfaces.clear();
-            for (const QString& tok : zEdit->text().split(',', Qt::SkipEmptyParts)) {
+            for (const QString& tok : txt.split(',', Qt::SkipEmptyParts)) {
                 bool ok = false;
                 const double v = tok.trimmed().toDouble(&ok);
                 if (ok && v > 0.0) next.deck.nesting_z_interfaces.push_back(v);
             }
-            commit(next, QStringLiteral("Edit Nesting Z Interfaces"), true, false);
+            commit(next, QStringLiteral("Edit Nesting Z Interfaces"), true);
         });
-        form->addRow(QStringLiteral("Z Interfaces (comma-separated)"), zEdit);
-    } else if (nodeKey == QStringLiteral("continua.physics")) {
-        headerTitle_->setText(QStringLiteral("Fluid & Thermal Physics"));
-        headerSubtitle_->setText(QStringLiteral("Kinematic viscosity, thermal diffusivity, body force, Coriolis rotation, and buoyancy."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[physics]"), bodyLayout_, form);
+        const SimulationDiagnostics d = model_.computeDiagnostics();
+        addReadOnly(QStringLiteral("Nesting Levels"), QString::number(model_.deck.nesting_enabled ? (model_.deck.nesting_z_interfaces.size() + 1) : 1));
+        addReadOnly(QStringLiteral("Total Nested Cells"), QString::number(static_cast<qulonglong>(d.totalNestedCells)));
+        return;
+    }
 
-        auto* nu = makeDoubleSpin(model_.deck.kinematic_viscosity, 1e-8, 100.0, 7, 1e-5, this);
-        connect(nu, &QDoubleSpinBox::editingFinished, this, [this, nu, commit]() {
-            SimulationModel next = model_;
-            next.deck.kinematic_viscosity = nu->value();
-            commit(next, QStringLiteral("Change Kinematic Viscosity"), false, false);
+    if (nodeKey == QStringLiteral("continua.physics") || nodeKey == QStringLiteral("continua.thermal")) {
+        resetGrid(QStringLiteral("Fluid & Thermal Properties"));
+        addSection(QStringLiteral("[physics]"));
+        addDouble(QStringLiteral("Kinematic Viscosity nu"), model_.deck.kinematic_viscosity, 1e-9, 100.0, 7, 1e-5, si ? QStringLiteral("m^2/s") : QStringLiteral("lu^2/ts"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.kinematic_viscosity = v; commit(next, QStringLiteral("Edit Viscosity"), false);
         });
-        form->addRow(QStringLiteral("Kinematic Viscosity nu"), nu);
-
-        auto* alpha = makeDoubleSpin(model_.deck.thermal_diffusivity, 1e-8, 100.0, 7, 1e-5, this);
-        connect(alpha, &QDoubleSpinBox::editingFinished, this, [this, alpha, commit]() {
-            SimulationModel next = model_;
-            next.deck.thermal_diffusivity = alpha->value();
-            commit(next, QStringLiteral("Change Thermal Diffusivity"), false, false);
+        addDouble(QStringLiteral("Thermal Diffusivity alpha"), model_.deck.thermal_diffusivity, 1e-9, 100.0, 7, 1e-5, si ? QStringLiteral("m^2/s") : QStringLiteral("lu^2/ts"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.thermal_diffusivity = v; commit(next, QStringLiteral("Edit Diffusivity"), false);
         });
-        form->addRow(QStringLiteral("Thermal Diffusivity alpha"), alpha);
-
-        form->addRow(QStringLiteral("Body Force (fx,fy,fz)"),
-                     makeVec3Row(model_.deck.body_force, -1e4, 1e4, 6, 0.01, this, [this, commit](auto v) {
-                         SimulationModel next = model_;
-                         next.deck.body_force = v;
-                         commit(next, QStringLiteral("Change Body Force"), false, false);
-                     }));
-
-        form->addRow(QStringLiteral("Rotation Omega (rad/s)"),
-                     makeVec3Row(model_.deck.rotation, -1e3, 1e3, 6, 1e-4, this, [this, commit](auto v) {
-                         SimulationModel next = model_;
-                         next.deck.rotation = v;
-                         commit(next, QStringLiteral("Change Coriolis Rotation"), false, false);
-                     }));
-
-        auto* buoy = new QCheckBox(QStringLiteral("Enable Boussinesq Buoyancy"));
-        buoy->setChecked(model_.deck.buoyancy);
-        connect(buoy, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.buoyancy = on;
-            commit(next, QStringLiteral("Toggle Buoyancy"), false, false);
+        addVec3(QStringLiteral("Body Force (fx, fy, fz)"), model_.deck.body_force, 6, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.body_force = v; commit(next, QStringLiteral("Edit Body Force"), false);
         });
-        form->addRow(buoy);
-
-        form->addRow(QStringLiteral("Gravity (gx,gy,gz)"),
-                     makeVec3Row(model_.deck.gravity, -1e3, 1e3, 4, 0.1, this, [this, commit](auto v) {
-                         SimulationModel next = model_;
-                         next.deck.gravity = v;
-                         commit(next, QStringLiteral("Change Gravity Vector"), false, false);
-                     }));
-
-        auto* beta = makeDoubleSpin(model_.deck.thermal_expansion, 0.0, 10.0, 6, 1e-4, this);
-        connect(beta, &QDoubleSpinBox::editingFinished, this, [this, beta, commit]() {
-            SimulationModel next = model_;
-            next.deck.thermal_expansion = beta->value();
-            commit(next, QStringLiteral("Change Thermal Expansion"), false, false);
+        addVec3(QStringLiteral("Coriolis Rotation (wx, wy, wz)"), model_.deck.rotation, 6, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.rotation = v; commit(next, QStringLiteral("Edit Coriolis Rotation"), false);
         });
-        form->addRow(QStringLiteral("Thermal Expansion beta"), beta);
-    } else if (nodeKey == QStringLiteral("continua.sgs")) {
-        headerTitle_->setText(QStringLiteral("SGS Turbulence Model (Smagorinsky-Lilly LES)"));
-        headerSubtitle_->setText(QStringLiteral("Subgrid eddy-viscosity Smagorinsky-Lilly closure and scalar turbulent Prandtl coupling."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[physics.sgs]"), bodyLayout_, form);
-
-        auto* en = new QCheckBox(QStringLiteral("Enable Smagorinsky-Lilly SGS LES"));
-        en->setChecked(model_.deck.sgs.enabled);
-        connect(en, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.sgs.enabled = on;
-            commit(next, QStringLiteral("Toggle SGS LES"), false, false);
+        addSection(QStringLiteral("Buoyancy & Thermal"));
+        addBool(QStringLiteral("Thermal Energy Enabled"), model_.deck.thermal_enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.thermal_enabled = on; commit(next, QStringLiteral("Toggle Thermal"), false);
         });
-        form->addRow(en);
-
-        auto* cs = makeDoubleSpin(model_.deck.sgs.smagorinsky_constant, 0.0, 1.0, 4, 0.01, this);
-        connect(cs, &QDoubleSpinBox::editingFinished, this, [this, cs, commit]() {
-            SimulationModel next = model_;
-            next.deck.sgs.smagorinsky_constant = static_cast<float>(cs->value());
-            commit(next, QStringLiteral("Change Smagorinsky Constant"), false, false);
+        addBool(QStringLiteral("Boussinesq Buoyancy"), model_.deck.buoyancy, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.buoyancy = on; if (on) next.deck.thermal_enabled = true; commit(next, QStringLiteral("Toggle Buoyancy"), false);
         });
-        form->addRow(QStringLiteral("Smagorinsky Cs"), cs);
-
-        auto* prt = makeDoubleSpin(model_.deck.sgs.turbulent_prandtl, 0.1, 5.0, 3, 0.05, this);
-        connect(prt, &QDoubleSpinBox::editingFinished, this, [this, prt, commit]() {
-            SimulationModel next = model_;
-            next.deck.sgs.turbulent_prandtl = static_cast<float>(prt->value());
-            commit(next, QStringLiteral("Change Turbulent Prandtl Number"), false, false);
+        addVec3(QStringLiteral("Gravity (gx, gy, gz)"), model_.deck.gravity, 5, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.gravity = v; commit(next, QStringLiteral("Edit Gravity"), false);
         });
-        form->addRow(QStringLiteral("Turbulent Prandtl Pr_t"), prt);
-
-        auto* scChk = new QCheckBox(QStringLiteral("Couple Eddy Diffusivity to Thermal Scalar"));
-        scChk->setChecked(model_.deck.sgs.scalar_coupling);
-        connect(scChk, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.sgs.scalar_coupling = on;
-            commit(next, QStringLiteral("Toggle SGS Scalar Coupling"), false, false);
+        addDouble(QStringLiteral("Thermal Expansion beta"), model_.deck.thermal_expansion, 0.0, 10.0, 6, 1e-4, QStringLiteral("1/K"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.thermal_expansion = v; commit(next, QStringLiteral("Edit Thermal Expansion"), false);
         });
-        form->addRow(scChk);
-    } else if (nodeKey == QStringLiteral("continua.wall")) {
-        headerTitle_->setText(QStringLiteral("Equilibrium Wall Model"));
-        headerSubtitle_->setText(QStringLiteral("Log-law wall stress model for ground, obstacle/building, and SurfaceIBM walls."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[physics.wall_model]"), bodyLayout_, form);
+        return;
+    }
 
-        auto* en = new QCheckBox(QStringLiteral("Enable Equilibrium Wall Model"));
-        en->setChecked(model_.deck.wall_model.enabled);
-        connect(en, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.wall_model.enabled = on;
-            commit(next, QStringLiteral("Toggle Wall Model"), false, false);
+    if (nodeKey == QStringLiteral("continua.sgs")) {
+        resetGrid(QStringLiteral("Smagorinsky-Lilly LES"));
+        addSection(QStringLiteral("[physics.sgs]"));
+        addBool(QStringLiteral("Enabled"), model_.deck.sgs.enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.sgs.enabled = on; commit(next, QStringLiteral("Toggle SGS LES"), false);
         });
-        form->addRow(en);
-
-        auto* z0g = makeDoubleSpin(model_.deck.wall_model.z0_ground_m, 0.0, 10.0, 5, 0.005, this);
-        connect(z0g, &QDoubleSpinBox::editingFinished, this, [this, z0g, commit]() {
-            SimulationModel next = model_;
-            next.deck.wall_model.z0_ground_m = static_cast<float>(z0g->value());
-            commit(next, QStringLiteral("Change Ground Roughness z0"), false, false);
+        addDouble(QStringLiteral("Smagorinsky Constant Cs"), model_.deck.sgs.smagorinsky_constant, 0.0, 1.0, 5, 0.01, QString(), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.sgs.smagorinsky_constant = static_cast<float>(v); commit(next, QStringLiteral("Edit Cs"), false);
         });
-        form->addRow(QStringLiteral("Ground Roughness z0 (m)"), z0g);
-
-        auto* z0b = makeDoubleSpin(model_.deck.wall_model.z0_building_m, 0.0, 10.0, 5, 0.005, this);
-        connect(z0b, &QDoubleSpinBox::editingFinished, this, [this, z0b, commit]() {
-            SimulationModel next = model_;
-            next.deck.wall_model.z0_building_m = static_cast<float>(z0b->value());
-            commit(next, QStringLiteral("Change Wall Roughness z0"), false, false);
+        addBool(QStringLiteral("Scalar Coupling"), model_.deck.sgs.scalar_coupling, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.sgs.scalar_coupling = on; commit(next, QStringLiteral("Toggle SGS Scalar Coupling"), false);
         });
-        form->addRow(QStringLiteral("Vertical Wall Roughness z0 (m)"), z0b);
-
-        auto* kappa = makeDoubleSpin(model_.deck.wall_model.kappa, 0.1, 1.0, 4, 0.01, this);
-        connect(kappa, &QDoubleSpinBox::editingFinished, this, [this, kappa, commit]() {
-            SimulationModel next = model_;
-            next.deck.wall_model.kappa = static_cast<float>(kappa->value());
-            commit(next, QStringLiteral("Change von Karman kappa"), false, false);
+        addDouble(QStringLiteral("Turbulent Prandtl Pr_t"), model_.deck.sgs.turbulent_prandtl, 0.1, 10.0, 3, 0.05, QString(), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.sgs.turbulent_prandtl = static_cast<float>(v); commit(next, QStringLiteral("Edit Pr_t"), false);
         });
-        form->addRow(QStringLiteral("von Karman kappa"), kappa);
-
-        auto* sgsLay = makeIntSpin(static_cast<int>(model_.deck.wall_model.sgs_layers), 0, 16, this);
-        connect(sgsLay, &QSpinBox::editingFinished, this, [this, sgsLay, commit]() {
-            SimulationModel next = model_;
-            next.deck.wall_model.sgs_layers = static_cast<std::uint32_t>(sgsLay->value());
-            commit(next, QStringLiteral("Change Near-Wall SGS Layers"), false, false);
+        addDouble(QStringLiteral("Fixed Eddy Viscosity (-1=Auto)"), model_.deck.sgs.fixed_eddy_viscosity, -1.0, 10.0, 5, 0.01, QString(), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.sgs.fixed_eddy_viscosity = static_cast<float>(v); commit(next, QStringLiteral("Edit Fixed nu_t"), false);
         });
-        form->addRow(QStringLiteral("Near-Wall SGS Layers"), sgsLay);
-
-        auto* wmIbm = new QCheckBox(QStringLiteral("Apply Wall Model to SurfaceIBM Bodies"));
-        wmIbm->setChecked(model_.deck.wall_model.surface_ibm);
-        connect(wmIbm, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.wall_model.surface_ibm = on;
-            commit(next, QStringLiteral("Toggle Wall-Modelled SurfaceIBM"), false, false);
+        addInt(QStringLiteral("Diagnostics Interval"), static_cast<int>(model_.deck.sgs_diagnostics_interval), 0, 10000000, QStringLiteral("steps"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.sgs_diagnostics_interval = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit SGS Diagnostics Interval"), false);
         });
-        form->addRow(wmIbm);
-    } else if (nodeKey == QStringLiteral("continua.ibm")) {
-        headerTitle_->setText(QStringLiteral("SurfaceIBM Immersed Boundary"));
-        headerSubtitle_->setText(QStringLiteral("Sharp-interface Roma 3-point multi-direct-forcing immersed boundary for STL/primitives."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[physics.surface_ibm]"), bodyLayout_, form);
+        return;
+    }
 
-        auto* en = new QCheckBox(QStringLiteral("Enable SurfaceIBM"));
-        en->setChecked(model_.deck.surface_ibm.enabled);
-        connect(en, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.surface_ibm.enabled = on;
-            commit(next, QStringLiteral("Toggle SurfaceIBM"), true, false);
+    if (nodeKey == QStringLiteral("continua.wall")) {
+        resetGrid(QStringLiteral("Equilibrium Wall Model"));
+        addSection(QStringLiteral("[physics.wall_model]"));
+        addBool(QStringLiteral("Enabled"), model_.deck.wall_model.enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.wall_model.enabled = on; commit(next, QStringLiteral("Toggle Wall Model"), false);
         });
-        form->addRow(en);
-
-        auto* iters = makeIntSpin(static_cast<int>(model_.deck.surface_ibm.forcing_iterations), 1, 32, this);
-        connect(iters, &QSpinBox::editingFinished, this, [this, iters, commit]() {
-            SimulationModel next = model_;
-            next.deck.surface_ibm.forcing_iterations = static_cast<unsigned>(iters->value());
-            commit(next, QStringLiteral("Change IBM Forcing Iterations"), false, false);
+        addDouble(QStringLiteral("von Karman kappa"), model_.deck.wall_model.kappa, 0.1, 1.0, 4, 0.01, QString(), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.wall_model.kappa = static_cast<float>(v); commit(next, QStringLiteral("Edit kappa"), false);
         });
-        form->addRow(QStringLiteral("Multi-Direct Forcing Iters"), iters);
-
-        auto* spacing = makeDoubleSpin(model_.deck.surface_ibm.marker_spacing_lu, 0.25, 4.0, 3, 0.05, this);
-        connect(spacing, &QDoubleSpinBox::editingFinished, this, [this, spacing, commit]() {
-            SimulationModel next = model_;
-            next.deck.surface_ibm.marker_spacing_lu = static_cast<float>(spacing->value());
-            commit(next, QStringLiteral("Change IBM Marker Spacing"), false, false);
+        addDouble(QStringLiteral("Smooth Wall Intercept B"), model_.deck.wall_model.smooth_wall_B, 0.0, 20.0, 3, 0.1, QString(), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.wall_model.smooth_wall_B = static_cast<float>(v); commit(next, QStringLiteral("Edit Smooth Wall B"), false);
         });
-        form->addRow(QStringLiteral("Marker Spacing (lu)"), spacing);
-
-        auto* retract = makeDoubleSpin(model_.deck.surface_ibm.retraction_lu, 0.0, 2.0, 3, 0.05, this);
-        connect(retract, &QDoubleSpinBox::editingFinished, this, [this, retract, commit]() {
-            SimulationModel next = model_;
-            next.deck.surface_ibm.retraction_lu = static_cast<float>(retract->value());
-            commit(next, QStringLiteral("Change IBM Retraction"), false, false);
+        addDouble(QStringLiteral("Ground Roughness z0"), model_.deck.wall_model.z0_ground_m, 0.0, 10.0, 5, 0.005, QStringLiteral("m"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.wall_model.z0_ground_m = static_cast<float>(v); commit(next, QStringLiteral("Edit Ground z0"), false);
         });
-        form->addRow(QStringLiteral("Marker Retraction (lu)"), retract);
-    } else if (nodeKey == QStringLiteral("continua.initial")) {
-        headerTitle_->setText(QStringLiteral("Initial Conditions"));
-        headerSubtitle_->setText(QStringLiteral("Uniform initial velocity/density/temperature or external vertical profile CSV."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[initial]"), bodyLayout_, form);
-
-        form->addRow(QStringLiteral("Initial Velocity (u,v,w)"),
-                     makeVec3Row(model_.deck.initial_velocity, -1e4, 1e4, 4, 0.1, this, [this, commit](auto v) {
-                         SimulationModel next = model_;
-                         next.deck.initial_velocity = v;
-                         commit(next, QStringLiteral("Change Initial Velocity"), false, false);
-                     }));
-
-        auto* profEdit = new QLineEdit(QString::fromStdString(model_.deck.initial_profile_file));
-        auto* browseBtn = new QPushButton(QStringLiteral("Browse..."));
-        auto* row = new QWidget(this);
-        auto* rh = new QHBoxLayout(row);
-        rh->setContentsMargins(0, 0, 0, 0);
-        rh->addWidget(profEdit, 1);
-        rh->addWidget(browseBtn);
-        connect(browseBtn, &QPushButton::clicked, this, [this, profEdit, commit]() {
-            const QString p = QFileDialog::getOpenFileName(this, QStringLiteral("Select Initial Profile CSV"), QString(), QStringLiteral("CSV (*.csv *.txt);;All (*.*)"));
-            if (p.isEmpty()) return;
-            profEdit->setText(p);
-            SimulationModel next = model_;
-            next.deck.initial_profile_file = p.toStdString();
-            commit(next, QStringLiteral("Set Initial Profile File"), false, false);
+        addDouble(QStringLiteral("Vertical Wall Roughness z0"), model_.deck.wall_model.z0_building_m, 0.0, 10.0, 5, 0.005, QStringLiteral("m"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.wall_model.z0_building_m = static_cast<float>(v); commit(next, QStringLiteral("Edit Wall z0"), false);
         });
-        form->addRow(QStringLiteral("Initial Profile File"), row);
-    } else if (nodeKey == QStringLiteral("geom.root")) {
-        headerTitle_->setText(QStringLiteral("Geometry Parts"));
-        headerSubtitle_->setText(QStringLiteral("Add analytical primitives or import STL CAD meshes (live 3D Scene preview)."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("Create / Import Geometry"), bodyLayout_, form);
-        for (const QString& k : {QStringLiteral("Box"), QStringLiteral("Sphere"), QStringLiteral("Cylinder"), QStringLiteral("Stl")}) {
-            auto* b = new QPushButton(k == QStringLiteral("Stl") ? QStringLiteral("Import STL Mesh...") : QStringLiteral("Add %1 Primitive").arg(k));
-            connect(b, &QPushButton::clicked, this, [this, k]() { emit addGeometryRequested(k); });
-            form->addRow(b);
-        }
-    } else if (nodeKey.startsWith(QStringLiteral("geom.item:"))) {
+        addDouble(QStringLiteral("Molecular Viscosity"), model_.deck.wall_model.molecular_nu_m2_s, 1e-8, 1.0, 7, 1e-6, QStringLiteral("m^2/s"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.wall_model.molecular_nu_m2_s = static_cast<float>(v); commit(next, QStringLiteral("Edit Wall nu"), false);
+        });
+        addInt(QStringLiteral("Near-Wall SGS Layers"), static_cast<int>(model_.deck.wall_model.sgs_layers), 0, 32, QStringLiteral("cells"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.wall_model.sgs_layers = static_cast<std::uint32_t>(v); commit(next, QStringLiteral("Edit Wall SGS Layers"), false);
+        });
+        addBool(QStringLiteral("Apply to SurfaceIBM"), model_.deck.wall_model.surface_ibm, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.wall_model.surface_ibm = on; commit(next, QStringLiteral("Toggle Wall-Modelled IBM"), false);
+        });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("continua.ibm")) {
+        resetGrid(QStringLiteral("SurfaceIBM"));
+        addSection(QStringLiteral("[physics.surface_ibm]"));
+        addBool(QStringLiteral("Enabled"), model_.deck.surface_ibm.enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.surface_ibm.enabled = on; commit(next, QStringLiteral("Toggle SurfaceIBM"), true);
+        });
+        addCombo(QStringLiteral("Delta Kernel"), {QStringLiteral("Roma3Point")}, 0, [](int) {});
+        addCombo(QStringLiteral("Geometry Policy"), {QStringLiteral("ExteriorUnion"), QStringLiteral("AllTriangles")},
+                 model_.deck.surface_ibm.geometry_policy == coollbm::surface_ibm::GeometryPolicy::AllTriangles ? 1 : 0,
+                 [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.surface_ibm.geometry_policy = (idx == 1)
+                         ? coollbm::surface_ibm::GeometryPolicy::AllTriangles
+                         : coollbm::surface_ibm::GeometryPolicy::ExteriorUnion;
+                     commit(next, QStringLiteral("Change IBM Geometry Policy"), false);
+                 });
+        addDouble(QStringLiteral("Marker Spacing"), model_.deck.surface_ibm.marker_spacing_lu, 0.2, 4.0, 3, 0.05, QStringLiteral("lu"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.surface_ibm.marker_spacing_lu = static_cast<float>(v); commit(next, QStringLiteral("Edit IBM Marker Spacing"), false);
+        });
+        addInt(QStringLiteral("Forcing Iterations"), static_cast<int>(model_.deck.surface_ibm.forcing_iterations), 1, 64, QString(), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.surface_ibm.forcing_iterations = static_cast<unsigned>(v); commit(next, QStringLiteral("Edit IBM Forcing Iters"), false);
+        });
+        addDouble(QStringLiteral("Relaxation"), model_.deck.surface_ibm.relaxation, 0.05, 2.0, 3, 0.05, QString(), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.surface_ibm.relaxation = static_cast<float>(v); commit(next, QStringLiteral("Edit IBM Relaxation"), false);
+        });
+        addDouble(QStringLiteral("Residual Tolerance"), model_.deck.surface_ibm.residual_tolerance, 1e-7, 1.0, 6, 1e-4, QString(), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.surface_ibm.residual_tolerance = static_cast<float>(v); commit(next, QStringLiteral("Edit IBM Tolerance"), false);
+        });
+        addDouble(QStringLiteral("Retraction"), model_.deck.surface_ibm.retraction_lu, 0.0, 2.0, 3, 0.05, QStringLiteral("lu"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.surface_ibm.retraction_lu = static_cast<float>(v); commit(next, QStringLiteral("Edit IBM Retraction"), false);
+        });
+        addDouble(QStringLiteral("Support Thickness"), model_.deck.surface_ibm.support_thickness_lu, 0.1, 4.0, 3, 0.05, QStringLiteral("lu"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.surface_ibm.support_thickness_lu = static_cast<float>(v); commit(next, QStringLiteral("Edit IBM Support Thickness"), false);
+        });
+        addInt(QStringLiteral("Max Markers"), static_cast<int>(qMin<std::uint64_t>(model_.deck.surface_ibm.max_markers, 100000000ULL)), 1000, 100000000, QString(), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.surface_ibm.max_markers = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit IBM Max Markers"), false);
+        });
+        addBool(QStringLiteral("Strict Geometry"), model_.deck.surface_ibm.strict_geometry, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.surface_ibm.strict_geometry = on; commit(next, QStringLiteral("Toggle Strict IBM Geometry"), false);
+        });
+        addInt(QStringLiteral("Diagnostics Interval"), static_cast<int>(model_.deck.surface_ibm.diagnostics_interval), 0, 10000000, QStringLiteral("steps"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.surface_ibm.diagnostics_interval = static_cast<unsigned>(v); commit(next, QStringLiteral("Edit IBM Diag Interval"), false);
+        });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("continua.initial")) {
+        resetGrid(QStringLiteral("Initial Conditions"));
+        addSection(QStringLiteral("[initial]"));
+        addVec3(QStringLiteral("Velocity (u, v, w)"), model_.deck.initial_velocity, 5, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.initial_velocity = v; commit(next, QStringLiteral("Edit Initial Velocity"), false);
+        });
+        addOptionalDouble(QStringLiteral("Density"), model_.deck.initial_density, model_.deck.density, 1e-4, 1e5, 4, si ? QStringLiteral("kg/m^3") : QStringLiteral("lbm"), [this, commit](auto opt) {
+            SimulationModel next = model_; next.deck.initial_density = opt; commit(next, QStringLiteral("Edit Initial Density"), false);
+        });
+        addOptionalDouble(QStringLiteral("Temperature"), model_.deck.initial_temperature, model_.deck.reference_temperature, 0.0, 1e5, 2, QStringLiteral("K"), [this, commit](auto opt) {
+            SimulationModel next = model_; next.deck.initial_temperature = opt; commit(next, QStringLiteral("Edit Initial Temperature"), false);
+        });
+        addFile(QStringLiteral("1D Profile File"), QString::fromStdString(model_.deck.initial_profile_file),
+                QStringLiteral("Profile Data (*.csv *.txt);;All Files (*.*)"), [this, commit](const QString& p) {
+                    SimulationModel next = model_; next.deck.initial_profile_file = p.toStdString(); commit(next, QStringLiteral("Set Initial Profile File"), false);
+                });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("geom.root") || nodeKey == QStringLiteral("geom.parts")) {
+        resetGrid(QStringLiteral("Geometry Parts"));
+        addSection(QStringLiteral("Create / Import"));
+        addAction(QStringLiteral("New Block"), QStringLiteral("Add Box..."), [this]() { emit addGeometryRequested(QStringLiteral("Box")); });
+        addAction(QStringLiteral("New Sphere"), QStringLiteral("Add Sphere..."), [this]() { emit addGeometryRequested(QStringLiteral("Sphere")); });
+        addAction(QStringLiteral("New Cylinder"), QStringLiteral("Add Cylinder..."), [this]() { emit addGeometryRequested(QStringLiteral("Cylinder")); });
+        addAction(QStringLiteral("Surface Mesh"), QStringLiteral("Import STL..."), [this]() { emit addGeometryRequested(QStringLiteral("Stl")); });
+        addReadOnly(QStringLiteral("Part Count"), QString::number(model_.deck.geometries.size()));
+        return;
+    }
+
+    if (nodeKey.startsWith(QStringLiteral("geom.item:"))) {
         const int idx = nodeKey.mid(10).toInt();
         if (idx >= 0 && idx < static_cast<int>(model_.deck.geometries.size())) {
             const auto& g = model_.deck.geometries[static_cast<std::size_t>(idx)];
-            headerTitle_->setText(QStringLiteral("Geometry Part: %1").arg(QString::fromStdString(g.name)));
-            headerSubtitle_->setText(QStringLiteral("Edit geometry dimensions, STL transform, SurfaceIBM mode, and body velocity."));
-            QFormLayout* form = nullptr;
-            makeGroup(QStringLiteral("[[geometry]]"), bodyLayout_, form);
-
-            auto* nameEdit = new QLineEdit(QString::fromStdString(g.name));
-            connect(nameEdit, &QLineEdit::editingFinished, this, [this, idx, nameEdit, commit]() {
-                SimulationModel next = model_;
-                next.deck.geometries[static_cast<std::size_t>(idx)].name = nameEdit->text().toStdString();
-                commit(next, QStringLiteral("Rename Geometry Part"), true, false);
+            resetGrid(QString::fromStdString(g.name));
+            addSection(QStringLiteral("Geometry Part"));
+            addText(QStringLiteral("Name"), QString::fromStdString(g.name), [this, idx, commit](const QString& v) {
+                SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].name = v.trimmed().toStdString();
+                commit(next, QStringLiteral("Rename Part"), true);
             });
-            form->addRow(QStringLiteral("Part Name"), nameEdit);
-
-            auto* ibmChk = new QCheckBox(QStringLiteral("Use SurfaceIBM Sharp-Interface Boundary"));
-            ibmChk->setChecked(g.surface_ibm);
-            connect(ibmChk, &QCheckBox::toggled, this, [this, idx, commit](bool on) {
+            addBool(QStringLiteral("SurfaceIBM"), g.surface_ibm, [this, idx, commit](bool on) {
                 SimulationModel next = model_;
                 next.deck.geometries[static_cast<std::size_t>(idx)].surface_ibm = on;
                 if (on) next.deck.surface_ibm.enabled = true;
-                commit(next, QStringLiteral("Toggle Part SurfaceIBM"), true, false);
+                commit(next, QStringLiteral("Toggle Part SurfaceIBM"), true);
             });
-            form->addRow(ibmChk);
+            addCombo(QStringLiteral("Cell Flag"), {QStringLiteral("Solid"), QStringLiteral("Equilibrium")},
+                     g.flag == coollbm::generic::GeometryFlag::Equilibrium ? 1 : 0, [this, idx, commit](int c) {
+                         SimulationModel next = model_;
+                         next.deck.geometries[static_cast<std::size_t>(idx)].flag = (c == 1)
+                             ? coollbm::generic::GeometryFlag::Equilibrium
+                             : coollbm::generic::GeometryFlag::Solid;
+                         commit(next, QStringLiteral("Change Geometry Flag"), true);
+                     });
 
+            addSection(QStringLiteral("Shape & Transform"));
             if (g.kind == coollbm::generic::GeometryKind::Box) {
-                form->addRow(QStringLiteral("Center (x,y,z)"),
-                             makeVec3Row(g.center, -1e5, 1e5, 4, 0.1, this, [this, idx, commit](auto v) {
-                                 SimulationModel next = model_;
-                                 next.deck.geometries[static_cast<std::size_t>(idx)].has_min_max = false;
-                                 next.deck.geometries[static_cast<std::size_t>(idx)].center = v;
-                                 commit(next, QStringLiteral("Move Box Center"), true, false);
-                             }));
-                form->addRow(QStringLiteral("Size (lx,ly,lz)"),
-                             makeVec3Row(g.size, 1e-4, 1e5, 4, 0.1, this, [this, idx, commit](auto v) {
-                                 SimulationModel next = model_;
-                                 next.deck.geometries[static_cast<std::size_t>(idx)].has_min_max = false;
-                                 next.deck.geometries[static_cast<std::size_t>(idx)].size = v;
-                                 commit(next, QStringLiteral("Resize Box"), true, false);
-                             }));
-            } else if (g.kind == coollbm::generic::GeometryKind::Sphere || g.kind == coollbm::generic::GeometryKind::Cylinder) {
-                form->addRow(QStringLiteral("Center (x,y,z)"),
-                             makeVec3Row(g.center, -1e5, 1e5, 4, 0.1, this, [this, idx, commit](auto v) {
-                                 SimulationModel next = model_;
-                                 next.deck.geometries[static_cast<std::size_t>(idx)].center = v;
-                                 commit(next, QStringLiteral("Move Geometry Center"), true, false);
-                             }));
-                auto* rad = makeDoubleSpin(g.radius, 1e-4, 1e5, 4, 0.05, this);
-                connect(rad, &QDoubleSpinBox::editingFinished, this, [this, idx, rad, commit]() {
-                    SimulationModel next = model_;
-                    next.deck.geometries[static_cast<std::size_t>(idx)].radius = rad->value();
-                    commit(next, QStringLiteral("Change Radius"), true, false);
+                addBool(QStringLiteral("Use Min/Max Corners"), g.has_min_max, [this, idx, commit](bool on) {
+                    SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].has_min_max = on;
+                    commit(next, QStringLiteral("Toggle Box Corner Mode"), true);
                 });
-                form->addRow(QStringLiteral("Radius"), rad);
-                if (g.kind == coollbm::generic::GeometryKind::Cylinder) {
-                    auto* h = makeDoubleSpin(g.height, 1e-4, 1e5, 4, 0.1, this);
-                    connect(h, &QDoubleSpinBox::editingFinished, this, [this, idx, h, commit]() {
-                        SimulationModel next = model_;
-                        next.deck.geometries[static_cast<std::size_t>(idx)].height = h->value();
-                        commit(next, QStringLiteral("Change Cylinder Height"), true, false);
+                if (g.has_min_max) {
+                    addVec3(QStringLiteral("Min Corner"), g.min_corner, 5, [this, idx, commit](auto v) {
+                        SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].min_corner = v; commit(next, QStringLiteral("Edit Box Min"), true);
                     });
-                    form->addRow(QStringLiteral("Height"), h);
+                    addVec3(QStringLiteral("Max Corner"), g.max_corner, 5, [this, idx, commit](auto v) {
+                        SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].max_corner = v; commit(next, QStringLiteral("Edit Box Max"), true);
+                    });
+                } else {
+                    addVec3(QStringLiteral("Center"), g.center, 5, [this, idx, commit](auto v) {
+                        SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].center = v; commit(next, QStringLiteral("Edit Box Center"), true);
+                    });
+                    addVec3(QStringLiteral("Size"), g.size, 5, [this, idx, commit](auto v) {
+                        SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].size = v; commit(next, QStringLiteral("Edit Box Size"), true);
+                    });
                 }
+            } else if (g.kind == coollbm::generic::GeometryKind::Sphere || g.kind == coollbm::generic::GeometryKind::Cylinder) {
+                addVec3(QStringLiteral("Center"), g.center, 5, [this, idx, commit](auto v) {
+                    SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].center = v; commit(next, QStringLiteral("Edit Center"), true);
+                });
+                addDouble(QStringLiteral("Radius"), g.radius, 1e-5, 1e5, 5, 0.05, lenUnit, [this, idx, commit](double v) {
+                    SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].radius = v; commit(next, QStringLiteral("Edit Radius"), true);
+                });
+                if (g.kind == coollbm::generic::GeometryKind::Cylinder) {
+                    addDouble(QStringLiteral("Height"), g.height, 1e-5, 1e5, 5, 0.1, lenUnit, [this, idx, commit](double v) {
+                        SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].height = v; commit(next, QStringLiteral("Edit Height"), true);
+                    });
+                    const int axIdx = (g.axis == 'x' || g.axis == 'X') ? 0 : ((g.axis == 'y' || g.axis == 'Y') ? 1 : 2);
+                    addCombo(QStringLiteral("Axis"), {QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")}, axIdx, [this, idx, commit](int c) {
+                        SimulationModel next = model_;
+                        next.deck.geometries[static_cast<std::size_t>(idx)].axis = (c == 0) ? 'x' : (c == 1 ? 'y' : 'z');
+                        commit(next, QStringLiteral("Change Cylinder Axis"), true);
+                    });
+                }
+                addInt(QStringLiteral("Tessellation"), g.tessellation, 12, 256, QString(), [this, idx, commit](int v) {
+                    SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].tessellation = v; commit(next, QStringLiteral("Edit Tessellation"), true);
+                });
             } else if (g.kind == coollbm::generic::GeometryKind::Stl) {
-                auto* stlEdit = new QLineEdit(QString::fromStdString(g.file));
-                auto* browse = new QPushButton(QStringLiteral("Browse..."));
-                auto* row = new QWidget(this);
-                auto* rh = new QHBoxLayout(row);
-                rh->setContentsMargins(0, 0, 0, 0);
-                rh->addWidget(stlEdit, 1);
-                rh->addWidget(browse);
-                connect(browse, &QPushButton::clicked, this, [this, idx, stlEdit, commit]() {
-                    const QString p = QFileDialog::getOpenFileName(this, QStringLiteral("Select STL Geometry"), QString(), QStringLiteral("STL Mesh (*.stl)"));
-                    if (p.isEmpty()) return;
-                    stlEdit->setText(p);
-                    SimulationModel next = model_;
-                    next.deck.geometries[static_cast<std::size_t>(idx)].file = p.toStdString();
-                    commit(next, QStringLiteral("Change STL File"), true, false);
+                addFile(QStringLiteral("STL Mesh"), QString::fromStdString(g.file), QStringLiteral("STL Mesh (*.stl)"), [this, idx, commit](const QString& p) {
+                    SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].file = p.toStdString(); commit(next, QStringLiteral("Set STL Path"), true);
                 });
-                form->addRow(QStringLiteral("STL File"), row);
-
-                form->addRow(QStringLiteral("Translate (x,y,z)"),
-                             makeVec3Row(g.translate, -1e5, 1e5, 4, 0.1, this, [this, idx, commit](auto v) {
-                                 SimulationModel next = model_;
-                                 next.deck.geometries[static_cast<std::size_t>(idx)].translate = v;
-                                 commit(next, QStringLiteral("Translate STL"), true, false);
-                             }));
-                auto* sc = makeDoubleSpin(g.scale, 1e-5, 1e4, 5, 0.1, this);
-                connect(sc, &QDoubleSpinBox::editingFinished, this, [this, idx, sc, commit]() {
-                    SimulationModel next = model_;
-                    next.deck.geometries[static_cast<std::size_t>(idx)].scale = sc->value();
-                    commit(next, QStringLiteral("Scale STL"), true, false);
+                addVec3(QStringLiteral("Translate"), g.translate, 5, [this, idx, commit](auto v) {
+                    SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].translate = v; commit(next, QStringLiteral("Translate STL"), true);
                 });
-                form->addRow(QStringLiteral("Uniform Scale"), sc);
+                addDouble(QStringLiteral("Scale"), g.scale, 1e-6, 1e5, 5, 0.1, QString(), [this, idx, commit](double v) {
+                    SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].scale = v; commit(next, QStringLiteral("Scale STL"), true);
+                });
             }
 
-            form->addRow(QStringLiteral("Body Velocity (u,v,w)"),
-                         makeVec3Row(g.velocity, -1e4, 1e4, 4, 0.1, this, [this, idx, commit](auto v) {
-                             SimulationModel next = model_;
-                             next.deck.geometries[static_cast<std::size_t>(idx)].velocity = v;
-                             commit(next, QStringLiteral("Change Body Velocity"), false, false);
-                         }));
-
-            auto* delBtn = new QPushButton(QStringLiteral("Delete This Geometry Part"));
-            connect(delBtn, &QPushButton::clicked, this, [this, idx]() { emit removeGeometryRequested(idx); });
-            bodyLayout_->addWidget(delBtn);
+            addSection(QStringLiteral("Motion & Thermal"));
+            addVec3(QStringLiteral("Velocity (u, v, w)"), g.velocity, 5, [this, idx, commit](auto v) {
+                SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].velocity = v; commit(next, QStringLiteral("Edit Body Velocity"), false);
+            });
+            addVec3(QStringLiteral("Angular Velocity"), g.angular_velocity, 5, [this, idx, commit](auto v) {
+                SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].angular_velocity = v; commit(next, QStringLiteral("Edit Angular Velocity"), false);
+            });
+            addOptionalDouble(QStringLiteral("Surface Temperature"), g.temperature, model_.deck.reference_temperature, 0.0, 1e5, 2, QStringLiteral("K"), [this, idx, commit](auto opt) {
+                SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].temperature = opt; commit(next, QStringLiteral("Edit Part Temperature"), false);
+            });
+            addAction(QStringLiteral("Remove Part"), QStringLiteral("Delete"), [this, idx]() { emit removeGeometryRequested(idx); });
         }
-    } else if (nodeKey.startsWith(QStringLiteral("bc.face:"))) {
+        return;
+    }
+
+    if (nodeKey.startsWith(QStringLiteral("bc.face:"))) {
         const int f = nodeKey.mid(8).toInt();
         if (f >= 0 && f < 6) {
             const auto& face = model_.deck.faces[static_cast<std::size_t>(f)];
             const char* names[6] = {"West (-X)", "East (+X)", "South (-Y)", "North (+Y)", "Bottom (-Z)", "Top (+Z)"};
-            headerTitle_->setText(QStringLiteral("Boundary: %1").arg(QString::fromLatin1(names[f])));
-            headerSubtitle_->setText(QStringLiteral("Boundary type, velocity/pressure prescription, profile table, and temperature."));
-            QFormLayout* form = nullptr;
-            makeGroup(QStringLiteral("[boundaries.%1]").arg(QString::fromLatin1(coollbm::generic::face_name(static_cast<coollbm::generic::FaceId>(f)))), bodyLayout_, form);
-
-            auto* typeCombo = new QComboBox();
-            typeCombo->addItems({QStringLiteral("periodic"), QStringLiteral("wall"), QStringLiteral("free_slip"),
-                                 QStringLiteral("velocity"), QStringLiteral("pressure"), QStringLiteral("open")});
-            typeCombo->setCurrentIndex(static_cast<int>(face.type));
-            connect(typeCombo, &QComboBox::currentIndexChanged, this, [this, f, commit](int idx) {
-                SimulationModel next = model_;
-                next.deck.faces[static_cast<std::size_t>(f)].type = static_cast<coollbm::generic::BoundaryType>(idx);
-                commit(next, QStringLiteral("Change Boundary Type"), true, false);
+            resetGrid(QStringLiteral("Boundary: %1").arg(QString::fromLatin1(names[f])));
+            addSection(QStringLiteral("Boundary Specification"));
+            addCombo(QStringLiteral("Type"), {QStringLiteral("Periodic"), QStringLiteral("Wall"), QStringLiteral("Free Slip"),
+                                              QStringLiteral("Velocity Inlet"), QStringLiteral("Pressure Outlet"), QStringLiteral("Open")},
+                     static_cast<int>(face.type), [this, f, commit](int idx) {
+                         SimulationModel next = model_;
+                         next.deck.faces[static_cast<std::size_t>(f)].type = static_cast<coollbm::generic::BoundaryType>(idx);
+                         commit(next, QStringLiteral("Change Boundary Type"), true);
+                     });
+            addVec3(QStringLiteral("Velocity (u, v, w)"), face.velocity, 5, [this, f, commit](auto v) {
+                SimulationModel next = model_; next.deck.faces[static_cast<std::size_t>(f)].velocity = v; commit(next, QStringLiteral("Edit Boundary Velocity"), false);
             });
-            form->addRow(QStringLiteral("Boundary Type"), typeCombo);
-
-            form->addRow(QStringLiteral("Velocity (u,v,w)"),
-                         makeVec3Row(face.velocity, -1e4, 1e4, 4, 0.1, this, [this, f, commit](auto v) {
-                             SimulationModel next = model_;
-                             next.deck.faces[static_cast<std::size_t>(f)].velocity = v;
-                             commit(next, QStringLiteral("Change Boundary Velocity"), false, false);
-                         }));
-
-            auto* profCombo = new QComboBox();
-            profCombo->addItems({QStringLiteral("uniform"), QStringLiteral("parabolic"), QStringLiteral("table")});
-            profCombo->setCurrentIndex(static_cast<int>(face.profile));
-            connect(profCombo, &QComboBox::currentIndexChanged, this, [this, f, commit](int idx) {
-                SimulationModel next = model_;
-                next.deck.faces[static_cast<std::size_t>(f)].profile = static_cast<coollbm::generic::VelocityProfileKind>(idx);
-                commit(next, QStringLiteral("Change Inlet Velocity Profile"), false, false);
-            });
-            form->addRow(QStringLiteral("Velocity Profile"), profCombo);
-
-            auto* tempChk = new QCheckBox(QStringLiteral("Prescribe Temperature"));
-            tempChk->setChecked(face.temperature.has_value());
-            auto* tempSpin = makeDoubleSpin(face.temperature.value_or(model_.deck.reference_temperature), -1000.0, 10000.0, 2, 1.0, this);
-            tempSpin->setEnabled(face.temperature.has_value());
-            connect(tempChk, &QCheckBox::toggled, this, [this, f, tempSpin, commit](bool on) {
-                tempSpin->setEnabled(on);
-                SimulationModel next = model_;
-                if (on) next.deck.faces[static_cast<std::size_t>(f)].temperature = tempSpin->value();
-                else next.deck.faces[static_cast<std::size_t>(f)].temperature.reset();
-                commit(next, QStringLiteral("Toggle Boundary Temperature"), false, false);
-            });
-            connect(tempSpin, &QDoubleSpinBox::editingFinished, this, [this, f, tempSpin, commit]() {
-                SimulationModel next = model_;
-                next.deck.faces[static_cast<std::size_t>(f)].temperature = tempSpin->value();
-                commit(next, QStringLiteral("Change Boundary Temperature"), false, false);
-            });
-            form->addRow(tempChk, tempSpin);
-        }
-    } else if (nodeKey == QStringLiteral("bc.buffer")) {
-        headerTitle_->setText(QStringLiteral("Buffer Nudging Zone"));
-        headerSubtitle_->setText(QStringLiteral("Outflow/lateral relaxation buffer zone to suppress acoustic reflections."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[boundaries.buffer_nudging]"), bodyLayout_, form);
-
-        auto* en = new QCheckBox(QStringLiteral("Enable Buffer Nudging"));
-        en->setChecked(model_.deck.buffer_nudging.enabled);
-        connect(en, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.buffer_nudging.enabled = on;
-            commit(next, QStringLiteral("Toggle Buffer Nudging"), false, false);
-        });
-        form->addRow(en);
-
-        auto* thick = makeDoubleSpin(model_.deck.buffer_nudging.thickness, 0.0, 1e5, 3, 0.5, this);
-        connect(thick, &QDoubleSpinBox::editingFinished, this, [this, thick, commit]() {
-            SimulationModel next = model_;
-            next.deck.buffer_nudging.thickness = thick->value();
-            commit(next, QStringLiteral("Change Buffer Thickness"), false, false);
-        });
-        form->addRow(QStringLiteral("Thickness"), thick);
-
-        auto* tau = makeDoubleSpin(model_.deck.buffer_nudging.tau, 0.0, 1e5, 4, 0.1, this);
-        connect(tau, &QDoubleSpinBox::editingFinished, this, [this, tau, commit]() {
-            SimulationModel next = model_;
-            next.deck.buffer_nudging.tau = tau->value();
-            commit(next, QStringLiteral("Change Buffer Relaxation Tau"), false, false);
-        });
-        form->addRow(QStringLiteral("Relaxation Time tau"), tau);
-    } else if (nodeKey == QStringLiteral("bc.sponge")) {
-        headerTitle_->setText(QStringLiteral("Top Sponge Damping Layer"));
-        headerSubtitle_->setText(QStringLiteral("Upper-domain Rayleigh damping sponge for open/atmospheric domains."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[boundaries.top_sponge]"), bodyLayout_, form);
-        auto* en = new QCheckBox(QStringLiteral("Enable Top Sponge"));
-        en->setChecked(model_.deck.top_sponge.enabled);
-        connect(en, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.top_sponge.enabled = on;
-            commit(next, QStringLiteral("Toggle Top Sponge"), false, false);
-        });
-        form->addRow(en);
-        auto* thick = makeDoubleSpin(model_.deck.top_sponge.thickness, 0.0, 1e5, 3, 0.5, this);
-        connect(thick, &QDoubleSpinBox::editingFinished, this, [this, thick, commit]() {
-            SimulationModel next = model_;
-            next.deck.top_sponge.thickness = thick->value();
-            commit(next, QStringLiteral("Change Top Sponge Thickness"), false, false);
-        });
-        form->addRow(QStringLiteral("Thickness"), thick);
-    } else if (nodeKey == QStringLiteral("bc.vkinlet")) {
-        headerTitle_->setText(QStringLiteral("Von Karman Synthetic Turbulence Inlet"));
-        headerSubtitle_->setText(QStringLiteral("Spectral Fourier-mode von Karman synthetic turbulent inflow generator."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[boundaries.vk_inlet]"), bodyLayout_, form);
-        auto* en = new QCheckBox(QStringLiteral("Enable Von Karman Synthetic Inlet"));
-        en->setChecked(model_.deck.vk_inlet.enable);
-        connect(en, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.vk_inlet.enable = on;
-            commit(next, QStringLiteral("Toggle VK Synthetic Inlet"), false, false);
-        });
-        form->addRow(en);
-        auto* ti = makeDoubleSpin(model_.deck.vk_inlet.ti, 0.0, 1.0, 3, 0.01, this);
-        connect(ti, &QDoubleSpinBox::editingFinished, this, [this, ti, commit]() {
-            SimulationModel next = model_;
-            next.deck.vk_inlet.ti = static_cast<float>(ti->value());
-            commit(next, QStringLiteral("Change VK Turbulence Intensity"), false, false);
-        });
-        form->addRow(QStringLiteral("Turbulence Intensity (TI)"), ti);
-
-        auto* lenSpin = makeDoubleSpin(model_.deck.vk_inlet.L_si, 0.01, 1e5, 3, 1.0, this);
-        connect(lenSpin, &QDoubleSpinBox::editingFinished, this, [this, lenSpin, commit]() {
-            SimulationModel next = model_;
-            next.deck.vk_inlet.L_si = static_cast<float>(lenSpin->value());
-            commit(next, QStringLiteral("Change VK Integral Length Scale"), false, false);
-        });
-        form->addRow(QStringLiteral("Integral Length Scale L (m)"), lenSpin);
-
-        auto* modesSpin = makeIntSpin(model_.deck.vk_inlet.nmodes, 8, coollbm::bc::k_vk_nmodes_max, this);
-        connect(modesSpin, &QSpinBox::editingFinished, this, [this, modesSpin, commit]() {
-            SimulationModel next = model_;
-            next.deck.vk_inlet.nmodes = modesSpin->value();
-            commit(next, QStringLiteral("Change VK Mode Count"), false, false);
-        });
-        form->addRow(QStringLiteral("Fourier Modes"), modesSpin);
-    } else if (nodeKey == QStringLiteral("regions.particles")) {
-        headerTitle_->setText(QStringLiteral("Lagrangian Particle Advection"));
-        headerSubtitle_->setText(QStringLiteral("GPU tracer particle tracking (Euler/RK2/RK4/RK6) with VTP/VTK export."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[particles]"), bodyLayout_, form);
-        auto* en = new QCheckBox(QStringLiteral("Enable Particle Advection"));
-        en->setChecked(model_.deck.particles.enabled);
-        connect(en, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.particles.enabled = on;
-            commit(next, QStringLiteral("Toggle Particle Advection"), false, false);
-        });
-        form->addRow(en);
-
-        auto* modeCombo = new QComboBox();
-        modeCombo->addItems({QStringLiteral("prescribed"), QStringLiteral("automatic")});
-        modeCombo->setCurrentIndex(model_.deck.particles.mode == coollbm::particle_advection::Mode::Automatic ? 1 : 0);
-        connect(modeCombo, &QComboBox::currentIndexChanged, this, [this, commit](int idx) {
-            SimulationModel next = model_;
-            next.deck.particles.mode = (idx == 1) ? coollbm::particle_advection::Mode::Automatic
-                                                  : coollbm::particle_advection::Mode::Prescribed;
-            commit(next, QStringLiteral("Change Particle Seeding Mode"), false, false);
-        });
-        form->addRow(QStringLiteral("Seeding Mode"), modeCombo);
-
-        auto* intCombo = new QComboBox();
-        intCombo->addItems({QStringLiteral("euler"), QStringLiteral("heun_rk2"), QStringLiteral("rk4"), QStringLiteral("rk6")});
-        intCombo->setCurrentIndex(static_cast<int>(model_.deck.particles.integrator));
-        connect(intCombo, &QComboBox::currentIndexChanged, this, [this, commit](int idx) {
-            SimulationModel next = model_;
-            next.deck.particles.integrator = static_cast<coollbm::particle_advection::Integrator>(idx);
-            commit(next, QStringLiteral("Change Particle Integrator"), false, false);
-        });
-        form->addRow(QStringLiteral("Time Integrator"), intCombo);
-
-        auto* outIv = makeDoubleSpin(model_.deck.particles.output_interval_s.value_or(0.0), 0.0, 1e6, 4, 0.1, this);
-        connect(outIv, &QDoubleSpinBox::editingFinished, this, [this, outIv, commit]() {
-            SimulationModel next = model_;
-            if (outIv->value() > 0.0) next.deck.particles.output_interval_s = outIv->value();
-            else next.deck.particles.output_interval_s.reset();
-            commit(next, QStringLiteral("Change Particle Output Interval"), false, false);
-        });
-        form->addRow(QStringLiteral("Output Interval (s, 0=end only)"), outIv);
-
-        auto* maxP = makeIntSpin(static_cast<int>(qMin<std::uint64_t>(model_.deck.particles.max_particles, 50000000ULL)), 1, 50000000, this);
-        connect(maxP, &QSpinBox::editingFinished, this, [this, maxP, commit]() {
-            SimulationModel next = model_;
-            next.deck.particles.max_particles = static_cast<std::uint64_t>(maxP->value());
-            commit(next, QStringLiteral("Change Max Particles"), false, false);
-        });
-        form->addRow(QStringLiteral("Max Active Particles"), maxP);
-    } else if (nodeKey == QStringLiteral("derived.root")) {
-        headerTitle_->setText(QStringLiteral("Derived Parts & Post-Processing Filters"));
-        headerSubtitle_->setText(QStringLiteral("Create STAR-CCM+-style slices, clips, isosurfaces, streamlines, vector glyphs, surface LIC, or volumes."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("Create Derived Part"), bodyLayout_, form);
-        for (const QString& k : {QStringLiteral("Slice"), QStringLiteral("Clip"), QStringLiteral("BoxCrop"),
-                                 QStringLiteral("Isosurface"), QStringLiteral("Streamline"), QStringLiteral("VectorGlyph"),
-                                 QStringLiteral("SurfaceLic"), QStringLiteral("Volume"), QStringLiteral("DomainSurface"),
-                                 QStringLiteral("ParticleCloud")}) {
-            auto* b = new QPushButton(QStringLiteral("+ New %1").arg(k));
-            connect(b, &QPushButton::clicked, this, [this, k]() { emit addDerivedPartRequested(k); });
-            form->addRow(b);
-        }
-    } else if (nodeKey.startsWith(QStringLiteral("derived.item:"))) {
-        const QString id = nodeKey.mid(13);
-        int idx = -1;
-        for (int i = 0; i < model_.derivedParts.size(); ++i) {
-            if (model_.derivedParts[i].id == id) { idx = i; break; }
-        }
-        if (idx >= 0) {
-            const DerivedPartSpec& part = model_.derivedParts[idx];
-            headerTitle_->setText(QStringLiteral("%1 (%2)").arg(part.name, derivedPartKindName(part.kind)));
-            headerSubtitle_->setText(QStringLiteral("Configure filter geometry, scalar field mapping, colormap, range, and appearance."));
-
-            QFormLayout* form = nullptr;
-            makeGroup(QStringLiteral("Display & Scalar Mapping"), bodyLayout_, form);
-
-            auto* nameEdit = new QLineEdit(part.name);
-            connect(nameEdit, &QLineEdit::editingFinished, this, [this, idx, nameEdit, commit]() {
-                SimulationModel next = model_;
-                next.derivedParts[idx].name = nameEdit->text().trimmed();
-                commit(next, QStringLiteral("Rename Derived Part"), false, true);
-            });
-            form->addRow(QStringLiteral("Name"), nameEdit);
-
-            auto* fieldCombo = new QComboBox();
-            fieldCombo->setEditable(true);
-            QStringList fieldNames;
-            for (const auto& f : availableFields_) fieldNames << f.name;
-            if (fieldNames.isEmpty()) fieldNames << QStringLiteral("velocity") << QStringLiteral("u") << QStringLiteral("rho") << QStringLiteral("pressure");
-            if (!fieldNames.contains(part.fieldName)) fieldNames.prepend(part.fieldName);
-            fieldCombo->addItems(fieldNames);
-            fieldCombo->setCurrentText(part.fieldName);
-            connect(fieldCombo, &QComboBox::currentTextChanged, this, [this, idx, commit](const QString& txt) {
-                SimulationModel next = model_;
-                next.derivedParts[idx].fieldName = txt.trimmed();
-                commit(next, QStringLiteral("Change Scalar Field"), false, true);
-            });
-            form->addRow(QStringLiteral("Field Array"), fieldCombo);
-
-            auto* compCombo = new QComboBox();
-            compCombo->addItems({QStringLiteral("Magnitude"), QStringLiteral("X (0)"), QStringLiteral("Y (1)"), QStringLiteral("Z (2)")});
-            compCombo->setCurrentIndex(qBound(0, part.component + 1, 3));
-            connect(compCombo, &QComboBox::currentIndexChanged, this, [this, idx, commit](int cIdx) {
-                SimulationModel next = model_;
-                next.derivedParts[idx].component = cIdx - 1;
-                commit(next, QStringLiteral("Change Field Component"), false, true);
-            });
-            form->addRow(QStringLiteral("Component"), compCombo);
-
-            auto* cmapCombo = new QComboBox();
-            cmapCombo->setItemDelegate(new ColorMapItemDelegate(cmapCombo));
-            cmapCombo->addItems(ColorMapCatalog::instance().names());
-            cmapCombo->setCurrentText(part.colorMap);
-            connect(cmapCombo, &QComboBox::currentTextChanged, this, [this, idx, commit](const QString& cm) {
-                SimulationModel next = model_;
-                next.derivedParts[idx].colorMap = cm;
-                commit(next, QStringLiteral("Change Color Map"), false, true);
-            });
-            form->addRow(QStringLiteral("Color Map"), cmapCombo);
-
-            auto* autoChk = new QCheckBox(QStringLiteral("Auto Data Range"));
-            autoChk->setChecked(part.autoRange);
-            connect(autoChk, &QCheckBox::toggled, this, [this, idx, commit](bool on) {
-                SimulationModel next = model_;
-                next.derivedParts[idx].autoRange = on;
-                commit(next, QStringLiteral("Toggle Auto Range"), false, true);
-            });
-            form->addRow(autoChk);
-
-            auto* rMin = makeDoubleSpin(part.rangeMin, -1e9, 1e9, 4, 0.1, this);
-            auto* rMax = makeDoubleSpin(part.rangeMax, -1e9, 1e9, 4, 0.1, this);
-            rMin->setEnabled(!part.autoRange);
-            rMax->setEnabled(!part.autoRange);
-            connect(rMin, &QDoubleSpinBox::editingFinished, this, [this, idx, rMin, commit]() {
-                SimulationModel next = model_;
-                next.derivedParts[idx].rangeMin = rMin->value();
-                commit(next, QStringLiteral("Change Range Min"), false, true);
-            });
-            connect(rMax, &QDoubleSpinBox::editingFinished, this, [this, idx, rMax, commit]() {
-                SimulationModel next = model_;
-                next.derivedParts[idx].rangeMax = rMax->value();
-                commit(next, QStringLiteral("Change Range Max"), false, true);
-            });
-            form->addRow(QStringLiteral("Manual Range Min"), rMin);
-            form->addRow(QStringLiteral("Manual Range Max"), rMax);
-
-            auto* opac = makeDoubleSpin(part.opacity, 0.05, 1.0, 2, 0.05, this);
-            connect(opac, &QDoubleSpinBox::editingFinished, this, [this, idx, opac, commit]() {
-                SimulationModel next = model_;
-                next.derivedParts[idx].opacity = opac->value();
-                commit(next, QStringLiteral("Change Opacity"), false, true);
-            });
-            form->addRow(QStringLiteral("Opacity"), opac);
-
-            auto* edgesChk = new QCheckBox(QStringLiteral("Show Mesh Edges"));
-            edgesChk->setChecked(part.showEdges);
-            connect(edgesChk, &QCheckBox::toggled, this, [this, idx, commit](bool on) {
-                SimulationModel next = model_;
-                next.derivedParts[idx].showEdges = on;
-                commit(next, QStringLiteral("Toggle Mesh Edges"), false, true);
-            });
-            form->addRow(edgesChk);
-
-            // Kind-specific filter controls
-            QFormLayout* kform = nullptr;
-            makeGroup(QStringLiteral("Filter Geometry"), bodyLayout_, kform);
-            if (part.kind == DerivedPartKind::Slice || part.kind == DerivedPartKind::Clip || part.kind == DerivedPartKind::SurfaceLic) {
-                kform->addRow(QStringLiteral("Plane Origin"),
-                              makeVec3Row(part.planeOrigin, -1e5, 1e5, 4, 0.05, this, [this, idx, commit](auto v) {
-                                  SimulationModel next = model_;
-                                  next.derivedParts[idx].planeOrigin = v;
-                                  commit(next, QStringLiteral("Move Plane Origin"), false, true);
-                              }));
-                kform->addRow(QStringLiteral("Plane Normal"),
-                              makeVec3Row(part.planeNormal, -1.0, 1.0, 3, 0.1, this, [this, idx, commit](auto v) {
-                                  SimulationModel next = model_;
-                                  next.derivedParts[idx].planeNormal = v;
-                                  commit(next, QStringLiteral("Rotate Plane Normal"), false, true);
-                              }));
-                if (part.kind == DerivedPartKind::Slice) {
-                    auto* gizmo = new QCheckBox(QStringLiteral("Show Interactive 3D Plane Widget"));
-                    gizmo->setChecked(part.interactiveWidget);
-                    connect(gizmo, &QCheckBox::toggled, this, [this, idx, commit](bool on) {
-                        SimulationModel next = model_;
-                        next.derivedParts[idx].interactiveWidget = on;
-                        commit(next, QStringLiteral("Toggle 3D Plane Gizmo"), false, true);
+            addCombo(QStringLiteral("Velocity Profile"), {QStringLiteral("Uniform"), QStringLiteral("Parabolic"), QStringLiteral("Table")},
+                     static_cast<int>(face.profile), [this, f, commit](int idx) {
+                         SimulationModel next = model_;
+                         next.deck.faces[static_cast<std::size_t>(f)].profile = static_cast<coollbm::generic::VelocityProfileKind>(idx);
+                         commit(next, QStringLiteral("Change Velocity Profile"), false);
+                     });
+            addFile(QStringLiteral("Profile Table File"), QString::fromStdString(face.profile_file),
+                    QStringLiteral("CSV / Data (*.csv *.txt);;All (*.*)"), [this, f, commit](const QString& p) {
+                        SimulationModel next = model_; next.deck.faces[static_cast<std::size_t>(f)].profile_file = p.toStdString();
+                        commit(next, QStringLiteral("Set Boundary Profile File"), false);
                     });
-                    kform->addRow(gizmo);
-                }
-            } else if (part.kind == DerivedPartKind::BoxCrop) {
-                kform->addRow(QStringLiteral("Box Min"),
-                              makeVec3Row(part.boxMin, -1e5, 1e5, 4, 0.05, this, [this, idx, commit](auto v) {
-                                  SimulationModel next = model_;
-                                  next.derivedParts[idx].boxMin = v;
-                                  commit(next, QStringLiteral("Edit Crop Box Min"), false, true);
-                              }));
-                kform->addRow(QStringLiteral("Box Max"),
-                              makeVec3Row(part.boxMax, -1e5, 1e5, 4, 0.05, this, [this, idx, commit](auto v) {
-                                  SimulationModel next = model_;
-                                  next.derivedParts[idx].boxMax = v;
-                                  commit(next, QStringLiteral("Edit Crop Box Max"), false, true);
-                              }));
-            } else if (part.kind == DerivedPartKind::Isosurface) {
-                auto* p90 = new QCheckBox(QStringLiteral("Auto P90 Quantile Isovalue"));
-                p90->setChecked(part.autoP90Iso);
-                connect(p90, &QCheckBox::toggled, this, [this, idx, commit](bool on) {
-                    SimulationModel next = model_;
-                    next.derivedParts[idx].autoP90Iso = on;
-                    commit(next, QStringLiteral("Toggle Auto P90 Isosurface"), false, true);
-                });
-                kform->addRow(p90);
-                QStringList vals;
-                for (double v : part.isoValues) vals << QString::number(v, 'g', 5);
-                auto* isoEdit = new QLineEdit(vals.join(QStringLiteral(", ")));
-                isoEdit->setPlaceholderText(QStringLiteral("e.g. 0.5, 1.0"));
-                connect(isoEdit, &QLineEdit::editingFinished, this, [this, idx, isoEdit, commit]() {
-                    SimulationModel next = model_;
-                    next.derivedParts[idx].isoValues.clear();
-                    for (const QString& t : isoEdit->text().split(',', Qt::SkipEmptyParts)) {
-                        bool ok = false;
-                        const double v = t.trimmed().toDouble(&ok);
-                        if (ok) next.derivedParts[idx].isoValues.append(v);
-                    }
-                    if (!next.derivedParts[idx].isoValues.isEmpty()) next.derivedParts[idx].autoP90Iso = false;
-                    commit(next, QStringLiteral("Edit Isosurface Values"), false, true);
-                });
-                kform->addRow(QStringLiteral("Iso Values"), isoEdit);
-            } else if (part.kind == DerivedPartKind::Streamline) {
-                kform->addRow(QStringLiteral("Seed Rake Start"),
-                              makeVec3Row(part.seedStart, -1e5, 1e5, 4, 0.05, this, [this, idx, commit](auto v) {
-                                  SimulationModel next = model_;
-                                  next.derivedParts[idx].seedStart = v;
-                                  commit(next, QStringLiteral("Move Streamline Rake Start"), false, true);
-                              }));
-                kform->addRow(QStringLiteral("Seed Rake End"),
-                              makeVec3Row(part.seedEnd, -1e5, 1e5, 4, 0.05, this, [this, idx, commit](auto v) {
-                                  SimulationModel next = model_;
-                                  next.derivedParts[idx].seedEnd = v;
-                                  commit(next, QStringLiteral("Move Streamline Rake End"), false, true);
-                              }));
-                auto* sc = makeIntSpin(part.seedCount, 2, 200, this);
-                connect(sc, &QSpinBox::editingFinished, this, [this, idx, sc, commit]() {
-                    SimulationModel next = model_;
-                    next.derivedParts[idx].seedCount = sc->value();
-                    commit(next, QStringLiteral("Change Streamline Seed Count"), false, true);
-                });
-                kform->addRow(QStringLiteral("Seed Count"), sc);
-            } else if (part.kind == DerivedPartKind::VectorGlyph) {
-                auto* stride = makeIntSpin(part.glyphStride, 1, 200, this);
-                connect(stride, &QSpinBox::editingFinished, this, [this, idx, stride, commit]() {
-                    SimulationModel next = model_;
-                    next.derivedParts[idx].glyphStride = stride->value();
-                    commit(next, QStringLiteral("Change Glyph Stride"), false, true);
-                });
-                kform->addRow(QStringLiteral("Sampling Stride"), stride);
-                auto* scale = makeDoubleSpin(part.glyphScale, 0.05, 20.0, 2, 0.1, this);
-                connect(scale, &QDoubleSpinBox::editingFinished, this, [this, idx, scale, commit]() {
-                    SimulationModel next = model_;
-                    next.derivedParts[idx].glyphScale = scale->value();
-                    commit(next, QStringLiteral("Change Glyph Scale"), false, true);
-                });
-                kform->addRow(QStringLiteral("Arrow Scale"), scale);
-            }
-
-            auto* delBtn = new QPushButton(QStringLiteral("Delete Derived Part"));
-            connect(delBtn, &QPushButton::clicked, this, [this, id]() { emit removeDerivedPartRequested(id); });
-            bodyLayout_->addWidget(delBtn);
-        }
-    } else if (nodeKey == QStringLiteral("solver.time") || nodeKey == QStringLiteral("solver.root")) {
-        headerTitle_->setText(QStringLiteral("Time Stepping Control"));
-        headerSubtitle_->setText(QStringLiteral("Configure total lattice steps or physical simulation duration."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[time]"), bodyLayout_, form);
-
-        auto* useSteps = new QCheckBox(QStringLiteral("Control by Explicit Step Count"));
-        useSteps->setChecked(model_.deck.has_steps);
-        connect(useSteps, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.has_steps = on;
-            next.deck.has_duration = !on;
-            commit(next, QStringLiteral("Toggle Step/Duration Mode"), false, false);
-        });
-        form->addRow(useSteps);
-
-        auto* stepsSpin = makeIntSpin(static_cast<int>(qMin<std::uint64_t>(model_.deck.steps ? model_.deck.steps : model_.deck.resolved_steps, 2000000000ULL)), 1, 2000000000, this);
-        connect(stepsSpin, &QSpinBox::editingFinished, this, [this, stepsSpin, commit]() {
-            SimulationModel next = model_;
-            next.deck.has_steps = true;
-            next.deck.has_duration = false;
-            next.deck.steps = static_cast<std::uint64_t>(stepsSpin->value());
-            commit(next, QStringLiteral("Change Total Steps"), false, false);
-        });
-        form->addRow(QStringLiteral("Steps"), stepsSpin);
-
-        auto* durSpin = makeDoubleSpin(model_.deck.duration, 0.0, 1e8, 4, 1.0, this);
-        connect(durSpin, &QDoubleSpinBox::editingFinished, this, [this, durSpin, commit]() {
-            SimulationModel next = model_;
-            next.deck.has_duration = true;
-            next.deck.has_steps = false;
-            next.deck.duration = durSpin->value();
-            commit(next, QStringLiteral("Change Physical Duration"), false, false);
-        });
-        form->addRow(QStringLiteral("Physical Duration (s)"), durSpin);
-    } else if (nodeKey == QStringLiteral("solver.stats")) {
-        headerTitle_->setText(QStringLiteral("Time-Averaged Statistics & Turbulence"));
-        headerSubtitle_->setText(QStringLiteral("Mean velocity, TKE, Reynolds stress tensor, and velocity skewness accumulation."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[statistics]"), bodyLayout_, form);
-        auto* en = new QCheckBox(QStringLiteral("Enable Time-Averaging Statistics"));
-        en->setChecked(model_.deck.statistics_enabled);
-        connect(en, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.statistics_enabled = on;
-            commit(next, QStringLiteral("Toggle Statistics"), false, false);
-        });
-        form->addRow(en);
-        auto* win = makeIntSpin(static_cast<int>(model_.deck.statistics_window_steps), 0, 100000000, this);
-        connect(win, &QSpinBox::editingFinished, this, [this, win, commit]() {
-            SimulationModel next = model_;
-            next.deck.statistics_window_steps = static_cast<std::uint64_t>(win->value());
-            commit(next, QStringLiteral("Change Statistics Window"), false, false);
-        });
-        form->addRow(QStringLiteral("Averaging Window (steps)"), win);
-        auto* tke = new QCheckBox(QStringLiteral("Output TKE"));
-        tke->setChecked(model_.deck.statistics_turbulence.tke);
-        connect(tke, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.deck.statistics_turbulence.tke = on;
-            commit(next, QStringLiteral("Toggle TKE Output"), false, false);
-        });
-        form->addRow(tke);
-    } else if (nodeKey == QStringLiteral("solver.output")) {
-        headerTitle_->setText(QStringLiteral("Output Formats & Cadence"));
-        headerSubtitle_->setText(QStringLiteral("Select VTK, VTKHDF, NetCDF, raw VTK, and unsteady field export interval."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("[output]"), bodyLayout_, form);
-        auto addChk = [&](const QString& lbl, bool val, auto setter) {
-            auto* c = new QCheckBox(lbl);
-            c->setChecked(val);
-            connect(c, &QCheckBox::toggled, this, [this, setter, commit, lbl](bool on) {
-                SimulationModel next = model_;
-                setter(next, on);
-                commit(next, QStringLiteral("Toggle %1").arg(lbl), false, false);
+            addOptionalDouble(QStringLiteral("Density"), face.density, model_.deck.density, 1e-4, 1e5, 4, si ? QStringLiteral("kg/m^3") : QStringLiteral("lbm"), [this, f, commit](auto opt) {
+                SimulationModel next = model_; next.deck.faces[static_cast<std::size_t>(f)].density = opt; commit(next, QStringLiteral("Edit Boundary Density"), false);
             });
-            form->addRow(c);
-        };
-        addChk(QStringLiteral("Write VTK Legacy (.vtk)"), model_.deck.output_vtk, [](SimulationModel& m, bool v) { m.deck.output_vtk = v; });
-        addChk(QStringLiteral("Write VTKHDF (.vtkhdf)"), model_.deck.output_vtkhdf, [](SimulationModel& m, bool v) { m.deck.output_vtkhdf = v; });
-        addChk(QStringLiteral("Write NetCDF (.nc)"), model_.deck.output_netcdf, [](SimulationModel& m, bool v) { m.deck.output_netcdf = v; });
-        addChk(QStringLiteral("Write Raw VTK"), model_.deck.output_raw_vtk, [](SimulationModel& m, bool v) { m.deck.output_raw_vtk = v; });
+            addOptionalDouble(QStringLiteral("Temperature"), face.temperature, model_.deck.reference_temperature, 0.0, 1e5, 2, QStringLiteral("K"), [this, f, commit](auto opt) {
+                SimulationModel next = model_; next.deck.faces[static_cast<std::size_t>(f)].temperature = opt; commit(next, QStringLiteral("Edit Boundary Temperature"), false);
+            });
+        }
+        return;
+    }
 
-        auto* iv = makeIntSpin(static_cast<int>(model_.deck.unsteady_interval), 0, 10000000, this);
-        connect(iv, &QSpinBox::editingFinished, this, [this, iv, commit]() {
-            SimulationModel next = model_;
-            next.deck.unsteady_interval = static_cast<std::uint64_t>(iv->value());
-            commit(next, QStringLiteral("Change Unsteady Export Interval"), false, false);
+    if (nodeKey == QStringLiteral("bc.buffer")) {
+        resetGrid(QStringLiteral("Buffer Nudging"));
+        addSection(QStringLiteral("[boundaries.buffer_nudging]"));
+        addBool(QStringLiteral("Enabled"), model_.deck.buffer_nudging.enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.buffer_nudging.enabled = on; commit(next, QStringLiteral("Toggle Buffer Nudging"), false);
         });
-        form->addRow(QStringLiteral("Unsteady Interval (steps)"), iv);
-    } else if (nodeKey == QStringLiteral("probes.root")) {
-        headerTitle_->setText(QStringLiteral("Point & Line Probes"));
-        headerSubtitle_->setText(QStringLiteral("Sample live velocity time histories and CSV profiles during solve."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("Create Probe"), bodyLayout_, form);
-        auto* pBtn = new QPushButton(QStringLiteral("+ Add Point Probe"));
-        auto* lBtn = new QPushButton(QStringLiteral("+ Add Line Probe"));
-        connect(pBtn, &QPushButton::clicked, this, [this]() { emit addProbeRequested(false); });
-        connect(lBtn, &QPushButton::clicked, this, [this]() { emit addProbeRequested(true); });
-        form->addRow(pBtn);
-        form->addRow(lBtn);
-    } else if (nodeKey.startsWith(QStringLiteral("probes.item:"))) {
+        addDouble(QStringLiteral("Thickness"), model_.deck.buffer_nudging.thickness, 0.0, 1e5, 4, 0.5, lenUnit, [this, commit](double v) {
+            SimulationModel next = model_; next.deck.buffer_nudging.thickness = v; commit(next, QStringLiteral("Edit Buffer Thickness"), false);
+        });
+        addInt(QStringLiteral("Explicit Cells (0=Auto)"), model_.deck.buffer_nudging.cells, 0, 2048, QStringLiteral("cells"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.buffer_nudging.cells = v; commit(next, QStringLiteral("Edit Buffer Cells"), false);
+        });
+        addDouble(QStringLiteral("Relaxation tau"), model_.deck.buffer_nudging.tau, 0.0, 1e5, 4, 0.1, timeUnit, [this, commit](double v) {
+            SimulationModel next = model_; next.deck.buffer_nudging.tau = v; commit(next, QStringLiteral("Edit Buffer tau"), false);
+        });
+        addBool(QStringLiteral("Nudge Vertical Velocity"), model_.deck.buffer_nudging.nudge_vertical, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.buffer_nudging.nudge_vertical = on; commit(next, QStringLiteral("Toggle Buffer Vertical Nudging"), false);
+        });
+        const QStringList faces = {QStringLiteral("none"), QStringLiteral("west"), QStringLiteral("east"), QStringLiteral("south"), QStringLiteral("north")};
+        addCombo(QStringLiteral("Downstream Face"), faces, qMax(0, faces.indexOf(QString::fromStdString(model_.deck.buffer_nudging.downstream_face))), [this, faces, commit](int idx) {
+            SimulationModel next = model_; next.deck.buffer_nudging.downstream_face = faces[idx].toStdString(); commit(next, QStringLiteral("Change Buffer Downstream Face"), false);
+        });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("bc.sponge")) {
+        resetGrid(QStringLiteral("Top Sponge Layer"));
+        addSection(QStringLiteral("[boundaries.top_sponge]"));
+        addBool(QStringLiteral("Enabled"), model_.deck.top_sponge.enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.top_sponge.enabled = on; commit(next, QStringLiteral("Toggle Top Sponge"), false);
+        });
+        addDouble(QStringLiteral("Thickness"), model_.deck.top_sponge.thickness, 0.0, 1e5, 4, 0.5, lenUnit, [this, commit](double v) {
+            SimulationModel next = model_; next.deck.top_sponge.thickness = v; commit(next, QStringLiteral("Edit Sponge Thickness"), false);
+        });
+        addInt(QStringLiteral("Explicit Cells (0=Auto)"), model_.deck.top_sponge.cells, 0, 2048, QStringLiteral("cells"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.top_sponge.cells = v; commit(next, QStringLiteral("Edit Sponge Cells"), false);
+        });
+        addDouble(QStringLiteral("Relaxation tau"), model_.deck.top_sponge.tau, 0.0, 1e5, 4, 0.1, timeUnit, [this, commit](double v) {
+            SimulationModel next = model_; next.deck.top_sponge.tau = v; commit(next, QStringLiteral("Edit Sponge tau"), false);
+        });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("bc.vkinlet")) {
+        resetGrid(QStringLiteral("Von Karman Synthetic Inlet"));
+        addSection(QStringLiteral("[boundaries.vk_inlet]"));
+        addBool(QStringLiteral("Enabled"), model_.deck.vk_inlet.enable, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.vk_inlet.enable = on; commit(next, QStringLiteral("Toggle VK Inlet"), false);
+        });
+        addDouble(QStringLiteral("Turbulence Intensity (TI)"), model_.deck.vk_inlet.ti, 0.0, 1.0, 4, 0.01, QString(), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.vk_inlet.ti = static_cast<float>(v); commit(next, QStringLiteral("Edit VK TI"), false);
+        });
+        addDouble(QStringLiteral("Velocity RMS sigma"), model_.deck.vk_inlet.sigma_si, 0.0, 1000.0, 4, 0.1, velUnit, [this, commit](double v) {
+            SimulationModel next = model_; next.deck.vk_inlet.sigma_si = static_cast<float>(v); commit(next, QStringLiteral("Edit VK Sigma"), false);
+        });
+        addDouble(QStringLiteral("Integral Length Scale L"), model_.deck.vk_inlet.L_si, 1e-4, 1e5, 4, 1.0, lenUnit, [this, commit](double v) {
+            SimulationModel next = model_; next.deck.vk_inlet.L_si = static_cast<float>(v); commit(next, QStringLiteral("Edit VK Length Scale"), false);
+        });
+        addInt(QStringLiteral("Fourier Modes"), model_.deck.vk_inlet.nmodes, 8, coollbm::bc::k_vk_nmodes_max, QString(), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.vk_inlet.nmodes = v; commit(next, QStringLiteral("Edit VK Modes"), false);
+        });
+        addInt(QStringLiteral("Random Seed"), static_cast<int>(model_.deck.vk_inlet.seed), 0, 2147483647, QString(), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.vk_inlet.seed = static_cast<coollbm::core::ulong>(v); commit(next, QStringLiteral("Edit VK Seed"), false);
+        });
+        addInt(QStringLiteral("Update Stride"), model_.deck.vk_inlet.update_stride, 1, 1000, QStringLiteral("steps"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.vk_inlet.update_stride = v; commit(next, QStringLiteral("Edit VK Stride"), false);
+        });
+        addCombo(QStringLiteral("Convective Velocity Mode"), {QStringLiteral("Norm Mean"), QStringLiteral("Normal Component")},
+                 static_cast<int>(model_.deck.vk_inlet.uc_mode), [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.vk_inlet.uc_mode = static_cast<coollbm::bc::VkInletUcMode>(idx);
+                     commit(next, QStringLiteral("Change VK Uc Mode"), false);
+                 });
+        addCombo(QStringLiteral("Face Selection Mode"),
+                 {QStringLiteral("Auto Sides"), QStringLiteral("Target Inflow"), QStringLiteral("Exclude Downstream"),
+                  QStringLiteral("Exclude Downstream Sides"), QStringLiteral("All Sides"), QStringLiteral("All Selected")},
+                 static_cast<int>(model_.deck.vk_inlet.face_mode), [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.vk_inlet.face_mode = static_cast<coollbm::bc::VkInletFaceMode>(idx);
+                     commit(next, QStringLiteral("Change VK Face Mode"), false);
+                 });
+        addBool(QStringLiteral("Inflow Only"), model_.deck.vk_inlet.inflow_only, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.vk_inlet.inflow_only = on; commit(next, QStringLiteral("Toggle VK Inflow Only"), false);
+        });
+        addBool(QStringLiteral("Same Realization All Faces"), model_.deck.vk_inlet.same_realization_all_faces, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.vk_inlet.same_realization_all_faces = on; commit(next, QStringLiteral("Toggle VK Same Realization"), false);
+        });
+        addBool(QStringLiteral("Stride Interpolation"), model_.deck.vk_inlet.stride_interpolation, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.vk_inlet.stride_interpolation = on; commit(next, QStringLiteral("Toggle VK Stride Interp"), false);
+        });
+        addVec3(QStringLiteral("Anisotropy Scale (ax, ay, az)"),
+                {model_.deck.vk_inlet.anisotropy_scale.x, model_.deck.vk_inlet.anisotropy_scale.y, model_.deck.vk_inlet.anisotropy_scale.z}, 3,
+                [this, commit](auto v) {
+                    SimulationModel next = model_;
+                    next.deck.vk_inlet.anisotropy_scale = float3(static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2]));
+                    commit(next, QStringLiteral("Edit VK Anisotropy"), false);
+                });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("solver.time") || nodeKey == QStringLiteral("solver.root") || nodeKey == QStringLiteral("stopping.root")) {
+        resetGrid(QStringLiteral("Time Marching & Stopping Criteria"));
+        addSection(QStringLiteral("[time]"));
+        addCombo(QStringLiteral("Stopping Mode"), {QStringLiteral("Maximum Steps"), QStringLiteral("Maximum Physical Time")},
+                 model_.deck.has_steps ? 0 : 1, [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.has_steps = (idx == 0);
+                     next.deck.has_duration = (idx == 1);
+                     commit(next, QStringLiteral("Change Stopping Criterion"), false);
+                 });
+        addInt(QStringLiteral("Maximum Steps"),
+               static_cast<int>(qMin<std::uint64_t>(model_.deck.steps ? model_.deck.steps : model_.deck.resolved_steps, 2000000000ULL)),
+               1, 2000000000, QStringLiteral("steps"), [this, commit](int v) {
+                   SimulationModel next = model_; next.deck.steps = static_cast<std::uint64_t>(v); next.deck.has_steps = true; next.deck.has_duration = false;
+                   commit(next, QStringLiteral("Edit Maximum Steps"), false);
+               });
+        addDouble(QStringLiteral("Maximum Physical Time"), model_.deck.duration, 0.0, 1e9, 5, 1.0, QStringLiteral("s"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.duration = v; next.deck.has_duration = true; next.deck.has_steps = false;
+            commit(next, QStringLiteral("Edit Physical Duration"), false);
+        });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("solver.stats")) {
+        resetGrid(QStringLiteral("Field Mean & Turbulence Statistics"));
+        addSection(QStringLiteral("[statistics]"));
+        addBool(QStringLiteral("Enabled"), model_.deck.statistics_enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.statistics_enabled = on; commit(next, QStringLiteral("Toggle Statistics"), false);
+        });
+        addInt(QStringLiteral("Start Step"), static_cast<int>(model_.deck.statistics_start_step), 0, 2000000000, QStringLiteral("steps"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.statistics_start_step = static_cast<std::uint64_t>(v); next.deck.has_statistics_start_step = (v > 0);
+            commit(next, QStringLiteral("Edit Statistics Start Step"), false);
+        });
+        addInt(QStringLiteral("Window Steps"), static_cast<int>(model_.deck.statistics_window_steps), 0, 2000000000, QStringLiteral("steps"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.statistics_window_steps = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Statistics Window"), false);
+        });
+        addInt(QStringLiteral("Sampling Stride"), static_cast<int>(model_.deck.statistics_stride), 1, 100000, QStringLiteral("steps"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.statistics_stride = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Statistics Stride"), false);
+        });
+        addBool(QStringLiteral("Turbulent Kinetic Energy (TKE)"), model_.deck.statistics_turbulence.tke, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.statistics_turbulence.tke = on; commit(next, QStringLiteral("Toggle TKE"), false);
+        });
+        addBool(QStringLiteral("Turbulence Intensity (TI)"), model_.deck.statistics_turbulence.ti, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.statistics_turbulence.ti = on; commit(next, QStringLiteral("Toggle TI"), false);
+        });
+        addBool(QStringLiteral("Turbulent Length Scale (TLS)"), model_.deck.statistics_turbulence.tls, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.statistics_turbulence.tls = on; commit(next, QStringLiteral("Toggle TLS"), false);
+        });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("solver.particles")) {
+        resetGrid(QStringLiteral("Lagrangian Particle Advection"));
+        addSection(QStringLiteral("[particles]"));
+        addBool(QStringLiteral("Enabled"), model_.deck.particles.enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.particles.enabled = on; commit(next, QStringLiteral("Toggle Particles"), false);
+        });
+        addCombo(QStringLiteral("Injection Mode"), {QStringLiteral("Prescribed (Seed File)"), QStringLiteral("Automatic (Box Array)")},
+                 model_.deck.particles.mode == coollbm::particle_advection::Mode::Automatic ? 1 : 0, [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.particles.mode = (idx == 1) ? coollbm::particle_advection::Mode::Automatic : coollbm::particle_advection::Mode::Prescribed;
+                     commit(next, QStringLiteral("Change Particle Mode"), false);
+                 });
+        addCombo(QStringLiteral("Time Integrator"), {QStringLiteral("Euler"), QStringLiteral("Heun RK2"), QStringLiteral("RK4"), QStringLiteral("RK6")},
+                 static_cast<int>(model_.deck.particles.integrator), [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.particles.integrator = static_cast<coollbm::particle_advection::Integrator>(idx);
+                     commit(next, QStringLiteral("Change Particle Integrator"), false);
+                 });
+        addFile(QStringLiteral("Seed File"), QString::fromStdString(model_.deck.particles.particle_file.generic_string()),
+                QStringLiteral("Seed Files (*.txt *.csv);;All (*.*)"), [this, commit](const QString& p) {
+                    SimulationModel next = model_; next.deck.particles.particle_file = p.toStdString(); commit(next, QStringLiteral("Set Particle Seed File"), false);
+                });
+        addOptionalDouble(QStringLiteral("Release Time"), model_.deck.particles.release_time_s, 0.0, 0.0, 1e7, 4, QStringLiteral("s"), [this, commit](auto opt) {
+            SimulationModel next = model_; next.deck.particles.release_time_s = opt; commit(next, QStringLiteral("Edit Particle Release Time"), false);
+        });
+        addOptionalDouble(QStringLiteral("Release Interval"), model_.deck.particles.release_interval_s, 0.25, 1e-6, 1e7, 4, QStringLiteral("s"), [this, commit](auto opt) {
+            SimulationModel next = model_; next.deck.particles.release_interval_s = opt; commit(next, QStringLiteral("Edit Particle Release Interval"), false);
+        });
+        addOptionalDouble(QStringLiteral("Particle Lifetime"), model_.deck.particles.lifetime_s, 10.0, 1e-6, 1e7, 4, QStringLiteral("s"), [this, commit](auto opt) {
+            SimulationModel next = model_; next.deck.particles.lifetime_s = opt; commit(next, QStringLiteral("Edit Particle Lifetime"), false);
+        });
+        addOptionalDouble(QStringLiteral("Output Interval"), model_.deck.particles.output_interval_s, 0.5, 1e-6, 1e7, 4, QStringLiteral("s"), [this, commit](auto opt) {
+            SimulationModel next = model_; next.deck.particles.output_interval_s = opt; commit(next, QStringLiteral("Edit Particle Output Interval"), false);
+        });
+        addInt(QStringLiteral("Max Active Particles"), static_cast<int>(qMin<std::uint64_t>(model_.deck.particles.max_particles, 50000000ULL)), 1, 50000000, QString(), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.particles.max_particles = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Max Particles"), false);
+        });
+        addSection(QStringLiteral("Automatic Injector Bounds"));
+        addVec3(QStringLiteral("Box Min"), model_.deck.particles.automatic_min_m.value_or(std::array<double, 3>{0.0, 0.0, 0.0}), 4, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.particles.automatic_min_m = v; commit(next, QStringLiteral("Edit Auto Particle Min"), false);
+        });
+        addVec3(QStringLiteral("Box Max"), model_.deck.particles.automatic_max_m.value_or(std::array<double, 3>{1.0, 1.0, 1.0}), 4, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.particles.automatic_max_m = v; commit(next, QStringLiteral("Edit Auto Particle Max"), false);
+        });
+        addVec3(QStringLiteral("Spacing"), model_.deck.particles.automatic_spacing_m.value_or(std::array<double, 3>{0.1, 0.1, 0.1}), 4, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.particles.automatic_spacing_m = v; commit(next, QStringLiteral("Edit Auto Particle Spacing"), false);
+        });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("solver.output")) {
+        resetGrid(QStringLiteral("Auto-Save & Export"));
+        addSection(QStringLiteral("[output]"));
+        addText(QStringLiteral("Directory"), QString::fromStdString(model_.deck.output_dir), [this, commit](const QString& v) {
+            SimulationModel next = model_; next.deck.output_dir = v.trimmed().toStdString(); commit(next, QStringLiteral("Edit Output Dir"), false);
+        });
+        addText(QStringLiteral("Filename Prefix"), QString::fromStdString(model_.deck.output_prefix), [this, commit](const QString& v) {
+            SimulationModel next = model_; next.deck.output_prefix = v.trimmed().toStdString(); commit(next, QStringLiteral("Edit Output Prefix"), false);
+        });
+        addBool(QStringLiteral("Legacy VTK (.vtk)"), model_.deck.output_vtk, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.output_vtk = on; commit(next, QStringLiteral("Toggle VTK Output"), false);
+        });
+        addBool(QStringLiteral("VTKHDF (.vtkhdf)"), model_.deck.output_vtkhdf, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.output_vtkhdf = on; commit(next, QStringLiteral("Toggle VTKHDF Output"), false);
+        });
+        addBool(QStringLiteral("NetCDF (.nc)"), model_.deck.output_netcdf, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.output_netcdf = on; commit(next, QStringLiteral("Toggle NetCDF Output"), false);
+        });
+        addBool(QStringLiteral("Raw VTK"), model_.deck.output_raw_vtk, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.output_raw_vtk = on; commit(next, QStringLiteral("Toggle Raw VTK"), false);
+        });
+        addInt(QStringLiteral("Unsteady Interval"), static_cast<int>(model_.deck.unsteady_interval), 0, 100000000, QStringLiteral("steps"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.unsteady_interval = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Unsteady Interval"), false);
+        });
+        addInt(QStringLiteral("Unsteady Start Step"), static_cast<int>(model_.deck.unsteady_start_step), 0, 100000000, QStringLiteral("steps"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.unsteady_start_step = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Unsteady Start"), false);
+        });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("derived.root")) {
+        resetGrid(QStringLiteral("Derived Parts"));
+        addSection(QStringLiteral("Create Derived Part"));
+        addAction(QStringLiteral("Section"), QStringLiteral("New Plane Section"), [this]() { emit addDerivedPartRequested(QStringLiteral("Plane Section")); });
+        addAction(QStringLiteral("Clip"), QStringLiteral("New Clip"), [this]() { emit addDerivedPartRequested(QStringLiteral("Clip")); });
+        addAction(QStringLiteral("Threshold"), QStringLiteral("New Box Threshold"), [this]() { emit addDerivedPartRequested(QStringLiteral("Box Threshold")); });
+        addAction(QStringLiteral("Isosurface"), QStringLiteral("New Isosurface"), [this]() { emit addDerivedPartRequested(QStringLiteral("Isosurface")); });
+        addAction(QStringLiteral("Streamline"), QStringLiteral("New Streamline"), [this]() { emit addDerivedPartRequested(QStringLiteral("Streamline")); });
+        addAction(QStringLiteral("Point Probe"), QStringLiteral("New Point Probe"), [this]() { emit addProbeRequested(false); });
+        addAction(QStringLiteral("Line Probe"), QStringLiteral("New Line Probe"), [this]() { emit addProbeRequested(true); });
+        return;
+    }
+
+    if (nodeKey.startsWith(QStringLiteral("derived.item:"))) {
+        const QString id = nodeKey.mid(13);
+        const auto* dp = model_.findDerivedPart(id);
+        if (dp) {
+            resetGrid(dp->name);
+            addSection(derivedPartKindName(dp->kind));
+            addText(QStringLiteral("Name"), dp->name, [this, id, commit](const QString& v) {
+                SimulationModel next = model_;
+                if (auto* p = next.findDerivedPart(id)) p->name = v.trimmed();
+                commit(next, QStringLiteral("Rename Derived Part"), true);
+            });
+            if (dp->kind == DerivedPartKind::PlaneSection || dp->kind == DerivedPartKind::Clip) {
+                addVec3(QStringLiteral("Origin (x, y, z)"), dp->planeOrigin, 5, [this, id, commit](auto v) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->planeOrigin = v; commit(next, QStringLiteral("Move Plane Origin"), true);
+                });
+                addVec3(QStringLiteral("Normal (nx, ny, nz)"), dp->planeNormal, 4, [this, id, commit](auto v) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->planeNormal = v; commit(next, QStringLiteral("Rotate Plane Normal"), true);
+                });
+                if (dp->kind == DerivedPartKind::PlaneSection) {
+                    addBool(QStringLiteral("Interactive Plane Gizmo"), dp->interactivePlane, [this, id, commit](bool on) {
+                        SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->interactivePlane = on; commit(next, QStringLiteral("Toggle Plane Gizmo"), true);
+                    });
+                } else {
+                    addBool(QStringLiteral("Invert Clip Side"), dp->clipInvert, [this, id, commit](bool on) {
+                        SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->clipInvert = on; commit(next, QStringLiteral("Invert Clip"), true);
+                    });
+                }
+            } else if (dp->kind == DerivedPartKind::BoxThreshold) {
+                addVec3(QStringLiteral("Box Min"), dp->boxMin, 5, [this, id, commit](auto v) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->boxMin = v; commit(next, QStringLiteral("Edit Box Min"), true);
+                });
+                addVec3(QStringLiteral("Box Max"), dp->boxMax, 5, [this, id, commit](auto v) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->boxMax = v; commit(next, QStringLiteral("Edit Box Max"), true);
+                });
+            } else if (dp->kind == DerivedPartKind::Isosurface) {
+                addEditableCombo(QStringLiteral("Scalar Field Function"), allFieldFunctionNames(), dp->isoField, [this, id, commit](const QString& f) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->isoField = f; commit(next, QStringLiteral("Change Isosurface Field"), true);
+                });
+                addCombo(QStringLiteral("Component"), {QStringLiteral("Magnitude"), QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")},
+                         qBound(0, dp->isoComponent + 1, 3), [this, id, commit](int idx) {
+                             SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->isoComponent = idx - 1; commit(next, QStringLiteral("Change Iso Component"), true);
+                         });
+                addBool(QStringLiteral("Auto P90 Value"), dp->autoP90Iso, [this, id, commit](bool on) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->autoP90Iso = on; commit(next, QStringLiteral("Toggle Auto Iso"), true);
+                });
+                QStringList vals;
+                for (double v : dp->isoValues) vals << QString::number(v, 'g', 5);
+                addText(QStringLiteral("Iso Values"), vals.join(QStringLiteral(", ")), [this, id, commit](const QString& txt) {
+                    SimulationModel next = model_;
+                    if (auto* p = next.findDerivedPart(id)) {
+                        p->isoValues.clear();
+                        for (const QString& tok : txt.split(',', Qt::SkipEmptyParts)) {
+                            bool ok = false; const double v = tok.trimmed().toDouble(&ok);
+                            if (ok) p->isoValues.append(v);
+                        }
+                        if (!p->isoValues.isEmpty()) p->autoP90Iso = false;
+                    }
+                    commit(next, QStringLiteral("Edit Iso Values"), true);
+                });
+            } else if (dp->kind == DerivedPartKind::StreamlinePart) {
+                addEditableCombo(QStringLiteral("Vector Field"), allFieldFunctionNames(), dp->vectorField, [this, id, commit](const QString& f) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->vectorField = f; commit(next, QStringLiteral("Change Streamline Vector"), true);
+                });
+                addVec3(QStringLiteral("Seed Line Start"), dp->seedStart, 5, [this, id, commit](auto v) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->seedStart = v; commit(next, QStringLiteral("Edit Seed Start"), true);
+                });
+                addVec3(QStringLiteral("Seed Line End"), dp->seedEnd, 5, [this, id, commit](auto v) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->seedEnd = v; commit(next, QStringLiteral("Edit Seed End"), true);
+                });
+                addInt(QStringLiteral("Seed Resolution"), dp->seedCount, 2, 512, QString(), [this, id, commit](int v) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->seedCount = v; commit(next, QStringLiteral("Edit Seed Count"), true);
+                });
+                addCombo(QStringLiteral("Integration Direction"), {QStringLiteral("Both"), QStringLiteral("Forward"), QStringLiteral("Backward")},
+                         dp->integrationDirection, [this, id, commit](int idx) {
+                             SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->integrationDirection = idx; commit(next, QStringLiteral("Change Streamline Direction"), true);
+                         });
+                addDouble(QStringLiteral("Max Propagation (0=Auto)"), dp->maxPropagation, 0.0, 1e6, 4, 0.5, lenUnit, [this, id, commit](double v) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->maxPropagation = v; commit(next, QStringLiteral("Edit Max Propagation"), true);
+                });
+            }
+            addAction(QStringLiteral("Delete Part"), QStringLiteral("Delete"), [this, id]() { emit removeDerivedPartRequested(id); });
+        }
+        return;
+    }
+
+    if (nodeKey.startsWith(QStringLiteral("probes.item:"))) {
         const int idx = nodeKey.mid(12).toInt();
         if (idx >= 0 && idx < static_cast<int>(model_.deck.probes.size())) {
             const auto& pr = model_.deck.probes[static_cast<std::size_t>(idx)];
-            headerTitle_->setText(QStringLiteral("Probe: %1").arg(QString::fromStdString(pr.name)));
-            headerSubtitle_->setText(QStringLiteral("Edit probe coordinates and sampling interval (red/gold markers in 3D Scene)."));
-            QFormLayout* form = nullptr;
-            makeGroup(QStringLiteral("[[probes]]"), bodyLayout_, form);
-            auto* nameEdit = new QLineEdit(QString::fromStdString(pr.name));
-            connect(nameEdit, &QLineEdit::editingFinished, this, [this, idx, nameEdit, commit]() {
-                SimulationModel next = model_;
-                next.deck.probes[static_cast<std::size_t>(idx)].name = nameEdit->text().toStdString();
-                commit(next, QStringLiteral("Rename Probe"), true, false);
+            resetGrid(QString::fromStdString(pr.name));
+            addSection(pr.is_line ? QStringLiteral("Line Probe") : QStringLiteral("Point Probe"));
+            addText(QStringLiteral("Name"), QString::fromStdString(pr.name), [this, idx, commit](const QString& v) {
+                SimulationModel next = model_; next.deck.probes[static_cast<std::size_t>(idx)].name = v.trimmed().toStdString(); commit(next, QStringLiteral("Rename Probe"), true);
             });
-            form->addRow(QStringLiteral("Name"), nameEdit);
             if (!pr.is_line) {
-                form->addRow(QStringLiteral("Position (x,y,z)"),
-                             makeVec3Row(pr.position, -1e5, 1e5, 4, 0.05, this, [this, idx, commit](auto v) {
-                                 SimulationModel next = model_;
-                                 next.deck.probes[static_cast<std::size_t>(idx)].position = v;
-                                 commit(next, QStringLiteral("Move Point Probe"), true, false);
-                             }));
-            } else {
-                form->addRow(QStringLiteral("Start (x,y,z)"),
-                             makeVec3Row(pr.start, -1e5, 1e5, 4, 0.05, this, [this, idx, commit](auto v) {
-                                 SimulationModel next = model_;
-                                 next.deck.probes[static_cast<std::size_t>(idx)].start = v;
-                                 commit(next, QStringLiteral("Move Line Probe Start"), true, false);
-                             }));
-                form->addRow(QStringLiteral("End (x,y,z)"),
-                             makeVec3Row(pr.end, -1e5, 1e5, 4, 0.05, this, [this, idx, commit](auto v) {
-                                 SimulationModel next = model_;
-                                 next.deck.probes[static_cast<std::size_t>(idx)].end = v;
-                                 commit(next, QStringLiteral("Move Line Probe End"), true, false);
-                             }));
-                auto* cnt = makeIntSpin(static_cast<int>(pr.count), 2, 1000, this);
-                connect(cnt, &QSpinBox::editingFinished, this, [this, idx, cnt, commit]() {
-                    SimulationModel next = model_;
-                    next.deck.probes[static_cast<std::size_t>(idx)].count = static_cast<std::uint32_t>(cnt->value());
-                    commit(next, QStringLiteral("Change Probe Point Count"), false, false);
+                addVec3(QStringLiteral("Position"), pr.position, 5, [this, idx, commit](auto v) {
+                    SimulationModel next = model_; next.deck.probes[static_cast<std::size_t>(idx)].position = v; commit(next, QStringLiteral("Move Point Probe"), true);
                 });
-                form->addRow(QStringLiteral("Sample Points"), cnt);
+            } else {
+                addVec3(QStringLiteral("Start"), pr.start, 5, [this, idx, commit](auto v) {
+                    SimulationModel next = model_; next.deck.probes[static_cast<std::size_t>(idx)].start = v; commit(next, QStringLiteral("Move Line Probe Start"), true);
+                });
+                addVec3(QStringLiteral("End"), pr.end, 5, [this, idx, commit](auto v) {
+                    SimulationModel next = model_; next.deck.probes[static_cast<std::size_t>(idx)].end = v; commit(next, QStringLiteral("Move Line Probe End"), true);
+                });
+                addInt(QStringLiteral("Sample Points"), static_cast<int>(pr.count), 2, 4096, QString(), [this, idx, commit](int v) {
+                    SimulationModel next = model_; next.deck.probes[static_cast<std::size_t>(idx)].count = static_cast<std::uint32_t>(v); commit(next, QStringLiteral("Edit Probe Count"), false);
+                });
             }
-            auto* iv = makeIntSpin(static_cast<int>(pr.interval), 1, 1000000, this);
-            connect(iv, &QSpinBox::editingFinished, this, [this, idx, iv, commit]() {
-                SimulationModel next = model_;
-                next.deck.probes[static_cast<std::size_t>(idx)].interval = static_cast<std::uint64_t>(iv->value());
-                commit(next, QStringLiteral("Change Probe Interval"), false, false);
+            addInt(QStringLiteral("Sampling Interval"), static_cast<int>(pr.interval), 1, 10000000, QStringLiteral("steps"), [this, idx, commit](int v) {
+                SimulationModel next = model_; next.deck.probes[static_cast<std::size_t>(idx)].interval = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Probe Interval"), false);
             });
-            form->addRow(QStringLiteral("Sampling Interval (steps)"), iv);
-            auto* del = new QPushButton(QStringLiteral("Delete Probe"));
-            connect(del, &QPushButton::clicked, this, [this, idx]() { emit removeProbeRequested(idx); });
-            bodyLayout_->addWidget(del);
+            addAction(QStringLiteral("Remove Probe"), QStringLiteral("Delete"), [this, idx]() { emit removeProbeRequested(idx); });
         }
-    } else if (nodeKey == QStringLiteral("scenes.lighting") || nodeKey == QStringLiteral("scenes.main") || nodeKey == QStringLiteral("scenes.root")) {
-        headerTitle_->setText(QStringLiteral("Scene Display, Lighting & OSPRay"));
-        headerSubtitle_->setText(QStringLiteral("Control viewport overlays, PBR lighting, and Intel OSPRay + OIDN path-traced rendering."));
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("Viewport Overlays"), bodyLayout_, form);
-        auto addVis = [&](const QString& lbl, bool val, auto setter) {
-            auto* c = new QCheckBox(lbl);
-            c->setChecked(val);
-            connect(c, &QCheckBox::toggled, this, [this, setter, commit, lbl](bool on) {
-                SimulationModel next = model_;
-                setter(next.visual, on);
-                commit(next, QStringLiteral("Toggle %1").arg(lbl), true, true);
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("scenes.root")) {
+        resetGrid(QStringLiteral("Scenes"));
+        addSection(QStringLiteral("Create Scene"));
+        addAction(QStringLiteral("Geometry"), QStringLiteral("New Geometry Scene"), [this]() { emit newSceneRequested(QStringLiteral("Geometry")); });
+        addAction(QStringLiteral("Scalar"), QStringLiteral("New Scalar Scene"), [this]() { emit newSceneRequested(QStringLiteral("Scalar")); });
+        addAction(QStringLiteral("Vector"), QStringLiteral("New Vector Scene"), [this]() { emit newSceneRequested(QStringLiteral("Vector")); });
+        addAction(QStringLiteral("Empty"), QStringLiteral("New Empty Scene"), [this]() { emit newSceneRequested(QStringLiteral("Empty")); });
+        return;
+    }
+
+    if (nodeKey.startsWith(QStringLiteral("scene.item:")) || nodeKey.startsWith(QStringLiteral("scene.displayers:"))) {
+        const QString scId = nodeKey.section(':', 1, 1);
+        const auto* sc = model_.findScene(scId);
+        if (sc) {
+            resetGrid(sc->name);
+            addSection(QStringLiteral("Scene"));
+            addText(QStringLiteral("Name"), sc->name, [this, scId, commit](const QString& v) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->name = v.trimmed(); commit(next, QStringLiteral("Rename Scene"), false);
             });
-            form->addRow(c);
-        };
-        addVis(QStringLiteral("Domain Outline"), model_.visual.showDomainOutline, [](SceneVisualSettings& v, bool b) { v.showDomainOutline = b; });
-        addVis(QStringLiteral("Color-Coded Boundary Faces"), model_.visual.showBoundaryBadges, [](SceneVisualSettings& v, bool b) { v.showBoundaryBadges = b; });
-        addVis(QStringLiteral("Vertical Nesting Planes"), model_.visual.showNestingPlanes, [](SceneVisualSettings& v, bool b) { v.showNestingPlanes = b; });
-        addVis(QStringLiteral("Geometry Parts"), model_.visual.showGeometryParts, [](SceneVisualSettings& v, bool b) { v.showGeometryParts = b; });
-        addVis(QStringLiteral("Probe Markers"), model_.visual.showProbes, [](SceneVisualSettings& v, bool b) { v.showProbes = b; });
-        addVis(QStringLiteral("Scalar Legend Bar"), model_.visual.showScalarBar, [](SceneVisualSettings& v, bool b) { v.showScalarBar = b; });
+            addAction(QStringLiteral("Viewport"), QStringLiteral("Open / Focus Scene Tab"), [this, scId]() { emit openSceneRequested(scId); });
+            addSection(QStringLiteral("Add Displayer"));
+            for (const QString& dk : {QStringLiteral("Outline"), QStringLiteral("Geometry"), QStringLiteral("Scalar"),
+                                      QStringLiteral("Vector"), QStringLiteral("Streamline"), QStringLiteral("Surface LIC"),
+                                      QStringLiteral("Volume"), QStringLiteral("Particle")}) {
+                addAction(dk, QStringLiteral("Add %1 Displayer").arg(dk), [this, scId, dk]() { emit addDisplayerRequested(scId, dk); });
+            }
+            addAction(QStringLiteral("Remove Scene"), QStringLiteral("Delete Scene"), [this, scId]() { emit deleteSceneRequested(scId); });
+        }
+        return;
+    }
 
-        QFormLayout* rform = nullptr;
-        makeGroup(QStringLiteral("Lighting & Ray Tracing"), bodyLayout_, rform);
-        auto* lightCombo = new QComboBox();
-        lightCombo->addItems({QStringLiteral("Headlight"), QStringLiteral("SceneLight"), QStringLiteral("Directional")});
-        lightCombo->setCurrentText(model_.visual.lightingMode);
-        connect(lightCombo, &QComboBox::currentTextChanged, this, [this, commit](const QString& m) {
-            SimulationModel next = model_;
-            next.visual.lightingMode = m;
-            commit(next, QStringLiteral("Change Lighting Mode"), false, true);
-        });
-        rform->addRow(QStringLiteral("Lighting Rig"), lightCombo);
+    if (nodeKey.startsWith(QStringLiteral("scene.attrs:"))) {
+        const QString scId = nodeKey.mid(12);
+        const auto* sc = model_.findScene(scId);
+        if (sc) {
+            resetGrid(sc->name + QStringLiteral(" / Attributes"));
+            addSection(QStringLiteral("Background & Viewport"));
+            addBool(QStringLiteral("Gradient Background"), sc->attributes.useGradientBackground, [this, scId, commit](bool on) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.useGradientBackground = on; commit(next, QStringLiteral("Toggle Gradient Background"), true);
+            });
+            addColor(QStringLiteral("Background Top"), sc->attributes.backgroundTop, [this, scId, commit](const QColor& c) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.backgroundTop = c; commit(next, QStringLiteral("Edit Background Top"), true);
+            });
+            addColor(QStringLiteral("Background Bottom"), sc->attributes.backgroundBottom, [this, scId, commit](const QColor& c) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.backgroundBottom = c; commit(next, QStringLiteral("Edit Background Bottom"), true);
+            });
+            addBool(QStringLiteral("Orientation Axes"), sc->attributes.showOrientationAxes, [this, scId, commit](bool on) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.showOrientationAxes = on; commit(next, QStringLiteral("Toggle Axes"), true);
+            });
+            addSection(QStringLiteral("Lighting & PBR"));
+            const QStringList rigs = {QStringLiteral("Headlight"), QStringLiteral("SceneLight"), QStringLiteral("Directional")};
+            addCombo(QStringLiteral("Lighting Rig"), rigs, qMax(0, rigs.indexOf(sc->attributes.lightingMode)), [this, scId, rigs, commit](int idx) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.lightingMode = rigs[idx]; commit(next, QStringLiteral("Change Lighting Rig"), true);
+            });
+            addDouble(QStringLiteral("PBR Metallic"), sc->attributes.pbrMetallic, 0.0, 1.0, 2, 0.05, QString(), [this, scId, commit](double v) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.pbrMetallic = v; commit(next, QStringLiteral("Edit Metallic"), true);
+            });
+            addDouble(QStringLiteral("PBR Roughness"), sc->attributes.pbrRoughness, 0.05, 1.0, 2, 0.05, QString(), [this, scId, commit](double v) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.pbrRoughness = v; commit(next, QStringLiteral("Edit Roughness"), true);
+            });
+            addSection(QStringLiteral("Ray Tracing (OSPRay + OIDN)"));
+            addBool(QStringLiteral("Enable OSPRay Pathtracer"), sc->attributes.osprayEnabled, [this, scId, commit](bool on) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.osprayEnabled = on; commit(next, QStringLiteral("Toggle OSPRay"), true);
+            });
+            addInt(QStringLiteral("Samples Per Pixel"), sc->attributes.ospraySamples, 1, 128, QString(), [this, scId, commit](int v) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.ospraySamples = v; commit(next, QStringLiteral("Edit OSPRay SPP"), true);
+            });
+            addBool(QStringLiteral("Intel OIDN Denoiser"), sc->attributes.osprayDenoiser, [this, scId, commit](bool on) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.osprayDenoiser = on; commit(next, QStringLiteral("Toggle OIDN"), true);
+            });
+        }
+        return;
+    }
 
-        auto* osprayChk = new QCheckBox(COOLLBM_HAS_OSPRAY
-                                            ? QStringLiteral("Enable Intel OSPRay Pathtracer")
-                                            : QStringLiteral("OSPRay Unavailable in This Build"));
-        osprayChk->setEnabled(COOLLBM_HAS_OSPRAY != 0);
-        osprayChk->setChecked(model_.visual.osprayEnabled);
-        connect(osprayChk, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.visual.osprayEnabled = on;
-            commit(next, QStringLiteral("Toggle OSPRay Pathtracer"), false, true);
-        });
-        rform->addRow(osprayChk);
+    if (nodeKey.startsWith(QStringLiteral("displayer.item:"))) {
+        const QString scId = nodeKey.section(':', 1, 1);
+        const QString dId = nodeKey.section(':', 2, 2);
+        const auto* sc = model_.findScene(scId);
+        const DisplayerSpec* disp = nullptr;
+        if (sc) {
+            for (const auto& d : sc->displayers) {
+                if (d.id == dId) { disp = &d; break; }
+            }
+        }
+        if (disp) {
+            resetGrid(disp->name);
+            addSection(displayerKindName(disp->kind) + QStringLiteral(" Displayer"));
+            addText(QStringLiteral("Name"), disp->name, [this, scId, dId, commit](const QString& v) {
+                SimulationModel next = model_;
+                if (auto* s = next.findScene(scId)) {
+                    for (auto& d : s->displayers) if (d.id == dId) d.name = v.trimmed();
+                }
+                commit(next, QStringLiteral("Rename Displayer"), false);
+            });
+            addBool(QStringLiteral("Visible"), disp->visible, [this, scId, dId, commit](bool on) {
+                SimulationModel next = model_;
+                if (auto* s = next.findScene(scId)) {
+                    for (auto& d : s->displayers) if (d.id == dId) d.visible = on;
+                }
+                commit(next, QStringLiteral("Toggle Displayer"), true);
+            });
+            addAction(QStringLiteral("Parts"), formatPartRefsSummary(disp->partRefs), [this, scId, dId, refs = disp->partRefs, commit]() {
+                PartPickerDialog dlg(model_, refs, this);
+                if (dlg.exec() == QDialog::Accepted) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) {
+                        for (auto& d : s->displayers) if (d.id == dId) d.partRefs = dlg.selectedPartRefs();
+                    }
+                    commit(next, QStringLiteral("Select Displayer Parts"), true);
+                }
+            });
+            addCombo(QStringLiteral("Representation"),
+                     {QStringLiteral("Surface"), QStringLiteral("Wireframe"), QStringLiteral("Surface With Edges"), QStringLiteral("Points")},
+                     static_cast<int>(disp->representation), [this, scId, dId, commit](int idx) {
+                         SimulationModel next = model_;
+                         if (auto* s = next.findScene(scId)) {
+                             for (auto& d : s->displayers) if (d.id == dId) d.representation = static_cast<SurfaceRepresentation>(idx);
+                         }
+                         commit(next, QStringLiteral("Change Representation"), true);
+                     });
+            addDouble(QStringLiteral("Opacity"), disp->opacity, 0.02, 1.0, 2, 0.05, QString(), [this, scId, dId, commit](double v) {
+                SimulationModel next = model_;
+                if (auto* s = next.findScene(scId)) {
+                    for (auto& d : s->displayers) if (d.id == dId) d.opacity = v;
+                }
+                commit(next, QStringLiteral("Edit Displayer Opacity"), true);
+            });
 
-        auto* spp = makeIntSpin(model_.visual.ospraySamples, 1, 64, this);
-        spp->setEnabled(COOLLBM_HAS_OSPRAY != 0);
-        connect(spp, &QSpinBox::editingFinished, this, [this, spp, commit]() {
-            SimulationModel next = model_;
-            next.visual.ospraySamples = spp->value();
-            commit(next, QStringLiteral("Change OSPRay SPP"), false, true);
-        });
-        rform->addRow(QStringLiteral("Samples Per Pixel"), spp);
+            if (disp->kind == DisplayerKind::Geometry) {
+                addBool(QStringLiteral("Color By Boundary Type"), disp->colorByBoundaryType, [this, scId, dId, commit](bool on) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.colorByBoundaryType = on;
+                    commit(next, QStringLiteral("Toggle Boundary Color"), true);
+                });
+                addColor(QStringLiteral("Solid Color"), disp->solidColor, [this, scId, dId, commit](const QColor& c) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.solidColor = c;
+                    commit(next, QStringLiteral("Edit Geometry Color"), true);
+                });
+            } else if (disp->kind != DisplayerKind::Outline) {
+                addSection(QStringLiteral("Field & Color Map"));
+                addEditableCombo(QStringLiteral("Field Function"), allFieldFunctionNames(), disp->fieldFunction, [this, scId, dId, commit](const QString& f) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.fieldFunction = f;
+                    commit(next, QStringLiteral("Change Field Function"), true);
+                });
+                addCombo(QStringLiteral("Component"), {QStringLiteral("Magnitude"), QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")},
+                         qBound(0, disp->component + 1, 3), [this, scId, dId, commit](int idx) {
+                             SimulationModel next = model_;
+                             if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.component = idx - 1;
+                             commit(next, QStringLiteral("Change Component"), true);
+                         });
+                addColorMap(QStringLiteral("Color Map"), disp->colorMap, [this, scId, dId, commit](const QString& cm) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.colorMap = cm;
+                    commit(next, QStringLiteral("Change Color Map"), true);
+                });
+                addBool(QStringLiteral("Invert Color Map"), disp->invertColorMap, [this, scId, dId, commit](bool on) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.invertColorMap = on;
+                    commit(next, QStringLiteral("Invert Color Map"), true);
+                });
+                addBool(QStringLiteral("Auto Range"), disp->autoRange, [this, scId, dId, commit](bool on) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.autoRange = on;
+                    commit(next, QStringLiteral("Toggle Auto Range"), true);
+                });
+                addDouble(QStringLiteral("Min"), disp->rangeMin, -1e9, 1e9, 4, 0.1, QString(), [this, scId, dId, commit](double v) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) { d.rangeMin = v; d.autoRange = false; }
+                    commit(next, QStringLiteral("Edit Range Min"), true);
+                });
+                addDouble(QStringLiteral("Max"), disp->rangeMax, -1e9, 1e9, 4, 0.1, QString(), [this, scId, dId, commit](double v) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) { d.rangeMax = v; d.autoRange = false; }
+                    commit(next, QStringLiteral("Edit Range Max"), true);
+                });
+                addBool(QStringLiteral("Banded Contours"), disp->bandedContour, [this, scId, dId, commit](bool on) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.bandedContour = on;
+                    commit(next, QStringLiteral("Toggle Banded Contours"), true);
+                });
+                addInt(QStringLiteral("Contour Levels"), disp->contourLevels, 2, 128, QString(), [this, scId, dId, commit](int v) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.contourLevels = v;
+                    commit(next, QStringLiteral("Edit Contour Levels"), true);
+                });
+                addBool(QStringLiteral("Show Color Bar"), disp->showColorBar, [this, scId, dId, commit](bool on) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.showColorBar = on;
+                    commit(next, QStringLiteral("Toggle Color Bar"), true);
+                });
 
-        auto* oidn = new QCheckBox(QStringLiteral("Enable Intel OIDN AI Denoiser"));
-        oidn->setEnabled(COOLLBM_HAS_OSPRAY != 0);
-        oidn->setChecked(model_.visual.osprayDenoiser);
-        connect(oidn, &QCheckBox::toggled, this, [this, commit](bool on) {
-            SimulationModel next = model_;
-            next.visual.osprayDenoiser = on;
-            commit(next, QStringLiteral("Toggle OIDN Denoiser"), false, true);
-        });
-        rform->addRow(oidn);
-    } else if (nodeKey == QStringLiteral("scenes.cameras")) {
-        headerTitle_->setText(QStringLiteral("Saved Camera Views"));
-        headerSubtitle_->setText(QStringLiteral("Capture and restore repeatable 3D camera viewpoints (saved inside .clbm)."));
-        auto* list = new QListWidget();
-        for (const auto& c : model_.cameraPresets) list->addItem(c.name);
-        list->setMaximumHeight(160);
-        bodyLayout_->addWidget(list);
+                if (disp->kind == DisplayerKind::Vector) {
+                    addDouble(QStringLiteral("Glyph Scale"), disp->glyphScale, 0.05, 50.0, 2, 0.1, QString(), [this, scId, dId, commit](double v) {
+                        SimulationModel next = model_; if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.glyphScale = v; commit(next, QStringLiteral("Edit Glyph Scale"), true);
+                    });
+                    addInt(QStringLiteral("Sampling Stride"), disp->glyphStride, 1, 256, QString(), [this, scId, dId, commit](int v) {
+                        SimulationModel next = model_; if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.glyphStride = v; commit(next, QStringLiteral("Edit Glyph Stride"), true);
+                    });
+                } else if (disp->kind == DisplayerKind::Streamline) {
+                    addDouble(QStringLiteral("Tube Radius (0=Auto)"), disp->tubeRadius, 0.0, 10.0, 5, 0.005, lenUnit, [this, scId, dId, commit](double v) {
+                        SimulationModel next = model_; if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.tubeRadius = v; commit(next, QStringLiteral("Edit Tube Radius"), true);
+                    });
+                } else if (disp->kind == DisplayerKind::SurfaceLic) {
+                    addInt(QStringLiteral("LIC Integration Steps"), disp->licSteps, 4, 100, QString(), [this, scId, dId, commit](int v) {
+                        SimulationModel next = model_; if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.licSteps = v; commit(next, QStringLiteral("Edit LIC Steps"), true);
+                    });
+                    addDouble(QStringLiteral("LIC Step Size"), disp->licStepSize, 0.1, 5.0, 2, 0.1, QString(), [this, scId, dId, commit](double v) {
+                        SimulationModel next = model_; if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.licStepSize = v; commit(next, QStringLiteral("Edit LIC Step Size"), true);
+                    });
+                } else if (disp->kind == DisplayerKind::Volume) {
+                    addDouble(QStringLiteral("Volume Opacity Scale"), disp->volumeOpacityScale, 0.02, 1.0, 2, 0.05, QString(), [this, scId, dId, commit](double v) {
+                        SimulationModel next = model_; if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.volumeOpacityScale = v; commit(next, QStringLiteral("Edit Volume Opacity"), true);
+                    });
+                } else if (disp->kind == DisplayerKind::Particle) {
+                    addDouble(QStringLiteral("Particle Size"), disp->particlePointSize, 1.0, 24.0, 1, 0.5, QStringLiteral("px"), [this, scId, dId, commit](double v) {
+                        SimulationModel next = model_; if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.particlePointSize = v; commit(next, QStringLiteral("Edit Particle Size"), true);
+                    });
+                }
+            }
+            addAction(QStringLiteral("Delete Displayer"), QStringLiteral("Delete"), [this, scId, dId]() { emit removeDisplayerRequested(scId, dId); });
+        }
+        return;
+    }
 
-        auto* nameEdit = new QLineEdit();
-        nameEdit->setPlaceholderText(QStringLiteral("New camera view name..."));
-        auto* capBtn = new QPushButton(QStringLiteral("Capture Current View"));
-        auto* applyBtn = new QPushButton(QStringLiteral("Apply Selected View"));
-        auto* delBtn = new QPushButton(QStringLiteral("Delete Selected View"));
-        bodyLayout_->addWidget(nameEdit);
-        bodyLayout_->addWidget(capBtn);
-        bodyLayout_->addWidget(applyBtn);
-        bodyLayout_->addWidget(delBtn);
+    if (nodeKey.startsWith(QStringLiteral("plot.item:"))) {
+        const QString pid = nodeKey.mid(10);
+        const auto* pl = model_.findPlot(pid);
+        if (pl) {
+            resetGrid(pl->name);
+            addSection(plotKindName(pl->kind));
+            addText(QStringLiteral("Title"), pl->name, [this, pid, commit](const QString& v) {
+                SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->name = v.trimmed(); commit(next, QStringLiteral("Rename Plot"), false);
+            });
+            addBool(QStringLiteral("Log10 Y-Axis"), pl->logScaleY, [this, pid, commit](bool on) {
+                SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->logScaleY = on; commit(next, QStringLiteral("Toggle Log Y"), false);
+            });
+            addAction(QStringLiteral("Display"), QStringLiteral("Open Plot Tab"), [this, pid]() { emit openPlotRequested(pid); });
+        }
+        return;
+    }
 
-        connect(capBtn, &QPushButton::clicked, this, [this, nameEdit]() {
-            const QString n = nameEdit->text().trimmed().isEmpty()
-                ? QStringLiteral("View %1").arg(model_.cameraPresets.size() + 1)
-                : nameEdit->text().trimmed();
-            emit captureCameraPresetRequested(n);
-        });
-        connect(applyBtn, &QPushButton::clicked, this, [this, list]() {
-            if (list->currentRow() >= 0) emit applyCameraPresetRequested(list->currentRow());
-        });
-        connect(delBtn, &QPushButton::clicked, this, [this, list]() {
-            if (list->currentRow() >= 0) emit deleteCameraPresetRequested(list->currentRow());
-        });
-    } else if (nodeKey == QStringLiteral("tools.colormaps")) {
-        headerTitle_->setText(QStringLiteral("Scientific Color Maps"));
-        headerSubtitle_->setText(QStringLiteral("Built-in ParaView-compatible color tables plus external ColorMaps.json import."));
-        auto* list = new QListWidget();
-        list->setItemDelegate(new ColorMapItemDelegate(list));
-        list->addItems(ColorMapCatalog::instance().names());
-        list->setMinimumHeight(240);
-        bodyLayout_->addWidget(list);
-        auto* impBtn = new QPushButton(QStringLiteral("Import ParaView ColorMaps.json..."));
-        connect(impBtn, &QPushButton::clicked, this, &PropertyInspectorWidget::importColorMapRequested);
-        bodyLayout_->addWidget(impBtn);
-    } else if (nodeKey == QStringLiteral("tools.plugins")) {
-        headerTitle_->setText(QStringLiteral("Plugins & StreamCenter+ Ecosystem"));
-        headerSubtitle_->setText(QStringLiteral("Auto-discovered CoolLBM & StreamCenter+ SCP-SolverSDK modules (FTLE, SPOD, DMD, VORT, Liutex, ResamplerIO)."));
-        auto* rescanBtn = new QPushButton(QStringLiteral("Scan Plugin Directories Now"));
-        connect(rescanBtn, &QPushButton::clicked, this, &PropertyInspectorWidget::discoverPluginsRequested);
-        bodyLayout_->addWidget(rescanBtn);
+    if (nodeKey == QStringLiteral("tools.fieldfunctions")) {
+        resetGrid(QStringLiteral("Field Functions"));
+        addSection(QStringLiteral("Solver Output Fields"));
+        addReadOnly(QStringLiteral("velocity"), QStringLiteral("Vector [u, v, w] (Magnitude, X, Y, Z)"));
+        addReadOnly(QStringLiteral("rho"), QStringLiteral("Scalar fluid density"));
+        addReadOnly(QStringLiteral("temperature"), QStringLiteral("Scalar temperature (when Thermal enabled)"));
+        addReadOnly(QStringLiteral("flags"), QStringLiteral("Cell classification mask"));
+        addSection(QStringLiteral("Derived Field Functions (On-the-Fly VTK)"));
+        addReadOnly(QStringLiteral("Vorticity"), QStringLiteral("Curl(u) vector & magnitude via vtkGradientFilter"));
+        addReadOnly(QStringLiteral("Q-Criterion"), QStringLiteral("Second invariant Q of velocity gradient tensor"));
+        addReadOnly(QStringLiteral("Divergence"), QStringLiteral("Div(u) compressibility check"));
+        return;
+    }
 
-        auto* list = new QListWidget();
-        list->setMinimumHeight(200);
+    if (nodeKey == QStringLiteral("tools.colormaps")) {
+        resetGrid(QStringLiteral("Color Maps"));
+        addSection(QStringLiteral("Catalog"));
+        addReadOnly(QStringLiteral("Available Maps"), QString::number(ColorMapCatalog::instance().names().size()));
+        addAction(QStringLiteral("External Catalog"), QStringLiteral("Import ParaView ColorMaps.json..."), [this]() { emit importColorMapRequested(); });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("tools.views") || nodeKey.startsWith(QStringLiteral("scene.view:"))) {
+        resetGrid(QStringLiteral("Camera Views"));
+        addSection(QStringLiteral("Saved Views"));
+        addAction(QStringLiteral("Capture Active"), QStringLiteral("Save Current Camera View"), [this]() {
+            emit captureCameraPresetRequested(QStringLiteral("View %1").arg(model_.cameraPresets.size() + 1));
+        });
+        for (int i = 0; i < model_.cameraPresets.size(); ++i) {
+            addAction(model_.cameraPresets[i].name, QStringLiteral("Restore"), [this, i]() { emit applyCameraPresetRequested(i); });
+        }
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("tools.plugins")) {
+        resetGrid(QStringLiteral("Plugins & StreamCenter+"));
+        addSection(QStringLiteral("SCP-SolverSDK / CoolLBM Discovery"));
+        addAction(QStringLiteral("Plugin Scan"), QStringLiteral("Rescan Directories"), [this]() { emit discoverPluginsRequested(); });
+        addReadOnly(QStringLiteral("Discovered Tools"), QString::number(discoveredPlugins_.size()));
         for (const auto& pl : discoveredPlugins_) {
-            QString badges;
-            if (pl.cudaCapable) badges += QStringLiteral(" [CUDA]");
-            if (pl.mpiCapable) badges += QStringLiteral(" [MPI]");
-            list->addItem(QStringLiteral("%1 (%2)%3\n  %4").arg(pl.name, pl.category, badges, pl.executablePath));
+            addAction(pl.name, QStringLiteral("Run (%1)").arg(pl.category), [this, pl]() {
+                PluginJobSpec job;
+                job.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                job.name = pl.name;
+                job.solverName = pl.name;
+                job.executablePath = pl.executablePath;
+                job.argumentsTemplate = QStringLiteral("--solver-info");
+                emit runPluginJobRequested(job);
+            });
         }
-        if (discoveredPlugins_.isEmpty()) {
-            list->addItem(QStringLiteral("No external plugins discovered yet. Click Scan Plugin Directories."));
-        }
-        bodyLayout_->addWidget(list);
+        return;
+    }
 
-        auto* argsEdit = new QLineEdit(QStringLiteral("--help"));
-        argsEdit->setPlaceholderText(QStringLiteral("Arguments ({results_dir}, {latest_field})"));
-        auto* runBtn = new QPushButton(QStringLiteral("Run Selected Plugin Tool"));
-        bodyLayout_->addWidget(argsEdit);
-        bodyLayout_->addWidget(runBtn);
-        connect(runBtn, &QPushButton::clicked, this, [this, list, argsEdit]() {
-            const int r = list->currentRow();
-            if (r < 0 || r >= discoveredPlugins_.size()) return;
-            PluginJobSpec job;
-            job.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-            job.name = discoveredPlugins_[r].name;
-            job.solverName = discoveredPlugins_[r].name;
-            job.executablePath = discoveredPlugins_[r].executablePath;
-            job.argumentsTemplate = argsEdit->text();
-            emit runPluginJobRequested(job);
-        });
-    } else if (nodeKey == QStringLiteral("tools.batch")) {
-        headerTitle_->setText(QStringLiteral("Parametric Study & Batch Queue"));
-        headerSubtitle_->setText(QStringLiteral("Sweep any .coollbm parameter sequentially with isolated staging and result folders."));
-        auto* list = new QListWidget();
-        list->setMaximumHeight(160);
+    if (nodeKey == QStringLiteral("tools.batch")) {
+        resetGrid(QStringLiteral("Design Manager (Parametric Sweep)"));
+        addSection(QStringLiteral("Queue (%1 case(s))").arg(model_.batchCases.size()));
         for (const auto& b : model_.batchCases) {
-            list->addItem(QStringLiteral("[%1] %2 : %3 = %4").arg(b.status, b.name, b.parameterKey, b.parameterValue));
+            addReadOnly(b.name, QStringLiteral("%1 = %2 (%3)").arg(b.parameterKey, b.parameterValue, b.status));
         }
-        bodyLayout_->addWidget(list);
-
-        QFormLayout* form = nullptr;
-        makeGroup(QStringLiteral("Add Sweep Case"), bodyLayout_, form);
-        auto* nEdit = new QLineEdit(QStringLiteral("Case_%1").arg(model_.batchCases.size() + 1));
-        auto* kEdit = new QLineEdit(QStringLiteral("physics.kinematic_viscosity"));
-        auto* vEdit = new QLineEdit(QStringLiteral("0.001"));
-        form->addRow(QStringLiteral("Case Name"), nEdit);
-        form->addRow(QStringLiteral("TOML Key"), kEdit);
-        form->addRow(QStringLiteral("Value"), vEdit);
-        auto* addBtn = new QPushButton(QStringLiteral("+ Add to Parametric Queue"));
-        connect(addBtn, &QPushButton::clicked, this, [this, nEdit, kEdit, vEdit, commit]() {
+        addAction(QStringLiteral("Add Design Point"), QStringLiteral("+ Add Viscosity Sweep Point"), [this, commit]() {
             SimulationModel next = model_;
             ParametricRunItem item;
             item.id = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
-            item.name = nEdit->text().trimmed();
-            item.parameterKey = kEdit->text().trimmed();
-            item.parameterValue = vEdit->text().trimmed();
+            item.name = QStringLiteral("Design_%1").arg(next.batchCases.size() + 1);
+            item.parameterKey = QStringLiteral("physics.kinematic_viscosity");
+            item.parameterValue = QString::number(model_.deck.kinematic_viscosity * (0.5 + 0.5 * (next.batchCases.size() + 1)), 'g', 5);
             next.batchCases.append(item);
-            commit(next, QStringLiteral("Add Parametric Case"), false, false);
+            commit(next, QStringLiteral("Add Design Point"), false);
         });
-        form->addRow(addBtn);
-
-        auto* runBatchBtn = new QPushButton(QStringLiteral("Run Parametric Batch Queue"));
-        connect(runBatchBtn, &QPushButton::clicked, this, &PropertyInspectorWidget::runParametricBatchRequested);
-        bodyLayout_->addWidget(runBatchBtn);
-    } else if (nodeKey.startsWith(QStringLiteral("plots."))) {
-        headerTitle_->setText(QStringLiteral("2D Monitor Plots"));
-        headerSubtitle_->setText(QStringLiteral("Inspect live residuals, MLUPS throughput, and probe velocity histories in the workspace tabs."));
-        auto* b = new QPushButton(QStringLiteral("Focus Selected Plot Tab"));
-        connect(b, &QPushButton::clicked, this, [this, nodeKey]() { emit switchWorkspaceTabRequested(nodeKey); });
-        bodyLayout_->addWidget(b);
-    } else if (nodeKey == QStringLiteral("tools.tables")) {
-        headerTitle_->setText(QStringLiteral("CSV Data Tables"));
-        headerSubtitle_->setText(QStringLiteral("View, filter, compute statistics on, and edit CSV probe or profile tables."));
-        auto* b = new QPushButton(QStringLiteral("Open Data Table Tab"));
-        connect(b, &QPushButton::clicked, this, [this]() { emit switchWorkspaceTabRequested(QStringLiteral("tools.tables")); });
-        bodyLayout_->addWidget(b);
-    } else if (nodeKey == QStringLiteral("tools.toml")) {
-        headerTitle_->setText(QStringLiteral("Raw .coollbm Deck Editor"));
-        headerSubtitle_->setText(QStringLiteral("Inspect or edit the canonical TOML simulation deck with bidirectional GUI synchronization."));
-        auto* b = new QPushButton(QStringLiteral("Focus Raw .coollbm Tab"));
-        connect(b, &QPushButton::clicked, this, [this]() { emit switchWorkspaceTabRequested(QStringLiteral("tools.toml")); });
-        bodyLayout_->addWidget(b);
-    } else {
-        headerTitle_->setText(QStringLiteral("Simulation Section"));
-        headerSubtitle_->setText(QStringLiteral("Expand child items in the Simulation Tree to configure detailed properties."));
+        addAction(QStringLiteral("Execute"), QStringLiteral("Run Parametric Study"), [this]() { emit runParametricBatchRequested(); });
+        return;
     }
 
-    bodyLayout_->addStretch(1);
+    if (nodeKey == QStringLiteral("tools.tables") || nodeKey == QStringLiteral("tools.toml") || nodeKey == QStringLiteral("tools.hpc")) {
+        resetGrid(nodeKey == QStringLiteral("tools.tables") ? QStringLiteral("Tables")
+                                                            : (nodeKey == QStringLiteral("tools.toml") ? QStringLiteral("Deck Source (.coollbm)") : QStringLiteral("HPC Export")));
+        if (nodeKey == QStringLiteral("tools.hpc")) {
+            addAction(QStringLiteral("Cluster Bundle"), QStringLiteral("Export Slurm / PBS / MPI Bundle..."), [this]() { emit exportHpcRequested(); });
+        } else {
+            addAction(QStringLiteral("Workspace Tab"), QStringLiteral("Open Tab"), [this, nodeKey]() { emit openToolTabRequested(nodeKey); });
+        }
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("geom.ops")) {
+        resetGrid(QStringLiteral("Geometry Operations"));
+        addSection(QStringLiteral("Mesh Refinement"));
+        addReadOnly(QStringLiteral("Vertical Grid Nesting"), model_.deck.nesting_enabled ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
+        addReadOnly(QStringLiteral("Z Interfaces"), QString::number(model_.deck.nesting_z_interfaces.size()));
+        addAction(QStringLiteral("Add Part"), QStringLiteral("+ Import STL Surface Mesh..."), [this]() { emit addGeometryRequested(QStringLiteral("Stl")); });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("continua.root")) {
+        const SimulationDiagnostics diag = model_.computeDiagnostics();
+        resetGrid(QStringLiteral("Continua"));
+        addSection(QStringLiteral("Active Continua"));
+        addReadOnly(QStringLiteral("Physics 1"), model_.deck.sgs.enabled ? QStringLiteral("LBM + Smagorinsky-Lilly LES") : QStringLiteral("LBM Laminar"));
+        addReadOnly(QStringLiteral("Mesh 1"), QStringLiteral("%1 x %2 x %3 (%4 cells)")
+                                                   .arg(diag.grid[0]).arg(diag.grid[1]).arg(diag.grid[2])
+                                                   .arg(static_cast<qulonglong>(diag.totalNestedCells)));
+        addAction(QStringLiteral("Physics 1"), QStringLiteral("Select Models..."), [this]() { emit selectModelsRequested(); });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("regions.root") || nodeKey == QStringLiteral("regions.fluid") || nodeKey == QStringLiteral("bc.root")) {
+        resetGrid(QStringLiteral("Fluid Region Boundaries"));
+        addSection(QStringLiteral("6 Domain Faces"));
+        const char* names[6] = {"West (-X)", "East (+X)", "South (-Y)", "North (+Y)", "Bottom (-Z)", "Top (+Z)"};
+        auto bname = [](coollbm::generic::BoundaryType t) {
+            switch (t) {
+            case coollbm::generic::BoundaryType::Periodic: return QStringLiteral("Periodic");
+            case coollbm::generic::BoundaryType::Wall:     return QStringLiteral("No-Slip Wall");
+            case coollbm::generic::BoundaryType::FreeSlip: return QStringLiteral("Free-Slip");
+            case coollbm::generic::BoundaryType::Velocity: return QStringLiteral("Velocity Inlet");
+            case coollbm::generic::BoundaryType::Pressure: return QStringLiteral("Pressure Outlet");
+            case coollbm::generic::BoundaryType::Open:     return QStringLiteral("Open Outflow");
+            }
+            return QStringLiteral("Wall");
+        };
+        for (int f = 0; f < 6; ++f) {
+            addReadOnly(QString::fromLatin1(names[f]), bname(model_.deck.faces[f].type));
+        }
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("bc.farfield")) {
+        resetGrid(QStringLiteral("Far-Field & Inflow"));
+        addReadOnly(QStringLiteral("Buffer Nudging"), model_.deck.buffer_nudging.enabled ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
+        addReadOnly(QStringLiteral("Top Sponge Layer"), model_.deck.top_sponge.enabled ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
+        addReadOnly(QStringLiteral("Von Karman Inlet"), model_.deck.vk_inlet.enable ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("monitors.root") || nodeKey == QStringLiteral("plots.root")) {
+        resetGrid(nodeKey == QStringLiteral("monitors.root") ? QStringLiteral("Monitors") : QStringLiteral("Plots"));
+        addSection(QStringLiteral("Configured Plots (%1)").arg(model_.plots.size()));
+        for (const auto& pl : model_.plots) {
+            addAction(pl.name, QStringLiteral("Open Plot"), [this, id = pl.id]() { emit openPlotRequested(id); });
+        }
+        addSection(QStringLiteral("Probe Monitors (%1)").arg(model_.deck.probes.size()));
+        addAction(QStringLiteral("Point Probe"), QStringLiteral("+ New Point Probe"), [this]() { emit addProbeRequested(false); });
+        addAction(QStringLiteral("Line Probe"), QStringLiteral("+ New Line Probe"), [this]() { emit addProbeRequested(true); });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("tools.root")) {
+        resetGrid(QStringLiteral("Tools"));
+        addReadOnly(QStringLiteral("Color Maps"), QStringLiteral("%1 loaded").arg(ColorMapCatalog::instance().names().size()));
+        addReadOnly(QStringLiteral("Saved Views"), QString::number(model_.cameraPresets.size()));
+        addReadOnly(QStringLiteral("Design Points"), QString::number(model_.batchCases.size()));
+        addReadOnly(QStringLiteral("Discovered Plugins"), QString::number(discoveredPlugins_.size()));
+        addAction(QStringLiteral("Data Tables"), QStringLiteral("Open Tables Tab"), [this]() { emit openToolTabRequested(QStringLiteral("tools.tables")); });
+        addAction(QStringLiteral("Deck Source"), QStringLiteral("Open .coollbm Tab"), [this]() { emit openToolTabRequested(QStringLiteral("tools.toml")); });
+        addAction(QStringLiteral("HPC Export"), QStringLiteral("Export Cluster Bundle..."), [this]() { emit exportHpcRequested(); });
+        return;
+    }
+
+    resetGrid(QStringLiteral("Selection"));
+    addReadOnly(QStringLiteral("Node"), nodeKey);
 }
 
 } // namespace coollbm::gui

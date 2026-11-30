@@ -6,7 +6,6 @@
 
 #include <QFutureWatcher>
 #include <QHash>
-#include <QLabel>
 #include <QList>
 #include <QString>
 #include <QStringList>
@@ -38,6 +37,10 @@ struct LoadedFieldInfo {
     std::array<double, 2> range = {0.0, 1.0};
 };
 
+// Authentic Simcenter STAR-CCM+ multi-displayer 3D Scene viewport.
+// Supports arbitrary independent SceneSpecs sharing loaded VTK datasets,
+// on-the-fly derived field functions (Vorticity, Q-Criterion, Divergence),
+// banded/continuous color maps, interactive plane gizmos, and OSPRay/OIDN.
 class VtkSceneWidget : public QWidget {
     Q_OBJECT
 
@@ -45,23 +48,36 @@ public:
     explicit VtkSceneWidget(QWidget* parent = nullptr);
     ~VtkSceneWidget() override;
 
+    void setSceneId(const QString& sceneId) { sceneId_ = sceneId; }
+    QString sceneId() const { return sceneId_; }
+
     void applyTheme(ThemeMode mode);
     void setDataCacheBudgetMiB(int mib);
 
-    void updateSetupPreview(const SimulationModel& model);
+    // Render a complete STAR-CCM+ SceneSpec (Displayers + Attributes + View).
+    void renderScene(const SceneSpec& scene, const SimulationModel& model);
     void applyVisualSettings(const SceneVisualSettings& visual);
-    void rebuildDerivedParts(const SimulationModel& model);
 
+    // Dataset I/O and zero-copy sharing across multiple open Scene tabs.
     void loadFieldFileAsync(const QString& filePath);
     bool loadFieldFileSync(const QString& filePath, QString& error);
     void loadParticleFileAsync(const QString& filePath);
+    void setSharedDatasets(vtkSmartPointer<vtkDataSet> fieldDs,
+                           const QString& fieldPath,
+                           vtkSmartPointer<vtkDataSet> particleDs,
+                           const QString& particlePath);
     void clearLoadedResults();
 
+    // On-the-fly derived field function computation (Vorticity, Q-Criterion, Divergence).
+    static vtkSmartPointer<vtkDataSet> ensureDerivedFields(vtkDataSet* input, const QString& requestedField);
+
+    vtkSmartPointer<vtkDataSet> activeDataset() const { return activeDataset_; }
+    vtkSmartPointer<vtkDataSet> activeParticles() const { return activeParticles_; }
     const QVector<LoadedFieldInfo>& availableFields() const { return availableFields_; }
     QString activeFieldPath() const { return activeFieldPath_; }
+    QString activeParticlePath() const { return activeParticlePath_; }
     bool hasLoadedDataset() const { return activeDataset_ != nullptr; }
-    int derivedActorCount() const { return derivedProps_.size(); }
-    int setupActorCount() const { return setupProps_.size(); }
+    int propCount() const { return sceneProps_.size(); }
 
     void resetCamera();
     void setStandardView(const QString& viewKey); // "+X", "-X", "+Y", "-Y", "+Z", "-Z", "Iso"
@@ -75,6 +91,7 @@ public:
                           QString& error);
 
     bool exportAnimation(const QVector<ResultEntry>& frames,
+                         const SceneSpec& scene,
                          const SimulationModel& model,
                          const QString& outputDirOrVideo,
                          int width,
@@ -88,6 +105,7 @@ signals:
     void datasetLoadingStarted(const QString& filePath);
     void datasetLoaded(const QString& filePath, const QVector<LoadedFieldInfo>& fields);
     void datasetLoadFailed(const QString& filePath, const QString& error);
+    void particlesLoaded(const QString& filePath);
     void derivedPartPlaneEdited(const QString& partId,
                                 const std::array<double, 3>& origin,
                                 const std::array<double, 3>& normal);
@@ -106,29 +124,37 @@ private:
         QString error;
     };
 
-    void clearProps(QVector<vtkSmartPointer<vtkProp>>& props);
+    void clearSceneProps();
     void clearInteractivePlaneWidgets();
     void safeRender();
     void extractFieldMetadata(vtkDataSet* ds);
-    void updateHudBadge();
     void trimCache();
+    vtkSmartPointer<vtkDataSet> workingDatasetForField(const QString& fieldName);
     vtkSmartPointer<vtkDataSet> readDatasetOnWorker(const QString& filePath, QString& error) const;
     vtkSmartPointer<vtkPolyData> loadStlCached(const QString& path);
+    vtkSmartPointer<vtkPolyData> buildGeometryPolyData(const coollbm::generic::GeometrySpec& g,
+                                                       const std::filesystem::path& baseDir);
+    vtkSmartPointer<vtkPolyData> buildAllGeometriesPolyData(const SimulationModel& model);
+    vtkSmartPointer<vtkPolyData> buildBoundaryFacePolyData(const SimulationModel& model,
+                                                           const SimulationDiagnostics& diag,
+                                                           int faceIndex,
+                                                           int resolution = 1) const;
     void configureLighting(const SceneVisualSettings& visual);
     void configureOspray(const SceneVisualSettings& visual);
+    void updateScalarBarContrast(const SceneVisualSettings& visual);
 
+    QString sceneId_;
     QVTKOpenGLNativeWidget* vtkWidget_ = nullptr;
-    QLabel* hudOverlay_ = nullptr;
     vtkSmartPointer<vtkGenericOpenGLRenderWindow> renderWindow_;
     vtkSmartPointer<vtkRenderer> renderer_;
     vtkSmartPointer<vtkOrientationMarkerWidget> axesWidget_;
     vtkSmartPointer<vtkScalarBarActor> scalarBar_;
 
-    QVector<vtkSmartPointer<vtkProp>> setupProps_;
-    QVector<vtkSmartPointer<vtkProp>> derivedProps_;
+    QVector<vtkSmartPointer<vtkProp>> sceneProps_;
     QVector<vtkSmartPointer<vtkImplicitPlaneWidget2>> planeWidgets_;
 
     vtkSmartPointer<vtkDataSet> activeDataset_;
+    vtkSmartPointer<vtkDataSet> augmentedDataset_; // cached with Vorticity/Q-Criterion/Divergence
     vtkSmartPointer<vtkDataSet> activeParticles_;
     QString activeFieldPath_;
     QString activeParticlePath_;
