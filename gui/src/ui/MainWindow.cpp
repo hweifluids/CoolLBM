@@ -11,6 +11,7 @@
 #include <QCloseEvent>
 #include <QDateTime>
 #include <QDir>
+#include <QEventLoop>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
@@ -652,7 +653,11 @@ void MainWindow::renderAllOpenScenes() {
             continue;
         }
         const int idx = workspaceTabs_->indexOf(sw);
-        if (idx >= 0) workspaceTabs_->setTabText(idx, scene->name);
+        if (idx >= 0) {
+            QString tabLabel = scene->name;
+            tabLabel.replace(QStringLiteral("&"), QStringLiteral("&&"));
+            workspaceTabs_->setTabText(idx, tabLabel);
+        }
         if (sw) sw->renderScene(*scene, model_);
     }
 }
@@ -1224,17 +1229,18 @@ void MainWindow::onAddDerivedPart(const QString& kindName) {
 }
 
 void MainWindow::onRemoveDerivedPart(const QString& partId) {
+    const QString pid = partId;
     SimulationModel next = model_;
     bool removed = false;
     for (int i = 0; i < next.derivedParts.size(); ++i) {
-        if (next.derivedParts[i].id == partId) {
+        if (next.derivedParts[i].id == pid) {
             next.derivedParts.removeAt(i);
             removed = true;
             break;
         }
     }
     if (!removed) return;
-    const QString refTag = QStringLiteral("derived:%1").arg(partId);
+    const QString refTag = QStringLiteral("derived:%1").arg(pid);
     for (auto& sc : next.scenes) {
         for (auto& disp : sc.displayers) {
             disp.partRefs.removeAll(refTag);
@@ -1306,9 +1312,10 @@ void MainWindow::onNewScene(const QString& kind) {
 }
 
 void MainWindow::onDeleteScene(const QString& sceneId) {
+    const QString sid = sceneId;
     SimulationModel next = model_;
     for (int i = 0; i < next.scenes.size(); ++i) {
-        if (next.scenes[i].id == sceneId) {
+        if (next.scenes[i].id == sid) {
             next.scenes.removeAt(i);
             onModelEdited(next, QStringLiteral("Delete Scene"), true);
             break;
@@ -1344,19 +1351,23 @@ void MainWindow::onOpenSceneTab(const QString& sceneId) {
     });
 
     openSceneWidgets_.insert(sceneId, sw);
-    const int idx = workspaceTabs_->addTab(sw, sc->name);
+    QString tabLabel = sc->name;
+    tabLabel.replace(QStringLiteral("&"), QStringLiteral("&&"));
+    const int idx = workspaceTabs_->addTab(sw, tabLabel);
     workspaceTabs_->setCurrentIndex(idx);
     sw->renderScene(*sc, model_);
 }
 
 void MainWindow::onAddDisplayer(const QString& sceneId, const QString& kindName) {
+    const QString sid = sceneId;
+    const QString kindCopy = kindName;
     SimulationModel next = model_;
-    auto* sc = next.findScene(sceneId);
+    auto* sc = next.findScene(sid);
     if (!sc) return;
 
     DisplayerSpec d;
     d.id = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
-    d.kind = displayerKindFromName(kindName);
+    d.kind = displayerKindFromName(kindCopy);
     d.name = QStringLiteral("%1 %2").arg(displayerKindName(d.kind)).arg(sc->displayers.size() + 1);
 
     if (d.kind == DisplayerKind::Outline) {
@@ -1379,16 +1390,18 @@ void MainWindow::onAddDisplayer(const QString& sceneId, const QString& kindName)
 
     sc->displayers.append(d);
     onModelEdited(next, QStringLiteral("Add %1 Displayer").arg(d.name), true);
-    onOpenSceneTab(sceneId);
-    simTree_->selectNodeByKey(QStringLiteral("displayer.item:%1:%2").arg(sceneId, d.id));
+    onOpenSceneTab(sid);
+    simTree_->selectNodeByKey(QStringLiteral("displayer.item:%1:%2").arg(sid, d.id));
 }
 
 void MainWindow::onRemoveDisplayer(const QString& sceneId, const QString& displayerId) {
+    const QString sid = sceneId;
+    const QString did = displayerId;
     SimulationModel next = model_;
-    auto* sc = next.findScene(sceneId);
+    auto* sc = next.findScene(sid);
     if (!sc) return;
     for (int i = 0; i < sc->displayers.size(); ++i) {
-        if (sc->displayers[i].id == displayerId) {
+        if (sc->displayers[i].id == did) {
             sc->displayers.removeAt(i);
             onModelEdited(next, QStringLiteral("Delete Displayer"), true);
             break;
@@ -1397,11 +1410,13 @@ void MainWindow::onRemoveDisplayer(const QString& sceneId, const QString& displa
 }
 
 void MainWindow::onToggleDisplayerVisibility(const QString& sceneId, const QString& displayerId, bool visible) {
+    const QString sid = sceneId;
+    const QString did = displayerId;
     SimulationModel next = model_;
-    auto* sc = next.findScene(sceneId);
+    auto* sc = next.findScene(sid);
     if (!sc) return;
     for (auto& d : sc->displayers) {
-        if (d.id == displayerId) {
+        if (d.id == did) {
             d.visible = visible;
             onModelEdited(next, QStringLiteral("Toggle Displayer Visibility"), true);
             break;
@@ -1436,11 +1451,12 @@ void MainWindow::onNewPlot(const QString& kindName) {
 }
 
 void MainWindow::onDeletePlot(const QString& plotId) {
+    const QString pid = plotId;
     SimulationModel next = model_;
     for (int i = 0; i < next.plots.size(); ++i) {
-        if (next.plots[i].id == plotId) {
+        if (next.plots[i].id == pid) {
             next.plots.removeAt(i);
-            if (auto* pw = plotWidgets_.take(plotId)) {
+            if (auto* pw = plotWidgets_.take(pid)) {
                 const int idx = workspaceTabs_->indexOf(pw);
                 if (idx >= 0) workspaceTabs_->removeTab(idx);
                 pw->deleteLater();
@@ -1869,6 +1885,66 @@ int MainWindow::runSelfTest(const QString& screenshotDumpPath) {
     setDirty(false);
     qInfo("SelfTest: PASSED");
     return 0;
+}
+
+bool MainWindow::exportProjectPreviewImages(const QString& outputDir) {
+    QDir().mkpath(outputDir);
+    toast_->hide();
+    resize(1460, 900);
+    show();
+    QCoreApplication::processEvents();
+
+    // Wait up to 45s for async VTKHDF/VTK dataset load if active frames were indexed
+    if (!activeFieldFrames_.isEmpty() && !sharedFieldDataset_) {
+        QEventLoop loop;
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        connect(dataLoader_, &VtkSceneWidget::datasetLoaded, &loop, &QEventLoop::quit);
+        connect(dataLoader_, &VtkSceneWidget::datasetLoadFailed, &loop, &QEventLoop::quit);
+        connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+        timeout.start(45000);
+        loop.exec();
+    }
+    QCoreApplication::processEvents();
+
+    // Render and capture every Scene in the project (both VTK hardcopy and full GUI window!)
+    for (int i = 0; i < model_.scenes.size(); ++i) {
+        const auto& sc = model_.scenes[i];
+        onOpenSceneTab(sc.id);
+        QCoreApplication::processEvents();
+        QEventLoop waitRender;
+        QTimer::singleShot(350, &waitRender, &QEventLoop::quit);
+        waitRender.exec();
+        if (auto* sw = activeSceneWidget()) {
+            QString err;
+            sw->exportScreenshot(QDir(outputDir).filePath(QStringLiteral("scene_%1_%2.png").arg(i + 1).arg(sc.id)),
+                                 1600, 900, false, err);
+        }
+        if (i == 0) {
+            if (!sc.displayers.isEmpty()) {
+                const QString dkey = QStringLiteral("displayer.item:%1:%2").arg(sc.id, sc.displayers.last().id);
+                simTree_->selectNodeByKey(dkey);
+                inspector_->inspectNode(dkey, model_);
+                QCoreApplication::processEvents();
+            }
+            grab().save(QDir(outputDir).filePath(QStringLiteral("desktop_scene1.png")));
+        }
+    }
+
+    // Export Probe Monitors 2D plot PNG + desktop tab screenshot
+    for (const auto& ps : model_.plots) {
+        if (ps.kind == PlotKind::ProbeMonitor) {
+            onOpenPlotTab(ps.id);
+            QCoreApplication::processEvents();
+            if (auto* pw = plotWidgets_.value(ps.id, nullptr)) {
+                pw->exportPng(QDir(outputDir).filePath(QStringLiteral("plot_probes.png")), 1400, 760);
+            }
+            grab().save(QDir(outputDir).filePath(QStringLiteral("desktop_probes.png")));
+            break;
+        }
+    }
+    setDirty(false);
+    return true;
 }
 
 } // namespace coollbm::gui

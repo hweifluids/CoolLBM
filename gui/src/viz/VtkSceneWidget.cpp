@@ -484,7 +484,7 @@ VtkSceneWidget::VtkSceneWidget(QWidget* parent)
             vtkNew<vtkInteractorStyleTrackballCamera> style;
             interactor->SetInteractorStyle(style);
 
-            vtkNew<vtkAxesActor> axes;
+            auto axes = vtkSmartPointer<vtkAxesActor>::New();
             axes->SetShaftTypeToCylinder();
             axes->SetCylinderRadius(0.022);
             axes->SetConeRadius(0.12);
@@ -497,8 +497,10 @@ VtkSceneWidget::VtkSceneWidget(QWidget* parent)
                     cap->GetCaptionTextProperty()->BoldOn();
                     cap->GetCaptionTextProperty()->ItalicOff();
                     cap->GetCaptionTextProperty()->ShadowOff();
+                    cap->GetCaptionTextProperty()->SetColor(0.14, 0.18, 0.22);
                 }
             }
+            axesActorProp_ = axes;
             axesWidget_ = vtkSmartPointer<vtkOrientationMarkerWidget>::New();
             axesWidget_->SetOrientationMarker(axes);
             axesWidget_->SetInteractor(interactor);
@@ -667,14 +669,24 @@ void VtkSceneWidget::showViewportContextMenu(const QPoint& globalPos) {
 }
 
 void VtkSceneWidget::updateScalarBarContrast(const SceneVisualSettings& visual) {
-    if (!scalarBar_) return;
     const double luma = 0.2126 * visual.backgroundBottom.redF() +
                         0.7152 * visual.backgroundBottom.greenF() +
                         0.0722 * visual.backgroundBottom.blueF();
     const bool darkBg = (luma < 0.50);
     const double c = darkBg ? 0.93 : 0.14;
-    scalarBar_->GetTitleTextProperty()->SetColor(c, c, c);
-    scalarBar_->GetLabelTextProperty()->SetColor(c, c, c);
+    if (scalarBar_) {
+        scalarBar_->GetTitleTextProperty()->SetColor(c, c, c);
+        scalarBar_->GetLabelTextProperty()->SetColor(c, c, c);
+    }
+    if (auto* axes = vtkAxesActor::SafeDownCast(axesActorProp_)) {
+        for (auto* cap : {axes->GetXAxisCaptionActor2D(),
+                          axes->GetYAxisCaptionActor2D(),
+                          axes->GetZAxisCaptionActor2D()}) {
+            if (cap && cap->GetCaptionTextProperty()) {
+                cap->GetCaptionTextProperty()->SetColor(c, c, c);
+            }
+        }
+    }
 }
 
 void VtkSceneWidget::setDataCacheBudgetMiB(int mib) {
@@ -917,33 +929,34 @@ void VtkSceneWidget::configureLighting(const SceneVisualSettings& visual) {
     renderer_->RemoveAllLights();
     renderer_->AutomaticLightCreationOff();
     if (visual.lightingMode == QStringLiteral("SceneLight")) {
+        // Balanced studio rig: overhead key + soft camera fill so no side is ever black
         vtkNew<vtkLight> key;
         key->SetLightTypeToSceneLight();
-        key->SetPosition(2.0, 2.0, 3.0);
-        key->SetIntensity(0.95);
+        key->PositionalOff();
+        key->SetPosition(1.8, -1.6, 2.8);
+        key->SetIntensity(0.72);
         renderer_->AddLight(key);
 
         vtkNew<vtkLight> fill;
-        fill->SetLightTypeToSceneLight();
-        fill->SetPosition(-2.0, -1.5, 1.0);
-        fill->SetIntensity(0.45);
+        fill->SetLightTypeToHeadlight();
+        fill->SetIntensity(0.62);
         renderer_->AddLight(fill);
     } else if (visual.lightingMode == QStringLiteral("Directional")) {
         vtkNew<vtkLight> sun;
         sun->SetLightTypeToSceneLight();
         sun->PositionalOff();
         sun->SetPosition(1.5, -1.0, 2.5);
-        sun->SetIntensity(1.0);
+        sun->SetIntensity(0.85);
         renderer_->AddLight(sun);
 
         vtkNew<vtkLight> rim;
         rim->SetLightTypeToCameraLight();
-        rim->SetIntensity(0.35);
+        rim->SetIntensity(0.50);
         renderer_->AddLight(rim);
     } else {
         vtkNew<vtkLight> head;
         head->SetLightTypeToHeadlight();
-        head->SetIntensity(0.92);
+        head->SetIntensity(0.96);
         renderer_->AddLight(head);
     }
 }
@@ -1392,6 +1405,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                 vtkSmartPointer<vtkPolyData> poly;
                 bool polyIsCell = isCell;
 
+                bool isFlatSection = false;
                 if (ref == QStringLiteral("domain_surface")) {
                     vtkNew<vtkDataSetSurfaceFilter> surf;
                     surf->SetInputData(workingDs);
@@ -1405,10 +1419,14 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                     auto facePoly = buildBoundaryFacePolyData(model, diag, fIdx, 32);
                     poly = probeSurfaceWithField(facePoly, workingDs);
                     polyIsCell = false;
+                    isFlatSection = true;
                 } else if (ref.startsWith(QStringLiteral("derived:"))) {
                     const auto* part = model.findDerivedPart(ref.mid(8));
                     if (!part) continue;
                     poly = evaluateDerivedPartSurface(*part, workingDs, d.tubeRadius);
+                    if (part->kind == DerivedPartKind::PlaneSection) {
+                        isFlatSection = true;
+                    }
                     if (part->kind == DerivedPartKind::Isosurface || part->kind == DerivedPartKind::StreamlinePart) {
                         polyIsCell = false;
                     }
@@ -1425,6 +1443,10 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                 auto actor = vtkSmartPointer<vtkActor>::New();
                 actor->SetMapper(mapper);
                 applySurfaceRepresentation(actor, d, scene.attributes);
+                if (isFlatSection && !d.solidColorMode) {
+                    // True unshaded colormap accuracy on flat plane sections (matches STAR-CCM+ & scalar bar 1:1)
+                    actor->GetProperty()->LightingOff();
+                }
                 renderer_->AddActor(actor);
                 sceneProps_.append(actor);
             }
@@ -1470,6 +1492,10 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                 arrow->SetTipResolution(10);
                 arrow->SetShaftResolution(10);
 
+                double vecRange[2] = {0.0, 1.0};
+                computeArrayRange(srcVec, -1, vecRange);
+                const double vecRefMag = qMax(1.0e-6, vecRange[1]);
+
                 vtkNew<vtkGlyph3D> glyph;
                 glyph->SetInputConnection(mask->GetOutputPort());
                 glyph->SetSourceConnection(arrow->GetOutputPort());
@@ -1478,7 +1504,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                     srcVec->GetName());
                 glyph->SetVectorModeToUseVector();
                 glyph->SetScaleModeToScaleByVector();
-                glyph->SetScaleFactor(qMax(1.0e-4, d.glyphScale * diagLen * 0.024));
+                glyph->SetScaleFactor(qMax(1.0e-5, d.glyphScale * diagLen * 0.032 / vecRefMag));
                 glyph->OrientOn();
                 glyph->Update();
 

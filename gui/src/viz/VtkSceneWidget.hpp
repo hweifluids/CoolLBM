@@ -164,6 +164,7 @@ private:
     vtkSmartPointer<vtkGenericOpenGLRenderWindow> renderWindow_;
     vtkSmartPointer<vtkRenderer> renderer_;
     vtkSmartPointer<vtkOrientationMarkerWidget> axesWidget_;
+    vtkSmartPointer<vtkProp> axesActorProp_;
     vtkSmartPointer<vtkScalarBarActor> scalarBar_;
 
     QVector<vtkSmartPointer<vtkProp>> sceneProps_;

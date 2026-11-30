@@ -18,11 +18,15 @@ int main(int argc, char* argv[]) {
     bool isOffscreen = false;
     bool selfTest = false;
     QString dumpUiPath;
+    QString exportPreviewDir;
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
         if (arg == QStringLiteral("--self-test")) selfTest = true;
         if (arg == QStringLiteral("--dump-ui") && i + 1 < argc) {
             dumpUiPath = QString::fromLocal8Bit(argv[++i]);
+        }
+        if (arg == QStringLiteral("--export-preview") && i + 1 < argc) {
+            exportPreviewDir = QString::fromLocal8Bit(argv[++i]);
         }
         if (arg.contains(QStringLiteral("offscreen"), Qt::CaseInsensitive)) isOffscreen = true;
     }
@@ -52,7 +56,7 @@ int main(int argc, char* argv[]) {
     coollbm::gui::ThemeManager::apply(app, prefs.themeMode, prefs.fontDensity);
 
     coollbm::gui::StartupSplash* splash = nullptr;
-    if (!isOffscreen && !selfTest) {
+    if (!isOffscreen && !selfTest && exportPreviewDir.isEmpty()) {
         splash = new coollbm::gui::StartupSplash(prefs.themeMode);
         splash->show();
         splash->setStatus(QStringLiteral("Loading CoolLBM Simulation Workbench..."), 35);
@@ -72,10 +76,20 @@ int main(int argc, char* argv[]) {
     // Open optional .clbm / .coollbm argument
     const QStringList args = app.arguments();
     for (int i = 1; i < args.size(); ++i) {
+        if (args[i] == QStringLiteral("--dump-ui") || args[i] == QStringLiteral("--export-preview")) {
+            ++i;
+            continue;
+        }
         if (!args[i].startsWith('-') && QFileInfo::exists(args[i])) {
             window.openPath(args[i]);
             break;
         }
+    }
+
+    if (!exportPreviewDir.isEmpty()) {
+        const bool ok = window.exportProjectPreviewImages(exportPreviewDir);
+        coollbm::gui::CrashAndLog::shutdown();
+        return ok ? 0 : 1;
     }
 
     window.show();

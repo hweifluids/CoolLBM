@@ -39,6 +39,7 @@ public:
 
     bool openPath(const QString& path);
     int runSelfTest(const QString& screenshotDumpPath = QString());
+    bool exportProjectPreviewImages(const QString& outputDir);
 
 protected:
     void closeEvent(QCloseEvent* event) override;

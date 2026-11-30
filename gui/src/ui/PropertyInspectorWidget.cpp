@@ -566,7 +566,9 @@ void PropertyInspectorWidget::addAction(const QString& label, const QString& but
     auto* h = new QHBoxLayout(host);
     h->setContentsMargins(4, 2, 4, 2);
     h->setSpacing(0);
-    auto* btn = new QPushButton(buttonText, host);
+    QString safeText = buttonText;
+    safeText.replace(QStringLiteral("&"), QStringLiteral("&&"));
+    auto* btn = new QPushButton(safeText, host);
     btn->setObjectName(QStringLiteral("property_action_btn"));
     btn->setCursor(Qt::PointingHandCursor);
     h->addWidget(btn, 1);
