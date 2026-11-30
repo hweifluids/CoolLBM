@@ -72,6 +72,13 @@ namespace {
 Temperature_Lattice temperature_lattice = Temperature_Lattice::Q7;
 bool thermal_lattice_enabled = true;
 Momentum_Lattice momentum_lattice = Momentum_Lattice::Q19;
+#ifdef COOLLBM_USE_TRT
+Collision_Operator collision_operator = Collision_Operator::TRT;
+#else
+Collision_Operator collision_operator = Collision_Operator::SRT;
+#endif
+float trt_magic_setting = trt_magic_parameter;
+MRT_Relaxation_Rates mrt_relaxation_rates;
 #ifdef COOLLBM_DISABLE_FP16C
 DDF_Storage ddf_storage = DDF_Storage::FP32;
 #else
@@ -284,6 +291,51 @@ Momentum_Lattice get_momentum_lattice() {
 const char* get_momentum_lattice_name() {
 	return momentum_lattice==Momentum_Lattice::Q27 ? "D3Q27" : "D3Q19";
 }
+bool set_collision_operator(const Collision_Operator op) {
+	if(op!=Collision_Operator::SRT && op!=Collision_Operator::TRT && op!=Collision_Operator::MRT) return false;
+	if(selections_locked() && op!=collision_operator) return false;
+	collision_operator = op;
+	return true;
+}
+Collision_Operator get_collision_operator() {
+	return collision_operator;
+}
+const char* get_collision_operator_name() {
+	switch(collision_operator) {
+	case Collision_Operator::TRT: return "TRT";
+	case Collision_Operator::MRT: return "MRT";
+	default: return "SRT";
+	}
+}
+bool set_trt_magic_parameter(const float lambda) {
+	if(!std::isfinite(lambda) || lambda<=0.0f) return false;
+	if(selections_locked() && lambda!=trt_magic_setting) return false;
+	trt_magic_setting = lambda;
+	return true;
+}
+float get_trt_magic_parameter() {
+	return trt_magic_setting;
+}
+bool set_mrt_relaxation_rates(const MRT_Relaxation_Rates& rates) {
+	const auto valid_rate = [](const float s) {
+		return std::isfinite(s) && s>0.0f && s<2.0f;
+	};
+	if(!valid_rate(rates.s_e) || !valid_rate(rates.s_eps) || !valid_rate(rates.s_q) ||
+	   !valid_rate(rates.s_pi) || !valid_rate(rates.s_m)) return false;
+	const bool changes =
+		rates.s_e!=mrt_relaxation_rates.s_e ||
+		rates.s_eps!=mrt_relaxation_rates.s_eps ||
+		rates.s_q!=mrt_relaxation_rates.s_q ||
+		rates.s_pi!=mrt_relaxation_rates.s_pi ||
+		rates.s_m!=mrt_relaxation_rates.s_m;
+	if(!changes) return true;
+	if(selections_locked()) return false;
+	mrt_relaxation_rates = rates;
+	return true;
+}
+MRT_Relaxation_Rates get_mrt_relaxation_rates() {
+	return mrt_relaxation_rates;
+}
 bool set_ddf_storage(const DDF_Storage storage) {
 	if(storage!=DDF_Storage::FP16C && storage!=DDF_Storage::FP16S && storage!=DDF_Storage::FP32) return false;
 	if(selections_locked() && storage!=ddf_storage) return false;
@@ -325,11 +377,12 @@ Relaxation_Branch_Diagnostic get_relaxation_branch_diagnostic(
 TRT_Relaxation_Diagnostic get_trt_relaxation_diagnostic(
 	const float tau_plus) {
 	TRT_Relaxation_Diagnostic diagnostic{};
-	diagnostic.magic_parameter = trt_magic_parameter;
+	const float lambda = trt_magic_setting;
+	diagnostic.magic_parameter = lambda;
 	diagnostic.plus = get_relaxation_branch_diagnostic(tau_plus);
 	const float denominator = tau_plus-0.5f;
 	const float tau_minus = std::isfinite(denominator)&&denominator>0.0f
-		? 0.5f+trt_magic_parameter/denominator
+		? 0.5f+lambda/denominator
 		: std::numeric_limits<float>::quiet_NaN();
 	diagnostic.minus = get_relaxation_branch_diagnostic(tau_minus);
 	return diagnostic;
@@ -341,6 +394,9 @@ FeatureSet FeatureSet::current() {
 	FeatureSet f;
 	f.velocity_set = static_cast<uint>(momentum_lattice);
 	f.face_ddfs = momentum_lattice==Momentum_Lattice::Q27 ? 9u : 5u;
+	f.collision = collision_operator;
+	f.trt_magic = trt_magic_setting;
+	f.mrt_rates = mrt_relaxation_rates;
 	f.storage = ddf_storage;
 	f.ddf_bytes = get_ddf_bytes();
 	f.temperature_enabled = get_thermal_lattice_enabled();

@@ -1218,6 +1218,445 @@ extern "C" __global__ void stream_collide(
     ddf_store(fi, ddf_slot(neighbor_cell(o, q), slot_nb), out_p);
     ddf_store(fi, ddf_slot(n, slot_self), out_m);
   }
+#elif defined(MRT)
+  if (is_eq) {
+    const float feq0 = kcfg::w0 * fmaf(rhon, 0.5f * neg3_u2, rhom1);
+#ifdef VOLUME_FORCE
+    const float F0 = 9.0f * kcfg::w0 * uF;
+    ddf_store(fi, ddf_slot(n, 0u), fmaf(-0.5f, F0, feq0));
+#else
+    ddf_store(fi, ddf_slot(n, 0u), feq0);
+#endif
+#pragma unroll
+    for (uint q = 1u; q < kcfg::q_mom; q += 2u) {
+      const float wi = mom_weight(q);
+      const float w_rho = wi * rhon;
+      const float w_rhom1 = wi * rhom1;
+      const float eu3 = dir_dot(q, u3x, u3y, u3z);
+      const float feq_p = eq_component(w_rho, w_rhom1, neg3_u2, eu3);
+      const float feq_m = eq_component(w_rho, w_rhom1, neg3_u2, -eu3);
+#ifdef VOLUME_FORCE
+      const float F_p = guo_source_component(q, uxn, uyn, uzn, fxn, fyn, fzn, uF);
+      const float F_m = guo_source_component(q + 1u, uxn, uyn, uzn, fxn, fyn, fzn, uF);
+      const float out_p = fmaf(-0.5f, F_p, feq_p);
+      const float out_m = fmaf(-0.5f, F_m, feq_m);
+#else
+      const float out_p = feq_p;
+      const float out_m = feq_m;
+#endif
+      const uint slot_self = odd_step ? q : (q + 1u);
+      const uint slot_nb = odd_step ? (q + 1u) : q;
+      ddf_store(fi, ddf_slot(neighbor_cell(o, q), slot_nb), out_p);
+      ddf_store(fi, ddf_slot(n, slot_self), out_m);
+    }
+  } else {
+    // Galilean-invariant Central-Moment MRT (De Rosis 2017 / Geier 2006):
+    // transforms populations into the co-moving frame (c - u) where shear
+    // stress relaxes at s_nu = w = 1/tau_eff (exact molecular + Smagorinsky
+    // viscosity) and bulk/higher-order central moments relax independently
+    // without lab-frame velocity cross-coupling or anti-diffusion at tau -> 0.5.
+#if defined(D3Q27)
+    // D3Q27 exact 3D separable central-moment transform on (1, c-u, (c-u)^2).
+    // Compute shifted full-order Maxwellian equilibrium delta without O(1)-O(1) cancellation.
+    const float ux2 = uxn * uxn, uy2 = uyn * uyn, uz2 = uzn * uzn;
+    const float wx1[3] = {1.0f / 6.0f, 2.0f / 3.0f, 1.0f / 6.0f};
+    const float dx1[3] = {-0.5f * uxn + 0.5f * ux2, -ux2, 0.5f * uxn + 0.5f * ux2};
+    const float dy1[3] = {-0.5f * uyn + 0.5f * uy2, -uy2, 0.5f * uyn + 0.5f * uy2};
+    const float dz1[3] = {-0.5f * uzn + 0.5f * uz2, -uz2, 0.5f * uzn + 0.5f * uz2};
+    float G[3][3][3];
+    {
+      const float d0 = dx1[1] * (4.0f / 9.0f) + dy1[1] * (4.0f / 9.0f) + dz1[1] * (4.0f / 9.0f) +
+                       (dx1[1] * dy1[1] + dx1[1] * dz1[1] + dy1[1] * dz1[1]) * (2.0f / 3.0f) +
+                       dx1[1] * dy1[1] * dz1[1];
+      const float feq0 = fmaf(rhon, d0, kcfg::w0 * rhom1);
+      G[1][1][1] = fhn[0] - feq0;
+    }
+#pragma unroll
+    for (uint q = 1u; q < 27u; q += 2u) {
+      const int px = vel_cx(q) + 1;
+      const int py = vel_cy(q) + 1;
+      const int pz = vel_cz(q) + 1;
+      const int mx = 2 - px;
+      const int my = 2 - py;
+      const int mz = 2 - pz;
+      const float wi = mom_weight(q);
+      const float dp = dx1[px] * wx1[py] * wx1[pz] + wx1[px] * dy1[py] * wx1[pz] + wx1[px] * wx1[py] * dz1[pz] +
+                       dx1[px] * dy1[py] * wx1[pz] + dx1[px] * wx1[py] * dz1[pz] + wx1[px] * dy1[py] * dz1[pz] +
+                       dx1[px] * dy1[py] * dz1[pz];
+      const float dm = dx1[mx] * wx1[my] * wx1[mz] + wx1[mx] * dy1[my] * wx1[mz] + wx1[mx] * wx1[my] * dz1[mz] +
+                       dx1[mx] * dy1[my] * wx1[mz] + dx1[mx] * wx1[my] * dz1[mz] + wx1[mx] * dy1[my] * dz1[mz] +
+                       dx1[mx] * dy1[my] * dz1[mz];
+      G[px][py][pz] = fhn[q] - fmaf(rhon, dp, wi * rhom1);
+      G[mx][my][mz] = fhn[q + 1u] - fmaf(rhon, dm, wi * rhom1);
+    }
+    // Forward 3D separable central-moment transform: (gm, g0, gp) -> (m0, m1, m2).
+#pragma unroll
+    for (int iy = 0; iy < 3; ++iy) {
+#pragma unroll
+      for (int iz = 0; iz < 3; ++iz) {
+        const float gm = G[0][iy][iz], g0 = G[1][iy][iz], gp = G[2][iy][iz];
+        const float m0 = gm + g0 + gp;
+        const float s1 = gp - gm;
+        const float s2 = gp + gm;
+        G[0][iy][iz] = m0;
+        G[1][iy][iz] = fmaf(-uxn, m0, s1);
+        G[2][iy][iz] = fmaf(ux2, m0, fmaf(-2.0f * uxn, s1, s2));
+      }
+    }
+#pragma unroll
+    for (int ix = 0; ix < 3; ++ix) {
+#pragma unroll
+      for (int iz = 0; iz < 3; ++iz) {
+        const float gm = G[ix][0][iz], g0 = G[ix][1][iz], gp = G[ix][2][iz];
+        const float m0 = gm + g0 + gp;
+        const float s1 = gp - gm;
+        const float s2 = gp + gm;
+        G[ix][0][iz] = m0;
+        G[ix][1][iz] = fmaf(-uyn, m0, s1);
+        G[ix][2][iz] = fmaf(uy2, m0, fmaf(-2.0f * uyn, s1, s2));
+      }
+    }
+#pragma unroll
+    for (int ix = 0; ix < 3; ++ix) {
+#pragma unroll
+      for (int iy = 0; iy < 3; ++iy) {
+        const float gm = G[ix][iy][0], g0 = G[ix][iy][1], gp = G[ix][iy][2];
+        const float m0 = gm + g0 + gp;
+        const float s1 = gp - gm;
+        const float s2 = gp + gm;
+        G[ix][iy][0] = m0;
+        G[ix][iy][1] = fmaf(-uzn, m0, s1);
+        G[ix][iy][2] = fmaf(uz2, m0, fmaf(-2.0f * uzn, s1, s2));
+      }
+    }
+    // G now holds non-equilibrium central moments K^{neq} = K(f) - K^{eq}.
+    // Compute post-collision decrement dK so f_post = f - K^{-1}(dK).
+    G[0][0][0] = 0.0f;
+#ifdef VOLUME_FORCE
+    G[1][0][0] = -fxn;
+    G[0][1][0] = -fyn;
+    G[0][0][1] = -fzn;
+#else
+    G[1][0][0] = 0.0f;
+    G[0][1][0] = 0.0f;
+    G[0][0][1] = 0.0f;
+#endif
+    // 2nd-order central moments (already carry exact +0.5*(u_a F_b + u_b F_a)).
+    {
+      const float mean2 = (G[2][0][0] + G[0][2][0] + G[0][0][2]) * (1.0f / 3.0f);
+      const float bulk_corr = (kcfg::mrt_s_e - w) * mean2;
+      G[2][0][0] = fmaf(w, G[2][0][0], bulk_corr);
+      G[0][2][0] = fmaf(w, G[0][2][0], bulk_corr);
+      G[0][0][2] = fmaf(w, G[0][0][2], bulk_corr);
+    }
+    G[1][1][0] *= w;
+    G[0][1][1] *= w;
+    G[1][0][1] *= w;
+    // 3rd-order central moments (energy flux s_q with exact forcing, ghost s_m).
+    {
+#ifdef VOLUME_FORCE
+      const float fq_scale = (1.0f - 0.5f * kcfg::mrt_s_q) * (1.0f / 3.0f);
+      const float sx = 0.5f * kcfg::mrt_s_q * (G[1][2][0] + G[1][0][2]) - fq_scale * fxn;
+      const float dx = 0.5f * kcfg::mrt_s_m * (G[1][2][0] - G[1][0][2]);
+      G[1][2][0] = sx + dx;
+      G[1][0][2] = sx - dx;
+      const float sy = 0.5f * kcfg::mrt_s_q * (G[2][1][0] + G[0][1][2]) - fq_scale * fyn;
+      const float dy = 0.5f * kcfg::mrt_s_m * (G[2][1][0] - G[0][1][2]);
+      G[2][1][0] = sy + dy;
+      G[0][1][2] = sy - dy;
+      const float sz = 0.5f * kcfg::mrt_s_q * (G[2][0][1] + G[0][2][1]) - fq_scale * fzn;
+      const float dz = 0.5f * kcfg::mrt_s_m * (G[2][0][1] - G[0][2][1]);
+      G[2][0][1] = sz + dz;
+      G[0][2][1] = sz - dz;
+#else
+      const float sx = 0.5f * kcfg::mrt_s_q * (G[1][2][0] + G[1][0][2]);
+      const float dx = 0.5f * kcfg::mrt_s_m * (G[1][2][0] - G[1][0][2]);
+      G[1][2][0] = sx + dx;
+      G[1][0][2] = sx - dx;
+      const float sy = 0.5f * kcfg::mrt_s_q * (G[2][1][0] + G[0][1][2]);
+      const float dy = 0.5f * kcfg::mrt_s_m * (G[2][1][0] - G[0][1][2]);
+      G[2][1][0] = sy + dy;
+      G[0][1][2] = sy - dy;
+      const float sz = 0.5f * kcfg::mrt_s_q * (G[2][0][1] + G[0][2][1]);
+      const float dz = 0.5f * kcfg::mrt_s_m * (G[2][0][1] - G[0][2][1]);
+      G[2][0][1] = sz + dz;
+      G[0][2][1] = sz - dz;
+#endif
+    }
+    G[1][1][1] *= kcfg::mrt_s_m;
+    // 4th-order pure even (trace s_eps, deviatoric s_pi) & mixed even (s_pi).
+    {
+      const float mean4 = (G[2][2][0] + G[2][0][2] + G[0][2][2]) * (1.0f / 3.0f);
+      const float eps_corr = (kcfg::mrt_s_eps - kcfg::mrt_s_pi) * mean4;
+      G[2][2][0] = fmaf(kcfg::mrt_s_pi, G[2][2][0], eps_corr);
+      G[2][0][2] = fmaf(kcfg::mrt_s_pi, G[2][0][2], eps_corr);
+      G[0][2][2] = fmaf(kcfg::mrt_s_pi, G[0][2][2], eps_corr);
+    }
+    G[2][1][1] *= kcfg::mrt_s_pi;
+    G[1][2][1] *= kcfg::mrt_s_pi;
+    G[1][1][2] *= kcfg::mrt_s_pi;
+    // 5th-order odd (s_m, with exact forcing) and 6th-order even (s_eps).
+#ifdef VOLUME_FORCE
+    {
+      const float f5_scale = (1.0f - 0.5f * kcfg::mrt_s_m) * (1.0f / 9.0f);
+      G[1][2][2] = fmaf(kcfg::mrt_s_m, G[1][2][2], -f5_scale * fxn);
+      G[2][1][2] = fmaf(kcfg::mrt_s_m, G[2][1][2], -f5_scale * fyn);
+      G[2][2][1] = fmaf(kcfg::mrt_s_m, G[2][2][1], -f5_scale * fzn);
+    }
+#else
+    G[1][2][2] *= kcfg::mrt_s_m;
+    G[2][1][2] *= kcfg::mrt_s_m;
+    G[2][2][1] *= kcfg::mrt_s_m;
+#endif
+    G[2][2][2] *= kcfg::mrt_s_eps;
+    // Inverse 3D separable central-moment transform: (m0, m1, m2) -> (gm, g0, gp).
+#pragma unroll
+    for (int ix = 0; ix < 3; ++ix) {
+#pragma unroll
+      for (int iy = 0; iy < 3; ++iy) {
+        const float m0 = G[ix][iy][0], m1 = G[ix][iy][1], m2 = G[ix][iy][2];
+        const float s1 = fmaf(uzn, m0, m1);
+        const float s2 = fmaf(uz2, m0, fmaf(2.0f * uzn, m1, m2));
+        G[ix][iy][0] = 0.5f * (s2 - s1);
+        G[ix][iy][1] = m0 - s2;
+        G[ix][iy][2] = 0.5f * (s2 + s1);
+      }
+    }
+#pragma unroll
+    for (int ix = 0; ix < 3; ++ix) {
+#pragma unroll
+      for (int iz = 0; iz < 3; ++iz) {
+        const float m0 = G[ix][0][iz], m1 = G[ix][1][iz], m2 = G[ix][2][iz];
+        const float s1 = fmaf(uyn, m0, m1);
+        const float s2 = fmaf(uy2, m0, fmaf(2.0f * uyn, m1, m2));
+        G[ix][0][iz] = 0.5f * (s2 - s1);
+        G[ix][1][iz] = m0 - s2;
+        G[ix][2][iz] = 0.5f * (s2 + s1);
+      }
+    }
+#pragma unroll
+    for (int iy = 0; iy < 3; ++iy) {
+#pragma unroll
+      for (int iz = 0; iz < 3; ++iz) {
+        const float m0 = G[0][iy][iz], m1 = G[1][iy][iz], m2 = G[2][iy][iz];
+        const float s1 = fmaf(uxn, m0, m1);
+        const float s2 = fmaf(ux2, m0, fmaf(2.0f * uxn, m1, m2));
+        G[0][iy][iz] = 0.5f * (s2 - s1);
+        G[1][iy][iz] = m0 - s2;
+        G[2][iy][iz] = 0.5f * (s2 + s1);
+      }
+    }
+    ddf_store(fi, ddf_slot(n, 0u), fhn[0] - G[1][1][1]);
+#pragma unroll
+    for (uint q = 1u; q < 27u; q += 2u) {
+      const int px = vel_cx(q) + 1;
+      const int py = vel_cy(q) + 1;
+      const int pz = vel_cz(q) + 1;
+      const float out_p = fhn[q] - G[px][py][pz];
+      const float out_m = fhn[q + 1u] - G[2 - px][2 - py][2 - pz];
+      const uint slot_self = odd_step ? q : (q + 1u);
+      const uint slot_nb = odd_step ? (q + 1u) : q;
+      ddf_store(fi, ddf_slot(neighbor_cell(o, q), slot_nb), out_p);
+      ddf_store(fi, ddf_slot(n, slot_self), out_m);
+    }
+#else
+    // D3Q19 exact 19-moment Central-Moment MRT (De Rosis 2017, Phys. Rev. E 95, 013310).
+    // Works directly on shifted DDFs (fhn = f - w) to prevent O(1) cancellation.
+    const float sx = fhn[1] + fhn[2],   ax = fhn[1] - fhn[2];
+    const float sy = fhn[3] + fhn[4],   ay = fhn[3] - fhn[4];
+    const float sz = fhn[5] + fhn[6],   az = fhn[5] - fhn[6];
+    const float sxy_p = fhn[7] + fhn[8],   axy_p = fhn[7] - fhn[8];
+    const float sxz_p = fhn[9] + fhn[10],  axz_p = fhn[9] - fhn[10];
+    const float syz_p = fhn[11] + fhn[12], ayz_p = fhn[11] - fhn[12];
+    const float sxy_m = fhn[13] + fhn[14], axy_m = fhn[13] - fhn[14];
+    const float sxz_m = fhn[15] + fhn[16], axz_m = fhn[15] - fhn[16];
+    const float syz_m = fhn[17] + fhn[18], ayz_m = fhn[17] - fhn[18];
+
+    // Raw monomial moments of full f = fhn + w (exact constant offsets for w).
+    const float P_xxyy = sxy_p + sxy_m + (1.0f / 9.0f);
+    const float P_xxzz = sxz_p + sxz_m + (1.0f / 9.0f);
+    const float P_yyzz = syz_p + syz_m + (1.0f / 9.0f);
+    const float P_xx = sx + sxy_p + sxy_m + sxz_p + sxz_m + (1.0f / 3.0f);
+    const float P_yy = sy + sxy_p + sxy_m + syz_p + syz_m + (1.0f / 3.0f);
+    const float P_zz = sz + sxz_p + sxz_m + syz_p + syz_m + (1.0f / 3.0f);
+    const float P_xy = sxy_p - sxy_m;
+    const float P_xz = sxz_p - sxz_m;
+    const float P_yz = syz_p - syz_m;
+    const float P_xyy = axy_p + axy_m;
+    const float P_xxy = axy_p - axy_m;
+    const float P_xzz = axz_p + axz_m;
+    const float P_xxz = axz_p - axz_m;
+    const float P_yzz = ayz_p + ayz_m;
+    const float P_yyz = ayz_p - ayz_m;
+    const float P_x = ax + P_xyy + P_xzz;
+    const float P_y = ay + P_xxy + P_yzz;
+    const float P_z = az + P_xxz + P_yyz;
+    const float P_0 = rhon;
+
+    // Exact binomial shift: raw moments P -> central moments K in frame (c - u).
+    const float ux2 = uxn * uxn, uy2 = uyn * uyn, uz2 = uzn * uzn;
+    const float uxy = uxn * uyn, uxz = uxn * uzn, uyz = uyn * uzn;
+
+    const float K_xx = P_xx - 2.0f * uxn * P_x + ux2 * P_0;
+    const float K_yy = P_yy - 2.0f * uyn * P_y + uy2 * P_0;
+    const float K_zz = P_zz - 2.0f * uzn * P_z + uz2 * P_0;
+    const float K_xy = P_xy - uxn * P_y - uyn * P_x + uxy * P_0;
+    const float K_xz = P_xz - uxn * P_z - uzn * P_x + uxz * P_0;
+    const float K_yz = P_yz - uyn * P_z - uzn * P_y + uyz * P_0;
+
+    const float K_xyy = P_xyy - 2.0f * uyn * P_xy - uxn * P_yy + 2.0f * uxy * P_y + uy2 * P_x - uxn * uy2 * P_0;
+    const float K_xzz = P_xzz - 2.0f * uzn * P_xz - uxn * P_zz + 2.0f * uxz * P_z + uz2 * P_x - uxn * uz2 * P_0;
+    const float K_xxy = P_xxy - 2.0f * uxn * P_xy - uyn * P_xx + 2.0f * uxy * P_x + ux2 * P_y - ux2 * uyn * P_0;
+    const float K_yzz = P_yzz - 2.0f * uzn * P_yz - uyn * P_zz + 2.0f * uyz * P_z + uz2 * P_y - uyn * uz2 * P_0;
+    const float K_xxz = P_xxz - 2.0f * uxn * P_xz - uzn * P_xx + 2.0f * uxz * P_x + ux2 * P_z - ux2 * uzn * P_0;
+    const float K_yyz = P_yyz - 2.0f * uyn * P_yz - uzn * P_yy + 2.0f * uyz * P_y + uy2 * P_z - uy2 * uzn * P_0;
+
+    const float K_xxyy = P_xxyy - 2.0f * uxn * P_xyy - 2.0f * uyn * P_xxy + ux2 * P_yy + uy2 * P_xx +
+                         4.0f * uxy * P_xy - 2.0f * uxn * uy2 * P_x - 2.0f * ux2 * uyn * P_y + ux2 * uy2 * P_0;
+    const float K_xxzz = P_xxzz - 2.0f * uxn * P_xzz - 2.0f * uzn * P_xxz + ux2 * P_zz + uz2 * P_xx +
+                         4.0f * uxz * P_xz - 2.0f * uxn * uz2 * P_x - 2.0f * ux2 * uzn * P_z + ux2 * uz2 * P_0;
+    const float K_yyzz = P_yyzz - 2.0f * uyn * P_yzz - 2.0f * uzn * P_yyz + uy2 * P_zz + uz2 * P_yy +
+                         4.0f * uyz * P_yz - 2.0f * uyn * uz2 * P_y - 2.0f * uy2 * uzn * P_z + uy2 * uz2 * P_0;
+
+    // Central-moment collision (exact Maxwellian equilibria: K_2=rho/3, K_3=0, K_4=rho/9).
+    const float rho_third = rhon * (1.0f / 3.0f);
+    const float rho_ninth = rhon * (1.0f / 9.0f);
+    const float om_w = 1.0f - w;
+
+    const float Kp_0 = rhon;
+#ifdef VOLUME_FORCE
+    const float Kp_x = 0.5f * fxn;
+    const float Kp_y = 0.5f * fyn;
+    const float Kp_z = 0.5f * fzn;
+#else
+    const float Kp_x = 0.0f;
+    const float Kp_y = 0.0f;
+    const float Kp_z = 0.0f;
+#endif
+    // 2nd-order: bulk trace relaxes at s_e, traceless shear relaxes at w = 1/tau_eff.
+    const float trace2 = (K_xx + K_yy + K_zz) - rhon;
+    const float bulk_shift = (w - kcfg::mrt_s_e) * (1.0f / 3.0f) * trace2;
+    const float Kp_xx = fmaf(om_w, K_xx, fmaf(w, rho_third, bulk_shift));
+    const float Kp_yy = fmaf(om_w, K_yy, fmaf(w, rho_third, bulk_shift));
+    const float Kp_zz = fmaf(om_w, K_zz, fmaf(w, rho_third, bulk_shift));
+    const float Kp_xy = om_w * K_xy;
+    const float Kp_xz = om_w * K_xz;
+    const float Kp_yz = om_w * K_yz;
+
+    // 3rd-order: energy-flux sum relaxes at s_q (with exact forcing), ghost diff at s_m.
+    const float om_sq = 1.0f - kcfg::mrt_s_q;
+    const float om_sm = 1.0f - kcfg::mrt_s_m;
+#ifdef VOLUME_FORCE
+    const float fq_c = (1.0f - 0.5f * kcfg::mrt_s_q) * (1.0f / 3.0f);
+    const float qx_p = fmaf(0.5f * om_sq, K_xyy + K_xzz, fq_c * fxn);
+    const float mx_p = 0.5f * om_sm * (K_xyy - K_xzz);
+    const float qy_p = fmaf(0.5f * om_sq, K_xxy + K_yzz, fq_c * fyn);
+    const float my_p = 0.5f * om_sm * (K_xxy - K_yzz);
+    const float qz_p = fmaf(0.5f * om_sq, K_xxz + K_yyz, fq_c * fzn);
+    const float mz_p = 0.5f * om_sm * (K_xxz - K_yyz);
+#else
+    const float qx_p = 0.5f * om_sq * (K_xyy + K_xzz);
+    const float mx_p = 0.5f * om_sm * (K_xyy - K_xzz);
+    const float qy_p = 0.5f * om_sq * (K_xxy + K_yzz);
+    const float my_p = 0.5f * om_sm * (K_xxy - K_yzz);
+    const float qz_p = 0.5f * om_sq * (K_xxz + K_yyz);
+    const float mz_p = 0.5f * om_sm * (K_xxz - K_yyz);
+#endif
+    const float Kp_xyy = qx_p + mx_p;
+    const float Kp_xzz = qx_p - mx_p;
+    const float Kp_xxy = qy_p + my_p;
+    const float Kp_yzz = qy_p - my_p;
+    const float Kp_xxz = qz_p + mz_p;
+    const float Kp_yyz = qz_p - mz_p;
+
+    // 4th-order: exact D3Q19 3rd-order Hermite central-moment equilibria
+    // (Coreixas et al. 2019, Phys. Rev. E 100, 033305):
+    //   K_xxyy^eq = rho*(1/9 - uz^2/6 - ux^2*uy^2), etc.
+    // Preserves exact D3Q19 isotropy across all 19 links and eliminates the
+    // transverse O(u^2) missing-corner defect at tau -> 0.5.
+    const float om_spi = 1.0f - kcfg::mrt_s_pi;
+    const float K_xxyy_eq = rhon * (1.0f / 9.0f - (1.0f / 6.0f) * uz2 - ux2 * uy2);
+    const float K_xxzz_eq = rhon * (1.0f / 9.0f - (1.0f / 6.0f) * uy2 - ux2 * uz2);
+    const float K_yyzz_eq = rhon * (1.0f / 9.0f - (1.0f / 6.0f) * ux2 - uy2 * uz2);
+    const float d4_xy = K_xxyy - K_xxyy_eq;
+    const float d4_xz = K_xxzz - K_xxzz_eq;
+    const float d4_yz = K_yyzz - K_yyzz_eq;
+    const float eps_shift = (kcfg::mrt_s_pi - kcfg::mrt_s_eps) * (1.0f / 3.0f) * (d4_xy + d4_xz + d4_yz);
+    const float Kp_xxyy = K_xxyy_eq + fmaf(om_spi, d4_xy, eps_shift);
+    const float Kp_xxzz = K_xxzz_eq + fmaf(om_spi, d4_xz, eps_shift);
+    const float Kp_yyzz = K_yyzz_eq + fmaf(om_spi, d4_yz, eps_shift);
+
+    // Exact inverse binomial shift (u -> -u): post-collision central moments -> raw moments.
+    const float Pp_x = Kp_x + uxn * Kp_0;
+    const float Pp_y = Kp_y + uyn * Kp_0;
+    const float Pp_z = Kp_z + uzn * Kp_0;
+
+    const float Pp_xx = Kp_xx + 2.0f * uxn * Kp_x + ux2 * Kp_0;
+    const float Pp_yy = Kp_yy + 2.0f * uyn * Kp_y + uy2 * Kp_0;
+    const float Pp_zz = Kp_zz + 2.0f * uzn * Kp_z + uz2 * Kp_0;
+    const float Pp_xy = Kp_xy + uxn * Kp_y + uyn * Kp_x + uxy * Kp_0;
+    const float Pp_xz = Kp_xz + uxn * Kp_z + uzn * Kp_x + uxz * Kp_0;
+    const float Pp_yz = Kp_yz + uyn * Kp_z + uzn * Kp_y + uyz * Kp_0;
+
+    const float Pp_xyy = Kp_xyy + 2.0f * uyn * Kp_xy + uxn * Kp_yy + 2.0f * uxy * Kp_y + uy2 * Kp_x + uxn * uy2 * Kp_0;
+    const float Pp_xzz = Kp_xzz + 2.0f * uzn * Kp_xz + uxn * Kp_zz + 2.0f * uxz * Kp_z + uz2 * Kp_x + uxn * uz2 * Kp_0;
+    const float Pp_xxy = Kp_xxy + 2.0f * uxn * Kp_xy + uyn * Kp_xx + 2.0f * uxy * Kp_x + ux2 * Kp_y + ux2 * uyn * Kp_0;
+    const float Pp_yzz = Kp_yzz + 2.0f * uzn * Kp_yz + uyn * Kp_zz + 2.0f * uyz * Kp_z + uz2 * Kp_y + uyn * uz2 * Kp_0;
+    const float Pp_xxz = Kp_xxz + 2.0f * uxn * Kp_xz + uzn * Kp_xx + 2.0f * uxz * Kp_x + ux2 * Kp_z + ux2 * uzn * Kp_0;
+    const float Pp_yyz = Kp_yyz + 2.0f * uyn * Kp_yz + uzn * Kp_yy + 2.0f * uyz * Kp_y + uy2 * Kp_z + uy2 * uzn * Kp_0;
+
+    const float Pp_xxyy = Kp_xxyy + 2.0f * uxn * Kp_xyy + 2.0f * uyn * Kp_xxy + ux2 * Kp_yy + uy2 * Kp_xx +
+                          4.0f * uxy * Kp_xy + 2.0f * uxn * uy2 * Kp_x + 2.0f * ux2 * uyn * Kp_y + ux2 * uy2 * Kp_0;
+    const float Pp_xxzz = Kp_xxzz + 2.0f * uxn * Kp_xzz + 2.0f * uzn * Kp_xxz + ux2 * Kp_zz + uz2 * Kp_xx +
+                          4.0f * uxz * Kp_xz + 2.0f * uxn * uz2 * Kp_x + 2.0f * ux2 * uzn * Kp_z + ux2 * uz2 * Kp_0;
+    const float Pp_yyzz = Kp_yyzz + 2.0f * uyn * Kp_yzz + 2.0f * uzn * Kp_yyz + uy2 * Kp_zz + uz2 * Kp_yy +
+                          4.0f * uyz * Kp_yz + 2.0f * uyn * uz2 * Kp_y + 2.0f * uy2 * uzn * Kp_z + uy2 * uz2 * Kp_0;
+
+    // Exact inverse raw-moment -> shifted populations (f_post - w) + Esoteric-Pull store.
+    const float sp_xxyy = Pp_xxyy - (1.0f / 9.0f);
+    const float sp_xxzz = Pp_xxzz - (1.0f / 9.0f);
+    const float sp_yyzz = Pp_yyzz - (1.0f / 9.0f);
+    const float sp_xx = Pp_xx - (1.0f / 3.0f);
+    const float sp_yy = Pp_yy - (1.0f / 3.0f);
+    const float sp_zz = Pp_zz - (1.0f / 3.0f);
+
+    const float out0 = rhom1 - sp_xx - sp_yy - sp_zz + sp_xxyy + sp_xxzz + sp_yyzz;
+    ddf_store(fi, ddf_slot(n, 0u), out0);
+
+    const float s_out[9] = {
+        sp_xx - sp_xxyy - sp_xxzz,
+        sp_yy - sp_xxyy - sp_yyzz,
+        sp_zz - sp_xxzz - sp_yyzz,
+        0.5f * (sp_xxyy + Pp_xy),
+        0.5f * (sp_xxzz + Pp_xz),
+        0.5f * (sp_yyzz + Pp_yz),
+        0.5f * (sp_xxyy - Pp_xy),
+        0.5f * (sp_xxzz - Pp_xz),
+        0.5f * (sp_yyzz - Pp_yz)
+    };
+    const float a_out[9] = {
+        Pp_x - Pp_xyy - Pp_xzz,
+        Pp_y - Pp_xxy - Pp_yzz,
+        Pp_z - Pp_xxz - Pp_yyz,
+        0.5f * (Pp_xyy + Pp_xxy),
+        0.5f * (Pp_xzz + Pp_xxz),
+        0.5f * (Pp_yzz + Pp_yyz),
+        0.5f * (Pp_xyy - Pp_xxy),
+        0.5f * (Pp_xzz - Pp_xxz),
+        0.5f * (Pp_yzz - Pp_yyz)
+    };
+#pragma unroll
+    for (uint k = 0u; k < 9u; ++k) {
+      const uint q = 2u * k + 1u;
+      const float out_p = 0.5f * (s_out[k] + a_out[k]);
+      const float out_m = 0.5f * (s_out[k] - a_out[k]);
+      const uint slot_self = odd_step ? q : (q + 1u);
+      const uint slot_nb = odd_step ? (q + 1u) : q;
+      ddf_store(fi, ddf_slot(neighbor_cell(o, q), slot_nb), out_p);
+      ddf_store(fi, ddf_slot(n, slot_self), out_m);
+    }
+#endif
+  }
 #endif
 }
 

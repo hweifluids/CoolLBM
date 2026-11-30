@@ -142,6 +142,9 @@ struct CoolLBMDeck {
 
     // [lattice]
     Momentum_Lattice velocity_set = Momentum_Lattice::Q19;
+    Collision_Operator collision = Collision_Operator::SRT;
+    double trt_magic = 3.0 / 16.0;
+    MRT_Relaxation_Rates mrt_rates;
     DDF_Storage ddf_storage = DDF_Storage::FP16C;
     bool thermal_enabled = false;
     Temperature_Lattice thermal_lattice = Temperature_Lattice::Q7;

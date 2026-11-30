@@ -48,12 +48,12 @@ const char* storage_name(const DDF_Storage storage) {
 	}
 }
 
-const char* collision_name() {
-#if defined(TRT)
-	return "TRT";
-#else
-	return "SRT";
-#endif
+const char* collision_name(const Collision_Operator collision) {
+	switch(collision) {
+	case Collision_Operator::TRT: return "TRT";
+	case Collision_Operator::MRT: return "MRT";
+	default: return "SRT";
+	}
 }
 
 string thermal_outlet_name(const int face) {
@@ -153,7 +153,7 @@ void print_run_report(const Solver& solver, const std::uint64_t last_step) {
 		box(grid.size(0u)/grid.split(0u), grid.size(1u)/grid.split(1u), grid.size(2u)/grid.split(2u))+" cells each"+
 		(solver.distributed() ? ", one per MPI rank" : ""));
 	row("GPUs", gpu_list(solver));
-	row("Momentum", "D3Q"+to_string(f.velocity_set)+" "+collision_name()+", DDFs stored as "+storage_name(f.storage)+
+	row("Momentum", "D3Q"+to_string(f.velocity_set)+" "+collision_name(f.collision)+", DDFs stored as "+storage_name(f.storage)+
 		" ("+to_string(f.ddf_bytes)+" B), FP32 arithmetic");
 	row("Device memory", device_memory(solver, storage));
 	row("Host memory", to_string(cells*(ulong)cost.host/1048576u)+" MiB per rank ("+to_string(cost.host)+" B/cell)");
@@ -163,13 +163,21 @@ void print_run_report(const Solver& solver, const std::uint64_t last_step) {
 
 	const coollbm::solver::Transport& transport = physics.transport;
 	row("Viscosity", "nu = "+to_string(transport.nu, 8u)+", tau = "+to_string(transport.tau(), 8u));
-#ifdef TRT
-	const TRT_Relaxation_Diagnostic trt = get_trt_relaxation_diagnostic(transport.tau());
-	row("TRT", "Lambda = "+to_string(trt.magic_parameter, 8u)+" (3/16), tau +/- = "+to_string(trt.plus.tau, 8u)+
-		" / "+to_string(trt.minus.tau, 8u));
-	row("TRT omega", "+/- = "+to_string(trt.plus.omega, 8u)+" / "+to_string(trt.minus.omega, 8u)+
-		", abs(1-omega) +/- = "+to_string(trt.plus.eigenvalue_magnitude, 8u)+" / "+to_string(trt.minus.eigenvalue_magnitude, 8u));
-#endif
+	TRT_Relaxation_Diagnostic trt{};
+	if(f.collision==Collision_Operator::TRT) {
+		trt = get_trt_relaxation_diagnostic(transport.tau());
+		row("TRT", "Lambda = "+to_string(trt.magic_parameter, 8u)+", tau +/- = "+to_string(trt.plus.tau, 8u)+
+			" / "+to_string(trt.minus.tau, 8u));
+		row("TRT omega", "+/- = "+to_string(trt.plus.omega, 8u)+" / "+to_string(trt.minus.omega, 8u)+
+			", abs(1-omega) +/- = "+to_string(trt.plus.eigenvalue_magnitude, 8u)+" / "+to_string(trt.minus.eigenvalue_magnitude, 8u));
+	} else if(f.collision==Collision_Operator::MRT) {
+		row("MRT rates", "s_nu = "+to_string(1.0f/transport.tau(), 6u)+
+			", s_e = "+to_string(f.mrt_rates.s_e, 4u)+
+			", s_eps = "+to_string(f.mrt_rates.s_eps, 4u)+
+			", s_q = "+to_string(f.mrt_rates.s_q, 4u)+
+			", s_pi = "+to_string(f.mrt_rates.s_pi, 4u)+
+			", s_m = "+to_string(f.mrt_rates.s_m, 4u));
+	}
 	// Lattice speed of sound times the box diagonal over nu.
 	const double diagonal = std::sqrt((double)grid.size(0u)*grid.size(0u)+(double)grid.size(1u)*grid.size(1u)+
 		(double)grid.size(2u)*grid.size(2u));
@@ -191,13 +199,11 @@ void print_run_report(const Solver& solver, const std::uint64_t last_step) {
 	}
 #endif
 	const string threshold = to_string(collision_eigenvalue_warning_threshold, 2u);
-#ifdef TRT
-	if(trt.plus.near_marginal || trt.minus.near_marginal) {
+	if(f.collision==Collision_Operator::TRT && (trt.plus.near_marginal || trt.minus.near_marginal)) {
 		log_warning("A TRT collision branch damps less than 2% per step (abs(1-omega) +/- = "+
 			to_string(trt.plus.eigenvalue_magnitude, 8u)+" / "+to_string(trt.minus.eigenvalue_magnitude, 8u)+
 			", threshold "+threshold+"). Stability depends on the case; Lambda and the relaxation times are kept.");
 	}
-#endif
 #ifdef TEMPERATURE
 	if(f.temperature_enabled && thermal.near_marginal) {
 		log_warning("The temperature collision damps less than 2% per step (abs(1-omega_T) = "+

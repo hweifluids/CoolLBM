@@ -1,11 +1,12 @@
 #pragma once
 
-// Runtime lattice selections of the CULBM solver (deck options) and the
+// Runtime lattice selections of the CoolLBM solver (deck options) and the
 // constants derived from them. They are process-wide settings: a solver
 // freezes them at construction, and they cannot change while one exists.
 //
-//   momentum lattice    D3Q19 / D3Q27        (culbm_velocity_set)
-//   DDF storage         FP16C / FP16S / FP32 (culbm_ddf_storage)
+//   momentum lattice    D3Q19 / D3Q27
+//   collision operator  SRT / TRT / MRT      (JIT-specialized, zero overhead)
+//   DDF storage         FP16C / FP16S / FP32
 //   temperature lattice D3Q7 / D3Q19
 //   subgrid model       Smagorinsky-Lilly configuration
 //   wall model          equilibrium wall-stress law, per nesting level
@@ -60,14 +61,40 @@ enum class Momentum_Lattice : uint {
 	Q19 = 19u,
 	Q27 = 27u
 };
+enum class Collision_Operator : uint {
+	SRT = 0u, // single-relaxation-time (BGK)
+	TRT = 1u, // two-relaxation-time (even/odd relaxation with magic parameter Lambda)
+	MRT = 2u  // multi-relaxation-time (orthogonal moment space: D3Q19 d'Humieres / D3Q27 tensor-product)
+};
 enum class DDF_Storage : uint {
 	FP16C = 0u, // custom 16-bit format, software conversion
 	FP16S = 1u, // range-shifted IEEE half, hardware conversion
 	FP32 = 2u
 };
+// Non-shear relaxation rates of the Galilean-invariant Central-Moment MRT
+// collision operator (all strictly in (0, 2)).
+// Shear-stress moments always relax at s_nu = 1/tau_eff (exact molecular + SGS
+// viscosity). Default rates use acoustic bulk damping (s_e = 1.50) and monotone
+// non-oscillatory under-relaxation (s = 0.60, eigenvalue +0.40) on 3rd/4th/5th-
+// order central moments so both D3Q19 and D3Q27 stay linearly stable down to
+// tau -> 0.5 even under FP16C storage at high Re.
+struct MRT_Relaxation_Rates {
+	float s_e = 1.50f;   // bulk energy mode (acoustic / pressure damping)
+	float s_eps = 0.60f; // 4th/6th-order trace even modes
+	float s_q = 0.60f;   // 3rd-order energy-flux odd modes
+	float s_pi = 0.60f;  // 4th-order deviatoric even modes
+	float s_m = 0.60f;   // 3rd/5th-order ghost odd modes
+};
 bool set_momentum_lattice(Momentum_Lattice lattice);
 Momentum_Lattice get_momentum_lattice();
 const char* get_momentum_lattice_name();
+bool set_collision_operator(Collision_Operator op);
+Collision_Operator get_collision_operator();
+const char* get_collision_operator_name();
+bool set_trt_magic_parameter(float lambda);
+float get_trt_magic_parameter();
+bool set_mrt_relaxation_rates(const MRT_Relaxation_Rates& rates);
+MRT_Relaxation_Rates get_mrt_relaxation_rates();
 bool set_ddf_storage(DDF_Storage storage);
 DDF_Storage get_ddf_storage();
 const char* get_ddf_storage_name();
@@ -240,6 +267,9 @@ namespace coollbm::solver {
 struct FeatureSet {
 	uint velocity_set = 19u;     // momentum DDFs per cell
 	uint face_ddfs = 5u;         // momentum DDFs crossing one subdomain face
+	Collision_Operator collision = Collision_Operator::SRT;
+	float trt_magic = trt_magic_parameter;
+	MRT_Relaxation_Rates mrt_rates;
 	DDF_Storage storage = DDF_Storage::FP16C;
 	uint ddf_bytes = 2u;         // bytes per stored DDF
 	bool temperature_enabled = true;

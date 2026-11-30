@@ -91,20 +91,28 @@ void add_lattice(DeviceConfigBuilder& d, const FeatureSet& f, const Transport& t
 	d.u32("q_mom", f.velocity_set).u32("dims", 3u).u32("q_mom_face", f.face_ddfs);
 	d.f32_expr("cs", "0.57735027f");
 	d.f32("tau", transport.tau()).f32("omega", 1.0f/transport.tau());
-#if defined(TRT)
-	d.f32("trt_magic", trt_magic_parameter);
-#endif
 	if(f.velocity_set==27u) {
 		d.f32_expr("w0", "(1.0f/3.375f)").f32_expr("ws", "(1.0f/13.5f)")
 			.f32_expr("we", "(1.0f/54.0f)").f32_expr("wc", "(1.0f/216.0f)");
 	} else {
 		d.f32_expr("w0", "(1.0f/3.0f)").f32_expr("ws", "(1.0f/18.0f)").f32_expr("we", "(1.0f/36.0f)");
 	}
-#if defined(SRT)
-	d.flag("SRT");
-#elif defined(TRT)
-	d.flag("TRT");
-#endif
+	switch(f.collision) {
+	case Collision_Operator::TRT:
+		d.flag("TRT").f32("trt_magic", f.trt_magic);
+		break;
+	case Collision_Operator::MRT:
+		d.flag("MRT")
+			.f32("mrt_s_e", f.mrt_rates.s_e)
+			.f32("mrt_s_eps", f.mrt_rates.s_eps)
+			.f32("mrt_s_q", f.mrt_rates.s_q)
+			.f32("mrt_s_pi", f.mrt_rates.s_pi)
+			.f32("mrt_s_m", f.mrt_rates.s_m);
+		break;
+	default:
+		d.flag("SRT");
+		break;
+	}
 	switch(f.storage) {
 	case DDF_Storage::FP16S:
 		d.flag("DDF_FP16S").alias("ddf_elem_t", "half").alias("ddf_raw_t", "ushort");

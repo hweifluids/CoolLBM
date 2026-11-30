@@ -250,6 +250,15 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     velCombo->addItems({QStringLiteral("D3Q19 Momentum Set"), QStringLiteral("D3Q27 Momentum Set")});
     velCombo->setCurrentIndex(working_.velocity_set == Momentum_Lattice::Q27 ? 1 : 0);
 
+    auto* collCombo = new QComboBox(discBox);
+    collCombo->addItems({
+        QStringLiteral("SRT (BGK Single-Relaxation)"),
+        QStringLiteral("TRT (Two-Relaxation-Time)"),
+        QStringLiteral("MRT (Multi-Relaxation-Time)")
+    });
+    collCombo->setCurrentIndex(working_.collision == Collision_Operator::TRT ? 1
+                                 : (working_.collision == Collision_Operator::MRT ? 2 : 0));
+
     auto* ddfCombo = new QComboBox(discBox);
     ddfCombo->addItems({QStringLiteral("FP16C (Compressed 16-bit)"), QStringLiteral("FP16S (IEEE Half 16-bit)"), QStringLiteral("FP32 (Single Precision)")});
     ddfCombo->setCurrentIndex(working_.ddf_storage == DDF_Storage::FP16C ? 0
@@ -262,6 +271,7 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     discForm->addRow(QStringLiteral("Space"), spaceLbl);
     discForm->addRow(QStringLiteral("Time"), timeLbl);
     discForm->addRow(QStringLiteral("Momentum Set"), velCombo);
+    discForm->addRow(QStringLiteral("Collision"), collCombo);
     discForm->addRow(QStringLiteral("DDF Storage"), ddfCombo);
     discForm->addRow(QStringLiteral("Unit System"), unitCombo);
     col1->addWidget(discBox);
@@ -336,6 +346,8 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
             QStringLiteral("Three Dimensional"),
             QStringLiteral("Explicit Unsteady LBM"),
             velCombo->currentIndex() == 1 ? QStringLiteral("Lattice Boltzmann (D3Q27)") : QStringLiteral("Lattice Boltzmann (D3Q19)"),
+            collCombo->currentIndex() == 1 ? QStringLiteral("Collision Operator (TRT)")
+                                           : (collCombo->currentIndex() == 2 ? QStringLiteral("Collision Operator (MRT)") : QStringLiteral("Collision Operator (SRT)")),
             ddfCombo->currentIndex() == 0 ? QStringLiteral("DDF Storage (FP16C)")
                                           : (ddfCombo->currentIndex() == 1 ? QStringLiteral("DDF Storage (FP16S)") : QStringLiteral("DDF Storage (FP32)")),
             unitCombo->currentIndex() == 0 ? QStringLiteral("Physical Units (SI)") : QStringLiteral("Lattice Units"),
@@ -355,6 +367,7 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     refreshEnabledSummary();
 
     connect(velCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
+    connect(collCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
     connect(ddfCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
     connect(unitCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
     connect(thLatCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
@@ -381,6 +394,8 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
 
     connect(buttons, &QDialogButtonBox::accepted, this, [=]() {
         working_.velocity_set = (velCombo->currentIndex() == 1) ? Momentum_Lattice::Q27 : Momentum_Lattice::Q19;
+        working_.collision = (collCombo->currentIndex() == 1) ? Collision_Operator::TRT
+                                                              : (collCombo->currentIndex() == 2 ? Collision_Operator::MRT : Collision_Operator::SRT);
         working_.ddf_storage = (ddfCombo->currentIndex() == 0) ? DDF_Storage::FP16C
                                                                : (ddfCombo->currentIndex() == 1 ? DDF_Storage::FP16S : DDF_Storage::FP32);
         working_.unit_mode = (unitCombo->currentIndex() == 0) ? coollbm::generic::UnitMode::SI : coollbm::generic::UnitMode::Lattice;

@@ -4,10 +4,6 @@
 #include <cmath>
 #include <thread>
 
-#if defined(SRT)==defined(TRT)
-#error "core/build_features.hpp must select exactly one collision operator (SRT or TRT)."
-#endif
-
 namespace coollbm::solver {
 namespace {
 

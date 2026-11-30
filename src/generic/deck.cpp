@@ -713,7 +713,9 @@ bool parse_coollbm_deck_text(const std::string& text,
     // [lattice]
     if (const TomlValue* t = root.find("lattice")) {
         if (!validate_allowed_keys(*t, "lattice", {
-                "velocity_set", "ddf_storage", "thermal_enabled", "thermal_lattice"}, error)) return false;
+                "velocity_set", "collision", "trt_magic",
+                "mrt_s_e", "mrt_s_eps", "mrt_s_q", "mrt_s_pi", "mrt_s_m",
+                "ddf_storage", "thermal_enabled", "thermal_lattice"}, error)) return false;
         std::string vset;
         if (!read_string(*t, "velocity_set", vset, error)) return false;
         if (!vset.empty()) {
@@ -725,6 +727,38 @@ bool parse_coollbm_deck_text(const std::string& text,
                 return false;
             }
         }
+        std::string coll;
+        if (!read_string(*t, "collision", coll, error)) return false;
+        if (!coll.empty()) {
+            const std::string c = to_lower(coll);
+            if (c == "srt" || c == "bgk") deck.collision = Collision_Operator::SRT;
+            else if (c == "trt") deck.collision = Collision_Operator::TRT;
+            else if (c == "mrt") deck.collision = Collision_Operator::MRT;
+            else {
+                error = "[lattice]: unknown collision '" + coll + "' (expected SRT, TRT, or MRT)";
+                return false;
+            }
+        }
+        if (!read_double(*t, "trt_magic", deck.trt_magic, error)) return false;
+        if (!(std::isfinite(deck.trt_magic) && deck.trt_magic > 0.0)) {
+            error = "[lattice]: trt_magic must be positive and finite";
+            return false;
+        }
+        auto read_mrt_rate = [&](const char* key, float& out_rate) -> bool {
+            double v = static_cast<double>(out_rate);
+            if (!read_double(*t, key, v, error)) return false;
+            if (!(std::isfinite(v) && v > 0.0 && v < 2.0)) {
+                error = std::string("[lattice]: ") + key + " must be strictly in (0, 2)";
+                return false;
+            }
+            out_rate = static_cast<float>(v);
+            return true;
+        };
+        if (!read_mrt_rate("mrt_s_e", deck.mrt_rates.s_e)) return false;
+        if (!read_mrt_rate("mrt_s_eps", deck.mrt_rates.s_eps)) return false;
+        if (!read_mrt_rate("mrt_s_q", deck.mrt_rates.s_q)) return false;
+        if (!read_mrt_rate("mrt_s_pi", deck.mrt_rates.s_pi)) return false;
+        if (!read_mrt_rate("mrt_s_m", deck.mrt_rates.s_m)) return false;
         std::string storage;
         if (!read_string(*t, "ddf_storage", storage, error)) return false;
         if (!storage.empty()) {
@@ -1236,6 +1270,20 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
 
     out << "[lattice]\n";
     out << "velocity_set = " << toml_quote(deck.velocity_set == Momentum_Lattice::Q27 ? "D3Q27" : "D3Q19") << "\n";
+    out << "collision = " << toml_quote(
+        deck.collision == Collision_Operator::TRT ? "TRT"
+        : (deck.collision == Collision_Operator::MRT ? "MRT" : "SRT")) << "\n";
+    if (deck.collision == Collision_Operator::TRT && std::fabs(deck.trt_magic - 0.1875) > 1.0e-7) {
+        out << "trt_magic = " << toml_num(deck.trt_magic) << "\n";
+    }
+    if (deck.collision == Collision_Operator::MRT) {
+        const MRT_Relaxation_Rates def{};
+        if (std::fabs(deck.mrt_rates.s_e - def.s_e) > 1.0e-6f) out << "mrt_s_e = " << toml_num(deck.mrt_rates.s_e) << "\n";
+        if (std::fabs(deck.mrt_rates.s_eps - def.s_eps) > 1.0e-6f) out << "mrt_s_eps = " << toml_num(deck.mrt_rates.s_eps) << "\n";
+        if (std::fabs(deck.mrt_rates.s_q - def.s_q) > 1.0e-6f) out << "mrt_s_q = " << toml_num(deck.mrt_rates.s_q) << "\n";
+        if (std::fabs(deck.mrt_rates.s_pi - def.s_pi) > 1.0e-6f) out << "mrt_s_pi = " << toml_num(deck.mrt_rates.s_pi) << "\n";
+        if (std::fabs(deck.mrt_rates.s_m - def.s_m) > 1.0e-6f) out << "mrt_s_m = " << toml_num(deck.mrt_rates.s_m) << "\n";
+    }
     out << "ddf_storage = " << toml_quote(
         deck.ddf_storage == DDF_Storage::FP16S ? "FP16S"
         : (deck.ddf_storage == DDF_Storage::FP16C ? "FP16C" : "FP32")) << "\n";
@@ -1529,6 +1577,10 @@ std::string format_coollbm_deck_dump(const CoolLBMDeck& deck) {
 
     out << "[lattice]\n";
     out << "velocity_set = " << (deck.velocity_set == Momentum_Lattice::Q27 ? "D3Q27" : "D3Q19") << "\n";
+    out << "collision = "
+        << (deck.collision == Collision_Operator::TRT ? "TRT"
+            : (deck.collision == Collision_Operator::MRT ? "MRT" : "SRT"))
+        << "\n";
     out << "ddf_storage = "
         << (deck.ddf_storage == DDF_Storage::FP16S ? "FP16S" : (deck.ddf_storage == DDF_Storage::FP16C ? "FP16C" : "FP32"))
         << "\n";

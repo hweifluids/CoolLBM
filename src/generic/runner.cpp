@@ -223,6 +223,15 @@ void apply_global_solver_features(const CoolLBMDeck& deck) {
     if (!set_momentum_lattice(deck.velocity_set)) {
         throw std::runtime_error("failed to select momentum velocity set");
     }
+    if (!set_collision_operator(deck.collision)) {
+        throw std::runtime_error("failed to select collision operator");
+    }
+    if (!set_trt_magic_parameter(static_cast<float>(deck.trt_magic))) {
+        throw std::runtime_error("invalid TRT magic parameter");
+    }
+    if (!set_mrt_relaxation_rates(deck.mrt_rates)) {
+        throw std::runtime_error("invalid MRT relaxation rates");
+    }
     if (!set_ddf_storage(deck.ddf_storage)) {
         throw std::runtime_error("failed to select DDF storage format");
     }

@@ -672,6 +672,9 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addReadOnly(QStringLiteral("Space"), QStringLiteral("Three Dimensional"));
         addReadOnly(QStringLiteral("Time"), QStringLiteral("Explicit Unsteady LBM"));
         addReadOnly(QStringLiteral("Momentum Lattice"), model_.deck.velocity_set == Momentum_Lattice::Q27 ? QStringLiteral("D3Q27") : QStringLiteral("D3Q19"));
+        addReadOnly(QStringLiteral("Collision Operator"),
+                    model_.deck.collision == Collision_Operator::TRT ? QStringLiteral("TRT")
+                    : (model_.deck.collision == Collision_Operator::MRT ? QStringLiteral("MRT") : QStringLiteral("SRT")));
         addReadOnly(QStringLiteral("DDF Storage"), model_.deck.ddf_storage == DDF_Storage::FP32 ? QStringLiteral("FP32") : (model_.deck.ddf_storage == DDF_Storage::FP16S ? QStringLiteral("FP16S") : QStringLiteral("FP16C")));
         addReadOnly(QStringLiteral("Unit System"), si ? QStringLiteral("Physical (SI)") : QStringLiteral("Lattice"));
         addReadOnly(QStringLiteral("Viscous Regime"), model_.deck.sgs.enabled ? QStringLiteral("Smagorinsky-Lilly LES") : QStringLiteral("Laminar"));
@@ -717,6 +720,36 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                      next.deck.velocity_set = (idx == 1) ? Momentum_Lattice::Q27 : Momentum_Lattice::Q19;
                      commit(next, QStringLiteral("Change Velocity Set"), false);
                  });
+        addCombo(QStringLiteral("Collision Operator"), {QStringLiteral("SRT"), QStringLiteral("TRT"), QStringLiteral("MRT")},
+                 model_.deck.collision == Collision_Operator::TRT ? 1 : (model_.deck.collision == Collision_Operator::MRT ? 2 : 0),
+                 [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.collision = (idx == 1) ? Collision_Operator::TRT
+                                                      : (idx == 2 ? Collision_Operator::MRT : Collision_Operator::SRT);
+                     commit(next, QStringLiteral("Change Collision Operator"), true);
+                 });
+        if (model_.deck.collision == Collision_Operator::TRT) {
+            addDouble(QStringLiteral("TRT Magic Lambda"), model_.deck.trt_magic, 1e-4, 4.0, 6, 0.01, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.trt_magic = v; commit(next, QStringLiteral("Edit TRT Magic Parameter"), false);
+            });
+        } else if (model_.deck.collision == Collision_Operator::MRT) {
+            addSection(QStringLiteral("MRT Non-Shear Relaxation Rates"));
+            addDouble(QStringLiteral("Bulk Energy (s_e)"), model_.deck.mrt_rates.s_e, 0.05, 1.99, 4, 0.05, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.mrt_rates.s_e = static_cast<float>(v); commit(next, QStringLiteral("Edit MRT s_e"), false);
+            });
+            addDouble(QStringLiteral("Energy Squared (s_eps)"), model_.deck.mrt_rates.s_eps, 0.05, 1.99, 4, 0.05, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.mrt_rates.s_eps = static_cast<float>(v); commit(next, QStringLiteral("Edit MRT s_eps"), false);
+            });
+            addDouble(QStringLiteral("Energy Flux (s_q)"), model_.deck.mrt_rates.s_q, 0.05, 1.99, 4, 0.05, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.mrt_rates.s_q = static_cast<float>(v); commit(next, QStringLiteral("Edit MRT s_q"), false);
+            });
+            addDouble(QStringLiteral("4th-Order Stress (s_pi)"), model_.deck.mrt_rates.s_pi, 0.05, 1.99, 4, 0.05, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.mrt_rates.s_pi = static_cast<float>(v); commit(next, QStringLiteral("Edit MRT s_pi"), false);
+            });
+            addDouble(QStringLiteral("High-Order Ghost (s_m)"), model_.deck.mrt_rates.s_m, 0.05, 1.99, 4, 0.05, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.mrt_rates.s_m = static_cast<float>(v); commit(next, QStringLiteral("Edit MRT s_m"), false);
+            });
+        }
         addCombo(QStringLiteral("DDF Storage"), {QStringLiteral("FP16C"), QStringLiteral("FP16S"), QStringLiteral("FP32")},
                  model_.deck.ddf_storage == DDF_Storage::FP16C ? 0 : (model_.deck.ddf_storage == DDF_Storage::FP16S ? 1 : 2),
                  [this, commit](int idx) {

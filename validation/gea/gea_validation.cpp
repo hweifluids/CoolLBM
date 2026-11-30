@@ -435,11 +435,7 @@ const char* grid_registration_name(const CaseKind kind) {
 }
 
 const char* collision_operator_name() {
-#ifdef TRT
-    return "TRT";
-#else
-    return "SRT";
-#endif
+    return get_collision_operator_name();
 }
 
 TransportResolution resolve_transport(

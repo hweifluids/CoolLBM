@@ -19,7 +19,7 @@ CoolLBM examples/cylinder_nested_ibm_particles.coollbm
 | `[case]` | `name`, `output_dir` |
 | `[units]` | `mode = "si" \| "lattice"`, `reference_velocity`, `lbm_reference_velocity`, `density`, `reference_temperature`, `temperature_scale` |
 | `[domain]` | `size = [Lx, Ly, Lz]`, `origin = [x0, y0, z0]`, `cell_size` **or** `resolution = [Nx, Ny, Nz]`, `gpu_split = [Dx, Dy, Dz]` |
-| `[lattice]` | `velocity_set = "D3Q19" \| "D3Q27"`, `ddf_storage = "FP16C" \| "FP16S" \| "FP32"`, `thermal_enabled`, `thermal_lattice = "D3Q7" \| "D3Q19"` |
+| `[lattice]` | `velocity_set = "D3Q19" \| "D3Q27"`, `collision = "SRT" \| "TRT" \| "MRT"`, optional `trt_magic` (default `0.1875`) and `mrt_s_e/s_eps/s_q/s_pi/s_m`, `ddf_storage = "FP16C" \| "FP16S" \| "FP32"`, `thermal_enabled`, `thermal_lattice = "D3Q7" \| "D3Q19"` |
 | `[time]` | `steps` **or** `duration` (SI seconds) |
 | `[physics]` | `kinematic_viscosity`, `thermal_diffusivity`, `body_force`, `rotation`, `gravity`, `buoyancy`, `thermal_expansion` |
 | `[physics.sgs]` | Smagorinsky-Lilly LES (`enabled`, `cs` or `cs_squared`, `scalar_coupling`, `turbulent_prandtl`, `diagnostics_interval`) |

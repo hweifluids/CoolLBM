@@ -258,8 +258,12 @@ void SimulationTreeWidget::rebuildFromModel(const SimulationModel& model, const 
     auto* physRoot = makeNode(contRoot, QStringLiteral("Physics 1"), QStringLiteral("continua.physics_root"), ic(GlyphId::Physics));
     auto* modelsNode = makeNode(physRoot, QStringLiteral("Models"), QStringLiteral("continua.models"), ic(GlyphId::Continua));
     makeNode(modelsNode, QStringLiteral("Three Dimensional"), QStringLiteral("continua.models"), ic(GlyphId::Physics));
+    const QString collLabel = (model.deck.collision == Collision_Operator::TRT)
+                                  ? QStringLiteral("TRT")
+                                  : (model.deck.collision == Collision_Operator::MRT ? QStringLiteral("MRT") : QStringLiteral("SRT"));
     makeNode(modelsNode,
-             model.deck.velocity_set == Momentum_Lattice::Q27 ? QStringLiteral("Lattice Boltzmann (D3Q27)") : QStringLiteral("Lattice Boltzmann (D3Q19)"),
+             QStringLiteral("Lattice Boltzmann (%1, %2)")
+                 .arg(model.deck.velocity_set == Momentum_Lattice::Q27 ? QStringLiteral("D3Q27") : QStringLiteral("D3Q19"), collLabel),
              QStringLiteral("continua.lattice"), ic(GlyphId::Mesh));
     makeNode(modelsNode,
              model.deck.unit_mode == coollbm::generic::UnitMode::SI ? QStringLiteral("Physical Units (SI)") : QStringLiteral("Lattice Units"),

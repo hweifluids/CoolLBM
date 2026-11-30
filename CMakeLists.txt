@@ -620,6 +620,19 @@ if(BUILD_TESTING AND COOLLBM_BUILD_TESTS)
     set_tests_properties(CoolLBM.ManualFieldsForcingGPU PROPERTIES
         SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE LABELS "gpu;temperature;forcing;manual-fields")
 
+    add_executable(CoolLBM-collision-operators-gpu-test
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_collision_operators_gpu.cpp")
+    coollbm_apply_compiler_flags(CoolLBM-collision-operators-gpu-test)
+    coollbm_apply_exe_link_flags(CoolLBM-collision-operators-gpu-test)
+    target_link_libraries(CoolLBM-collision-operators-gpu-test PRIVATE coollbm_generic)
+    add_test(NAME CoolLBM.CollisionOperatorsGPU COMMAND CoolLBM-collision-operators-gpu-test)
+    set_tests_properties(CoolLBM.CollisionOperatorsGPU PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE LABELS "gpu;collision;srt;trt;mrt")
+    if(WIN32 AND COOLLBM_HDF5_RUNTIME_TARGET)
+        set_tests_properties(CoolLBM.CollisionOperatorsGPU PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${COOLLBM_HDF5_RUNTIME_TARGET}>")
+    endif()
+
     # --- GEA Validation Binaries ---
     add_executable(CoolLBM-gea-validation
         "${CMAKE_CURRENT_LIST_DIR}/validation/gea/gea_validation.cpp"
