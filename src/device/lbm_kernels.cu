@@ -1342,16 +1342,18 @@ extern "C" __global__ void stream_collide(
     G[0][0][1] = 0.0f;
 #endif
     // 2nd-order central moments (already carry exact +0.5*(u_a F_b + u_b F_a)).
+    const float dxx_pre = G[2][0][0], dyy_pre = G[0][2][0], dzz_pre = G[0][0][2];
+    const float dxy_pre = G[1][1][0], dyz_pre = G[0][1][1], dxz_pre = G[1][0][1];
     {
-      const float mean2 = (G[2][0][0] + G[0][2][0] + G[0][0][2]) * (1.0f / 3.0f);
+      const float mean2 = (dxx_pre + dyy_pre + dzz_pre) * (1.0f / 3.0f);
       const float bulk_corr = (kcfg::mrt_s_e - w) * mean2;
-      G[2][0][0] = fmaf(w, G[2][0][0], bulk_corr);
-      G[0][2][0] = fmaf(w, G[0][2][0], bulk_corr);
-      G[0][0][2] = fmaf(w, G[0][0][2], bulk_corr);
+      G[2][0][0] = fmaf(w, dxx_pre, bulk_corr);
+      G[0][2][0] = fmaf(w, dyy_pre, bulk_corr);
+      G[0][0][2] = fmaf(w, dzz_pre, bulk_corr);
     }
-    G[1][1][0] *= w;
-    G[0][1][1] *= w;
-    G[1][0][1] *= w;
+    G[1][1][0] = w * dxy_pre;
+    G[0][1][1] = w * dyz_pre;
+    G[1][0][1] = w * dxz_pre;
     // 3rd-order central moments (energy flux s_q with exact forcing, ghost s_m).
     {
 #ifdef VOLUME_FORCE
@@ -1384,17 +1386,24 @@ extern "C" __global__ void stream_collide(
 #endif
     }
     G[1][1][1] *= kcfg::mrt_s_m;
-    // 4th-order pure even (trace s_eps, deviatoric s_pi) & mixed even (s_pi).
+    // 4th-order pure/mixed even central moments with exact linearized cumulant
+    // separation (C_220 = K_220 - (dxx+dyy)/3, C_211 = K_211 - dyz/3,
+    // C_222 = K_222 - (dxx+dyy+dzz)/9): relaxes the cumulant C at s_pi/s_eps
+    // while preserving exact 2nd-order stress coupling (identical to SRT/TRT at
+    // s=w and unconditionally 3D Von Neumann stable at s=1.0).
     {
-      const float mean4 = (G[2][2][0] + G[2][0][2] + G[0][2][2]) * (1.0f / 3.0f);
+      const float c220 = G[2][2][0] - (1.0f / 3.0f) * (dxx_pre + dyy_pre);
+      const float c202 = G[2][0][2] - (1.0f / 3.0f) * (dxx_pre + dzz_pre);
+      const float c022 = G[0][2][2] - (1.0f / 3.0f) * (dyy_pre + dzz_pre);
+      const float mean4 = (c220 + c202 + c022) * (1.0f / 3.0f);
       const float eps_corr = (kcfg::mrt_s_eps - kcfg::mrt_s_pi) * mean4;
-      G[2][2][0] = fmaf(kcfg::mrt_s_pi, G[2][2][0], eps_corr);
-      G[2][0][2] = fmaf(kcfg::mrt_s_pi, G[2][0][2], eps_corr);
-      G[0][2][2] = fmaf(kcfg::mrt_s_pi, G[0][2][2], eps_corr);
+      G[2][2][0] = (1.0f / 3.0f) * (G[2][0][0] + G[0][2][0]) + fmaf(kcfg::mrt_s_pi, c220, eps_corr);
+      G[2][0][2] = (1.0f / 3.0f) * (G[2][0][0] + G[0][0][2]) + fmaf(kcfg::mrt_s_pi, c202, eps_corr);
+      G[0][2][2] = (1.0f / 3.0f) * (G[0][2][0] + G[0][0][2]) + fmaf(kcfg::mrt_s_pi, c022, eps_corr);
     }
-    G[2][1][1] *= kcfg::mrt_s_pi;
-    G[1][2][1] *= kcfg::mrt_s_pi;
-    G[1][1][2] *= kcfg::mrt_s_pi;
+    G[2][1][1] = (1.0f / 3.0f) * G[0][1][1] + kcfg::mrt_s_pi * (G[2][1][1] - (1.0f / 3.0f) * dyz_pre);
+    G[1][2][1] = (1.0f / 3.0f) * G[1][0][1] + kcfg::mrt_s_pi * (G[1][2][1] - (1.0f / 3.0f) * dxz_pre);
+    G[1][1][2] = (1.0f / 3.0f) * G[1][1][0] + kcfg::mrt_s_pi * (G[1][1][2] - (1.0f / 3.0f) * dxy_pre);
     // 5th-order odd (s_m, with exact forcing) and 6th-order even (s_eps).
 #ifdef VOLUME_FORCE
     {
@@ -1408,7 +1417,8 @@ extern "C" __global__ void stream_collide(
     G[2][1][2] *= kcfg::mrt_s_m;
     G[2][2][1] *= kcfg::mrt_s_m;
 #endif
-    G[2][2][2] *= kcfg::mrt_s_eps;
+    G[2][2][2] = (1.0f / 9.0f) * (G[2][0][0] + G[0][2][0] + G[0][0][2]) +
+                 kcfg::mrt_s_eps * (G[2][2][2] - (1.0f / 9.0f) * (dxx_pre + dyy_pre + dzz_pre));
     // Inverse 3D separable central-moment transform: (m0, m1, m2) -> (gm, g0, gp).
 #pragma unroll
     for (int ix = 0; ix < 3; ++ix) {
@@ -1518,9 +1528,8 @@ extern "C" __global__ void stream_collide(
     const float K_yyzz = P_yyzz - 2.0f * uyn * P_yzz - 2.0f * uzn * P_yyz + uy2 * P_zz + uz2 * P_yy +
                          4.0f * uyz * P_yz - 2.0f * uyn * uz2 * P_y - 2.0f * uy2 * uzn * P_z + uy2 * uz2 * P_0;
 
-    // Central-moment collision (exact Maxwellian equilibria: K_2=rho/3, K_3=0, K_4=rho/9).
+    // Central-moment collision (exact Maxwellian equilibria: K_2=rho/3, K_3=0).
     const float rho_third = rhon * (1.0f / 3.0f);
-    const float rho_ninth = rhon * (1.0f / 9.0f);
     const float om_w = 1.0f - w;
 
     const float Kp_0 = rhon;
@@ -1569,22 +1578,39 @@ extern "C" __global__ void stream_collide(
     const float Kp_xxz = qz_p + mz_p;
     const float Kp_yyz = qz_p - mz_p;
 
-    // 4th-order: exact D3Q19 3rd-order Hermite central-moment equilibria
-    // (Coreixas et al. 2019, Phys. Rev. E 100, 033305):
-    //   K_xxyy^eq = rho*(1/9 - uz^2/6 - ux^2*uy^2), etc.
-    // Preserves exact D3Q19 isotropy across all 19 links and eliminates the
-    // transverse O(u^2) missing-corner defect at tau -> 0.5.
+    // 4th-order: exact D3Q19 3rd-order Hermite / cumulant separation coupling
+    // 2nd-order non-equilibrium stress into K_xxyy/K_xxzz/K_yyzz. Relaxes the
+    // 4th-order cumulant residual C4 = K4 - K4_target(K2) at s_pi/s_eps, so
+    // s=w matches SRT/TRT and s=1.0 projects cleanly onto the H^(3) manifold.
     const float om_spi = 1.0f - kcfg::mrt_s_pi;
-    const float K_xxyy_eq = rhon * (1.0f / 9.0f - (1.0f / 6.0f) * uz2 - ux2 * uy2);
-    const float K_xxzz_eq = rhon * (1.0f / 9.0f - (1.0f / 6.0f) * uy2 - ux2 * uz2);
-    const float K_yyzz_eq = rhon * (1.0f / 9.0f - (1.0f / 6.0f) * ux2 - uy2 * uz2);
-    const float d4_xy = K_xxyy - K_xxyy_eq;
-    const float d4_xz = K_xxzz - K_xxzz_eq;
-    const float d4_yz = K_yyzz - K_yyzz_eq;
+    const float dxx_pre = K_xx - rho_third;
+    const float dyy_pre = K_yy - rho_third;
+    const float dzz_pre = K_zz - rho_third;
+    const float dxx_post = Kp_xx - rho_third;
+    const float dyy_post = Kp_yy - rho_third;
+    const float dzz_post = Kp_zz - rho_third;
+    const float K_xxyy_eq0 = rhon * (1.0f / 9.0f - (1.0f / 6.0f) * uz2 - ux2 * uy2);
+    const float K_xxzz_eq0 = rhon * (1.0f / 9.0f - (1.0f / 6.0f) * uy2 - ux2 * uz2);
+    const float K_yyzz_eq0 = rhon * (1.0f / 9.0f - (1.0f / 6.0f) * ux2 - uy2 * uz2);
+    const float K_xxyy_pre = K_xxyy_eq0 + (1.0f / 3.0f) * (dxx_pre + dyy_pre) - (1.0f / 6.0f) * dzz_pre -
+                             (ux2 * dyy_pre + uy2 * dxx_pre + 4.0f * uxy * K_xy);
+    const float K_xxzz_pre = K_xxzz_eq0 + (1.0f / 3.0f) * (dxx_pre + dzz_pre) - (1.0f / 6.0f) * dyy_pre -
+                             (ux2 * dzz_pre + uz2 * dxx_pre + 4.0f * uxz * K_xz);
+    const float K_yyzz_pre = K_yyzz_eq0 + (1.0f / 3.0f) * (dyy_pre + dzz_pre) - (1.0f / 6.0f) * dxx_pre -
+                             (uy2 * dzz_pre + uz2 * dyy_pre + 4.0f * uyz * K_yz);
+    const float K_xxyy_post = K_xxyy_eq0 + (1.0f / 3.0f) * (dxx_post + dyy_post) - (1.0f / 6.0f) * dzz_post -
+                              (ux2 * dyy_post + uy2 * dxx_post + 4.0f * uxy * Kp_xy);
+    const float K_xxzz_post = K_xxzz_eq0 + (1.0f / 3.0f) * (dxx_post + dzz_post) - (1.0f / 6.0f) * dyy_post -
+                              (ux2 * dzz_post + uz2 * dxx_post + 4.0f * uxz * Kp_xz);
+    const float K_yyzz_post = K_yyzz_eq0 + (1.0f / 3.0f) * (dyy_post + dzz_post) - (1.0f / 6.0f) * dxx_post -
+                              (uy2 * dzz_post + uz2 * dyy_post + 4.0f * uyz * Kp_yz);
+    const float d4_xy = K_xxyy - K_xxyy_pre;
+    const float d4_xz = K_xxzz - K_xxzz_pre;
+    const float d4_yz = K_yyzz - K_yyzz_pre;
     const float eps_shift = (kcfg::mrt_s_pi - kcfg::mrt_s_eps) * (1.0f / 3.0f) * (d4_xy + d4_xz + d4_yz);
-    const float Kp_xxyy = K_xxyy_eq + fmaf(om_spi, d4_xy, eps_shift);
-    const float Kp_xxzz = K_xxzz_eq + fmaf(om_spi, d4_xz, eps_shift);
-    const float Kp_yyzz = K_yyzz_eq + fmaf(om_spi, d4_yz, eps_shift);
+    const float Kp_xxyy = K_xxyy_post + fmaf(om_spi, d4_xy, eps_shift);
+    const float Kp_xxzz = K_xxzz_post + fmaf(om_spi, d4_xz, eps_shift);
+    const float Kp_yyzz = K_yyzz_post + fmaf(om_spi, d4_yz, eps_shift);
 
     // Exact inverse binomial shift (u -> -u): post-collision central moments -> raw moments.
     const float Pp_x = Kp_x + uxn * Kp_0;

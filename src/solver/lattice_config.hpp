@@ -74,16 +74,18 @@ enum class DDF_Storage : uint {
 // Non-shear relaxation rates of the Galilean-invariant Central-Moment MRT
 // collision operator (all strictly in (0, 2)).
 // Shear-stress moments always relax at s_nu = 1/tau_eff (exact molecular + SGS
-// viscosity). Default rates use acoustic bulk damping (s_e = 1.50) and monotone
-// non-oscillatory under-relaxation (s = 0.60, eigenvalue +0.40) on 3rd/4th/5th-
-// order central moments so both D3Q19 and D3Q27 stay linearly stable down to
-// tau -> 0.5 even under FP16C storage at high Re.
+// viscosity). Default rates apply acoustic bulk damping (s_e = 1.50) and exact
+// conditional central-moment equilibrium projection (s = 1.00) on 3rd/4th/5th/
+// 6th-order ghost modes with cumulant/Hermite 4th-order stress coupling, which
+// eliminates the short-wave (lambda ~ 2.6 dx) boundary/bulk instability while
+// keeping both D3Q19 and D3Q27 unconditionally stable down to tau -> 0.5 under
+// FP16C storage at high Re.
 struct MRT_Relaxation_Rates {
 	float s_e = 1.50f;   // bulk energy mode (acoustic / pressure damping)
-	float s_eps = 0.60f; // 4th/6th-order trace even modes
-	float s_q = 0.60f;   // 3rd-order energy-flux odd modes
-	float s_pi = 0.60f;  // 4th-order deviatoric even modes
-	float s_m = 0.60f;   // 3rd/5th-order ghost odd modes
+	float s_eps = 1.00f; // 4th/6th-order trace even modes
+	float s_q = 1.00f;   // 3rd-order energy-flux odd modes
+	float s_pi = 1.00f;  // 4th-order deviatoric even modes
+	float s_m = 1.00f;   // 3rd/5th-order ghost odd modes
 };
 bool set_momentum_lattice(Momentum_Lattice lattice);
 Momentum_Lattice get_momentum_lattice();

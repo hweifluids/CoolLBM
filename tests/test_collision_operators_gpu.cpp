@@ -260,6 +260,63 @@ void test_high_re_fp16c_stability(TestState& test) {
         std::cout << "[STABILITY] " << tag << " nu=1.5e-6 u=0.08 t=1500 rms_du=" << rms << "\n";
         test.expect(std::isfinite(rms) && rms < 5.0e-5, tag + " stays linearly stable and damps below 5e-5");
     }
+
+    // Wall-bounded duct short-wave stability regression: verifies default CM-MRT
+    // suppresses the lambda ~ 2.6 dx boundary wave at both wall-modelled bottom
+    // and top faces for D3Q19 and D3Q27 under FP16C at nu = 1.5e-6, u = 0.08.
+    const uint nx = 128u, ny = 16u, nz = 32u;
+    for (const Momentum_Lattice lat : {Momentum_Lattice::Q19, Momentum_Lattice::Q27}) {
+        set_momentum_lattice(lat);
+        set_ddf_storage(DDF_Storage::FP16C);
+        set_thermal_lattice_enabled(false);
+        set_collision_operator(Collision_Operator::MRT);
+        set_mrt_relaxation_rates(MRT_Relaxation_Rates{});
+        Subgrid_Configuration sgs;
+        sgs.enabled = true;
+        set_subgrid_configuration(sgs);
+        Wall_Model_Configuration wm;
+        wm.enabled = true;
+        set_wall_model_configuration(wm);
+
+        coollbm::solver::Solver solver(nx, ny, nz, 1u, 1u, 1u, coollbm::solver::CaseCoefficients().viscosity(nu));
+        for (uint z = 0u; z < nz; ++z)
+        for (uint y = 0u; y < ny; ++y)
+        for (uint x = 0u; x < nx; ++x) {
+            const ulong n = (ulong)x + ((ulong)y + (ulong)z * ny) * nx;
+            solver.density()[n] = 1.0f;
+            solver.velocity().x[n] = u0;
+            solver.velocity().y[n] = 0.0f;
+            solver.velocity().z[n] = (x == 20u && z > 0u && z + 1u < nz) ? (1.0e-4f * std::sin(0.5f * (float)z)) : 0.0f;
+            uchar fl = 0u;
+            if (x == 0u || x + 1u == nx || z + 1u == nz) fl = CELL_EQUILIBRIUM;
+            else if (z == 0u) fl = CELL_SOLID;
+            solver.flags()[n] = fl;
+        }
+        solver.initialize();
+        solver.run(1500u);
+        solver.velocity().download();
+        auto line_rms = [&](uint z_idx) {
+            double mean = 0.0, s2 = 0.0;
+            int cnt = 0;
+            const uint y = ny / 2u;
+            for (uint x = 30u; x < nx - 20u; ++x) {
+                mean += solver.velocity().z[(ulong)x + ((ulong)y + (ulong)z_idx * ny) * nx];
+                ++cnt;
+            }
+            mean /= cnt;
+            for (uint x = 30u; x < nx - 20u; ++x) {
+                const double d = solver.velocity().z[(ulong)x + ((ulong)y + (ulong)z_idx * ny) * nx] - mean;
+                s2 += d * d;
+            }
+            return std::sqrt(s2 / cnt) / (double)u0;
+        };
+        const double bot_rms = line_rms(1u);
+        const double top_rms = line_rms(nz - 2u);
+        const std::string tag = std::string(get_momentum_lattice_name()) + " CM-MRT boundary-wave";
+        std::cout << "[BOUNDARY-STAB] " << tag << " bot1=" << bot_rms << " top=" << top_rms << "\n";
+        test.expect(std::isfinite(bot_rms) && bot_rms < 1.5e-3, tag + " bottom wall oscillation < 1.5e-3");
+        test.expect(std::isfinite(top_rms) && top_rms < 1.5e-3, tag + " top boundary oscillation < 1.5e-3");
+    }
 }
 
 void test_shear_wave_viscosity(TestState& test) {
