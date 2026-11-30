@@ -23,10 +23,10 @@ TransientNotification::TransientNotification(QWidget* parent) : QFrame(parent) {
 void TransientNotification::showMessage(const QString& message, const bool isError, const int durationMs) {
     label_->setText(message);
     setStyleSheet(isError
-        ? QStringLiteral("QFrame#toast_notification{background:rgba(176,42,42,0.92);color:#ffffff;border:1px solid #d96666;border-radius:4px;}"
-                         "QFrame#toast_notification QLabel{color:#ffffff;font-weight:600;}")
-        : QStringLiteral("QFrame#toast_notification{background:rgba(18,52,72,0.90);color:#ffffff;border:1px solid #3c8aa8;border-radius:4px;}"
-                         "QFrame#toast_notification QLabel{color:#ffffff;font-weight:500;}"));
+        ? QStringLiteral("QFrame#toast_notification{background:#2d1a1c;color:#fdecec;border:1px solid #b54545;border-left:3px solid #d65555;border-radius:2px;}"
+                         "QFrame#toast_notification QLabel{color:#fdecec;font-weight:500;font-size:12px;}")
+        : QStringLiteral("QFrame#toast_notification{background:#182e3b;color:#eef6fa;border:1px solid #2b647d;border-left:3px solid #0092b8;border-radius:2px;}"
+                         "QFrame#toast_notification QLabel{color:#eef6fa;font-weight:500;font-size:12px;}"));
     adjustSize();
     reposition();
     raise();
@@ -37,8 +37,8 @@ void TransientNotification::showMessage(const QString& message, const bool isErr
 void TransientNotification::reposition() {
     if (!parentWidget()) return;
     const QRect r = parentWidget()->rect();
-    const int x = std::max(12, r.width() - width() - 18);
-    const int y = std::max(54, r.height() - height() - 36);
+    const int x = std::max(12, r.width() - width() - 16);
+    const int y = 84; // Cleanly inside top-right below titlebar + workflow bar, never overlapping console header
     move(x, y);
 }
 

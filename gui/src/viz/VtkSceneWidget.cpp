@@ -1,13 +1,18 @@
 #include "VtkSceneWidget.hpp"
 
 #include "ColorMapCatalog.hpp"
+#include "app/VectorIcons.hpp"
 
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QHBoxLayout>
 #include <QLabel>
+#include <QMenu>
 #include <QProcess>
+#include <QResizeEvent>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QtConcurrent>
 
@@ -17,6 +22,7 @@
 #include <vtkAxesActor.h>
 #include <vtkBox.h>
 #include <vtkCamera.h>
+#include <vtkCaptionActor2D.h>
 #include <vtkCellData.h>
 #include <vtkClipDataSet.h>
 #include <vtkCommand.h>
@@ -429,30 +435,49 @@ VtkSceneWidget::VtkSceneWidget(QWidget* parent)
 
     renderWindow_ = vtkSmartPointer<vtkGenericOpenGLRenderWindow>::New();
     renderWindow_->SetSize(800, 600);
+    if (!isOffscreenPlatform_) {
+        renderWindow_->SetMultiSamples(4);
+    }
     renderer_ = vtkSmartPointer<vtkRenderer>::New();
     renderer_->GradientBackgroundOn();
     renderer_->SetBackground(0.96, 0.97, 0.98);
     renderer_->SetBackground2(0.81, 0.85, 0.89);
+    if (!isOffscreenPlatform_) {
+        renderer_->SetUseFXAA(true);
+    }
     renderWindow_->AddRenderer(renderer_);
 
     scalarBar_ = vtkSmartPointer<vtkScalarBarActor>::New();
     scalarBar_->SetNumberOfLabels(5);
-    scalarBar_->SetWidth(0.058);
-    scalarBar_->SetHeight(0.38);
-    scalarBar_->SetPosition(0.922, 0.30);
+    scalarBar_->SetWidth(0.062);
+    scalarBar_->SetHeight(0.36);
+    scalarBar_->SetPosition(0.916, 0.31);
+    scalarBar_->SetBarRatio(0.24);
+    scalarBar_->SetTitleRatio(0.11);
+    scalarBar_->SetVerticalTitleSeparation(8);
+    scalarBar_->SetLabelFormat("%.3g");
+    scalarBar_->UnconstrainedFontSizeOn();
+    scalarBar_->DrawFrameOff();
+    scalarBar_->UseOpacityOff();
     scalarBar_->VisibilityOff();
     scalarBar_->GetTitleTextProperty()->SetFontFamilyToArial();
-    scalarBar_->GetTitleTextProperty()->SetFontSize(11);
+    scalarBar_->GetTitleTextProperty()->SetFontSize(12);
     scalarBar_->GetTitleTextProperty()->BoldOn();
+    scalarBar_->GetTitleTextProperty()->ItalicOff();
     scalarBar_->GetTitleTextProperty()->ShadowOff();
     scalarBar_->GetLabelTextProperty()->SetFontFamilyToArial();
-    scalarBar_->GetLabelTextProperty()->SetFontSize(10);
+    scalarBar_->GetLabelTextProperty()->SetFontSize(11);
+    scalarBar_->GetLabelTextProperty()->ItalicOff();
     scalarBar_->GetLabelTextProperty()->ShadowOff();
     renderer_->AddActor2D(scalarBar_);
 
     if (!isOffscreenPlatform_) {
         vtkWidget_ = new QVTKOpenGLNativeWidget(this);
         vtkWidget_->setRenderWindow(renderWindow_);
+        vtkWidget_->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(vtkWidget_, &QWidget::customContextMenuRequested, this, [this](const QPoint& pt) {
+            showViewportContextMenu(vtkWidget_->mapToGlobal(pt));
+        });
         layout->addWidget(vtkWidget_, 1);
 
         if (auto* interactor = renderWindow_->GetInteractor()) {
@@ -460,19 +485,68 @@ VtkSceneWidget::VtkSceneWidget(QWidget* parent)
             interactor->SetInteractorStyle(style);
 
             vtkNew<vtkAxesActor> axes;
-            axes->SetTotalLength(1.15, 1.15, 1.15);
+            axes->SetShaftTypeToCylinder();
+            axes->SetCylinderRadius(0.022);
+            axes->SetConeRadius(0.12);
+            axes->SetTotalLength(1.0, 1.0, 1.0);
+            for (auto* cap : {axes->GetXAxisCaptionActor2D(),
+                              axes->GetYAxisCaptionActor2D(),
+                              axes->GetZAxisCaptionActor2D()}) {
+                if (cap && cap->GetCaptionTextProperty()) {
+                    cap->GetCaptionTextProperty()->SetFontFamilyToArial();
+                    cap->GetCaptionTextProperty()->BoldOn();
+                    cap->GetCaptionTextProperty()->ItalicOff();
+                    cap->GetCaptionTextProperty()->ShadowOff();
+                }
+            }
             axesWidget_ = vtkSmartPointer<vtkOrientationMarkerWidget>::New();
             axesWidget_->SetOrientationMarker(axes);
             axesWidget_->SetInteractor(interactor);
-            axesWidget_->SetViewport(0.0, 0.0, 0.13, 0.18);
+            axesWidget_->SetViewport(0.0, 0.0, 0.12, 0.17);
             axesWidget_->EnabledOn();
             axesWidget_->InteractiveOff();
         }
     } else {
         auto* placeholder = new QLabel(QStringLiteral("CoolLBM 3D Scene (Offscreen Mode)"), this);
+        placeholder->setObjectName(QStringLiteral("mutedLabel"));
         placeholder->setAlignment(Qt::AlignCenter);
         layout->addWidget(placeholder, 1);
     }
+
+    // Subtle floating top-right viewport micro-controls (4 crisp 22x22 hairline buttons).
+    microBar_ = new QWidget(this);
+    microBar_->setAttribute(Qt::WA_StyledBackground, false);
+    auto* mLay = new QHBoxLayout(microBar_);
+    mLay->setContentsMargins(0, 0, 0, 0);
+    mLay->setSpacing(3);
+    auto makeMicroBtn = [&](const QString& tip, bool checkable) {
+        auto* b = new QToolButton(microBar_);
+        b->setObjectName(QStringLiteral("viewport_micro_btn"));
+        b->setFixedSize(22, 22);
+        b->setIconSize(QSize(13, 13));
+        b->setToolTip(tip);
+        b->setCheckable(checkable);
+        b->setCursor(Qt::PointingHandCursor);
+        mLay->addWidget(b);
+        return b;
+    };
+    btnFit_ = makeMicroBtn(QStringLiteral("Reset View to Fit (R)"), false);
+    btnIso_ = makeMicroBtn(QStringLiteral("Isometric Orientation"), false);
+    btnOrtho_ = makeMicroBtn(QStringLiteral("Toggle Parallel / Perspective Projection"), true);
+    btnAxes_ = makeMicroBtn(QStringLiteral("Toggle Orientation Axes"), true);
+    btnAxes_->setChecked(true);
+    microBar_->adjustSize();
+    refreshMicroBarIcons();
+    positionMicroBar();
+
+    connect(btnFit_, &QToolButton::clicked, this, &VtkSceneWidget::resetCamera);
+    connect(btnIso_, &QToolButton::clicked, this, [this]() { setStandardView(QStringLiteral("Iso")); });
+    connect(btnOrtho_, &QToolButton::toggled, this, &VtkSceneWidget::setParallelProjection);
+    connect(btnAxes_, &QToolButton::toggled, this, [this](bool on) {
+        lastVisual_.showOrientationAxes = on;
+        if (axesWidget_) axesWidget_->SetEnabled(on ? 1 : 0);
+        safeRender();
+    });
 
     connect(fieldWatcher_, &QFutureWatcher<AsyncLoadResult>::finished, this, [this]() {
         const AsyncLoadResult res = fieldWatcher_->result();
@@ -518,8 +592,78 @@ VtkSceneWidget::~VtkSceneWidget() {
 
 void VtkSceneWidget::applyTheme(ThemeMode mode) {
     themeMode_ = mode;
+    refreshMicroBarIcons();
     updateScalarBarContrast(lastVisual_);
     safeRender();
+}
+
+void VtkSceneWidget::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    positionMicroBar();
+}
+
+void VtkSceneWidget::positionMicroBar() {
+    if (!microBar_) return;
+    microBar_->adjustSize();
+    microBar_->move(qMax(6, width() - microBar_->width() - 8), 8);
+    microBar_->raise();
+}
+
+void VtkSceneWidget::refreshMicroBarIcons() {
+    const ThemeSpec s = ThemeManager::spec(themeMode_);
+    if (btnFit_) btnFit_->setIcon(VectorIcons::icon(GlyphId::Scene, s.buttonText, s.highlight, 13));
+    if (btnIso_) btnIso_->setIcon(VectorIcons::icon(GlyphId::Geometry, s.buttonText, s.highlight, 13));
+    if (btnOrtho_) btnOrtho_->setIcon(VectorIcons::icon(GlyphId::Mesh, s.buttonText, s.highlight, 13));
+    if (btnAxes_) btnAxes_->setIcon(VectorIcons::icon(GlyphId::CameraAxis, s.buttonText, s.highlight, 13));
+}
+
+void VtkSceneWidget::setParallelProjection(bool parallel) {
+    if (auto* cam = renderer_->GetActiveCamera()) {
+        cam->SetParallelProjection(parallel ? 1 : 0);
+        renderer_->ResetCameraClippingRange();
+        if (btnOrtho_ && btnOrtho_->isChecked() != parallel) {
+            QSignalBlocker b(btnOrtho_);
+            btnOrtho_->setChecked(parallel);
+        }
+        safeRender();
+    }
+}
+
+bool VtkSceneWidget::isParallelProjection() const {
+    if (auto* cam = renderer_->GetActiveCamera()) {
+        return cam->GetParallelProjection() != 0;
+    }
+    return false;
+}
+
+void VtkSceneWidget::showViewportContextMenu(const QPoint& globalPos) {
+    QMenu menu(this);
+    menu.addAction(QStringLiteral("Reset View"), this, &VtkSceneWidget::resetCamera);
+    auto* actPar = menu.addAction(QStringLiteral("Parallel Projection"));
+    actPar->setCheckable(true);
+    actPar->setChecked(isParallelProjection());
+    connect(actPar, &QAction::toggled, this, &VtkSceneWidget::setParallelProjection);
+
+    auto* viewSub = menu.addMenu(QStringLiteral("Standard Views"));
+    for (const QString& v : {QStringLiteral("Iso"), QStringLiteral("+X"), QStringLiteral("-X"),
+                             QStringLiteral("+Y"), QStringLiteral("-Y"), QStringLiteral("+Z"), QStringLiteral("-Z")}) {
+        viewSub->addAction(v, this, [this, v]() { setStandardView(v); });
+    }
+    auto* actAxes = menu.addAction(QStringLiteral("Orientation Axes"));
+    actAxes->setCheckable(true);
+    actAxes->setChecked(lastVisual_.showOrientationAxes);
+    connect(actAxes, &QAction::toggled, this, [this](bool on) {
+        if (btnAxes_) btnAxes_->setChecked(on);
+    });
+
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("Save Hardcopy (PNG)..."), this, &VtkSceneWidget::screenshotRequested);
+    if (!sceneId_.isEmpty()) {
+        menu.addAction(QStringLiteral("Scene Attributes..."), this, [this]() {
+            emit editAttributesRequested(sceneId_);
+        });
+    }
+    menu.exec(globalPos);
 }
 
 void VtkSceneWidget::updateScalarBarContrast(const SceneVisualSettings& visual) {

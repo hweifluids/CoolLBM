@@ -44,6 +44,8 @@ public:
     void setSummaryText(const QString& text);
 
 private:
+    class StatusDot;
+    StatusDot* dot_ = nullptr;
     QLabel* stageLabel_ = nullptr;
     QLabel* metricLabel_ = nullptr;
     QProgressBar* progressBar_ = nullptr;

@@ -41,18 +41,83 @@ QString ensureComboChevronPng(const bool lightGlyph) {
     const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
     QDir().mkpath(cacheDir);
     const QString path = QDir(cacheDir).filePath(
-        lightGlyph ? QStringLiteral("combo_down_light.png")
-                   : QStringLiteral("combo_down_dark.png"));
+        lightGlyph ? QStringLiteral("combo_down_light_v2.png")
+                   : QStringLiteral("combo_down_dark_v2.png"));
     if (!QFile::exists(path)) {
-        QPixmap pm(12, 12);
+        QPixmap pm(16, 10);
         pm.fill(Qt::transparent);
         QPainter p(&pm);
         p.setRenderHint(QPainter::Antialiasing, true);
-        QPen pen(lightGlyph ? QColor(220, 228, 236) : QColor(58, 74, 88), 1.6,
+        QPen pen(lightGlyph ? QColor(218, 226, 234) : QColor(62, 78, 92), 1.8,
                  Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
         p.setPen(pen);
-        p.drawLine(QPointF(2.5, 4.2), QPointF(6.0, 7.8));
-        p.drawLine(QPointF(6.0, 7.8), QPointF(9.5, 4.2));
+        p.drawLine(QPointF(3.0, 2.8), QPointF(8.0, 7.6));
+        p.drawLine(QPointF(8.0, 7.6), QPointF(13.0, 2.8));
+        pm.save(path, "PNG");
+    }
+    return QDir::fromNativeSeparators(path);
+}
+
+QString ensureSpinArrowPng(const bool up, const bool lightGlyph) {
+    const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    QDir().mkpath(cacheDir);
+    const QString path = QDir(cacheDir).filePath(
+        QStringLiteral("spin_%1_%2_v2.png")
+            .arg(up ? QStringLiteral("up") : QStringLiteral("down"),
+                 lightGlyph ? QStringLiteral("light") : QStringLiteral("dark")));
+    if (!QFile::exists(path)) {
+        QPixmap pm(14, 10);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QPen pen(lightGlyph ? QColor(206, 216, 226) : QColor(74, 92, 104), 1.5,
+                 Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        p.setPen(pen);
+        if (up) {
+            p.drawLine(QPointF(3.5, 6.8), QPointF(7.0, 3.0));
+            p.drawLine(QPointF(7.0, 3.0), QPointF(10.5, 6.8));
+        } else {
+            p.drawLine(QPointF(3.5, 3.2), QPointF(7.0, 7.0));
+            p.drawLine(QPointF(7.0, 7.0), QPointF(10.5, 3.2));
+        }
+        pm.save(path, "PNG");
+    }
+    return QDir::fromNativeSeparators(path);
+}
+
+QString ensureCheckIndicatorPng(const QString& key,
+                                const QColor& fill,
+                                const QColor& border,
+                                const QColor& mark,
+                                const bool checked,
+                                const bool isRadio) {
+    const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+    QDir().mkpath(cacheDir);
+    const QString path = QDir(cacheDir).filePath(QStringLiteral("ind_%1_v2.png").arg(key));
+    if (!QFile::exists(path)) {
+        QPixmap pm(26, 26);
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF box(2.0, 2.0, 22.0, 22.0);
+        p.setPen(QPen(border, 2.0));
+        p.setBrush(fill);
+        if (isRadio) {
+            p.drawEllipse(box);
+            if (checked) {
+                p.setPen(Qt::NoPen);
+                p.setBrush(mark);
+                p.drawEllipse(QRectF(7.5, 7.5, 11.0, 11.0));
+            }
+        } else {
+            p.drawRoundedRect(box, 4.0, 4.0);
+            if (checked) {
+                QPen ck(mark, 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+                p.setPen(ck);
+                p.drawLine(QPointF(6.8, 13.4), QPointF(11.0, 17.6));
+                p.drawLine(QPointF(11.0, 17.6), QPointF(19.2, 8.6));
+            }
+        }
         pm.save(path, "PNG");
     }
     return QDir::fromNativeSeparators(path);
@@ -62,24 +127,24 @@ QString ensureTabClosePng(const bool lightGlyph, const bool hover) {
     const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
     QDir().mkpath(cacheDir);
     const QString path = QDir(cacheDir).filePath(
-        QStringLiteral("tab_close_%1_%2.png")
+        QStringLiteral("tab_close_%1_%2_v2.png")
             .arg(lightGlyph ? QStringLiteral("light") : QStringLiteral("dark"),
                  hover ? QStringLiteral("hover") : QStringLiteral("idle")));
     if (!QFile::exists(path)) {
-        QPixmap pm(12, 12);
+        QPixmap pm(24, 24);
         pm.fill(Qt::transparent);
         QPainter p(&pm);
         p.setRenderHint(QPainter::Antialiasing, true);
         if (hover) {
             p.setPen(Qt::NoPen);
-            p.setBrush(lightGlyph ? QColor(255, 255, 255, 36) : QColor(0, 0, 0, 26));
-            p.drawRoundedRect(QRectF(0.5, 0.5, 11.0, 11.0), 2.0, 2.0);
+            p.setBrush(lightGlyph ? QColor(255, 255, 255, 40) : QColor(0, 0, 0, 26));
+            p.drawRoundedRect(QRectF(1.0, 1.0, 22.0, 22.0), 4.0, 4.0);
         }
-        QColor stroke = lightGlyph ? (hover ? QColor(240, 245, 250) : QColor(170, 182, 194))
-                                   : (hover ? QColor(32, 55, 67) : QColor(102, 120, 132));
-        p.setPen(QPen(stroke, 1.35, Qt::SolidLine, Qt::RoundCap));
-        p.drawLine(QPointF(3.5, 3.5), QPointF(8.5, 8.5));
-        p.drawLine(QPointF(8.5, 3.5), QPointF(3.5, 8.5));
+        QColor stroke = lightGlyph ? (hover ? QColor(242, 246, 250) : QColor(172, 184, 196))
+                                   : (hover ? QColor(32, 55, 67) : QColor(108, 126, 138));
+        p.setPen(QPen(stroke, 2.4, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(7.2, 7.2), QPointF(16.8, 16.8));
+        p.drawLine(QPointF(16.8, 7.2), QPointF(7.2, 16.8));
         pm.save(path, "PNG");
     }
     return QDir::fromNativeSeparators(path);
@@ -308,8 +373,27 @@ QString ThemeManager::buildStyleSheet(const ThemeMode mode, const FontDensity de
     const QColor titlePrs = titleBarPressed(mode);
     const QColor titleTxt = contrastTextOn(titleBase);
     const QString chevronPath = ensureComboChevronPng(isDark);
+    const QString spinUpPath = ensureSpinArrowPng(true, isDark);
+    const QString spinDownPath = ensureSpinArrowPng(false, isDark);
     const QString closeIdlePath = ensureTabClosePng(isDark, false);
     const QString closeHoverPath = ensureTabClosePng(isDark, true);
+
+    const QString themeTag = s.storageKey;
+    const QColor chkCheckMark = contrastTextOn(s.highlight);
+    const QString chkOff = ensureCheckIndicatorPng(themeTag + QStringLiteral("_chk_off"), s.base, s.inputBorder, chkCheckMark, false, false);
+    const QString chkHov = ensureCheckIndicatorPng(themeTag + QStringLiteral("_chk_hov"), s.base, s.focusBorder, chkCheckMark, false, false);
+    const QString chkOn  = ensureCheckIndicatorPng(themeTag + QStringLiteral("_chk_on"),  s.highlight, s.highlight, chkCheckMark, true, false);
+    const QString chkDis = ensureCheckIndicatorPng(themeTag + QStringLiteral("_chk_dis"), s.button, softBorder, s.disabledText, false, false);
+
+    const QString radOff = ensureCheckIndicatorPng(themeTag + QStringLiteral("_rad_off"), s.base, s.inputBorder, s.highlight, false, true);
+    const QString radHov = ensureCheckIndicatorPng(themeTag + QStringLiteral("_rad_hov"), s.base, s.focusBorder, s.highlight, false, true);
+    const QString radOn  = ensureCheckIndicatorPng(themeTag + QStringLiteral("_rad_on"),  s.base, s.highlight, s.highlight, true, true);
+    const QString radDis = ensureCheckIndicatorPng(themeTag + QStringLiteral("_rad_dis"), s.button, softBorder, s.disabledText, false, true);
+
+    const QColor primaryBg = s.highlight;
+    const QColor primaryHover = isDark ? primaryBg.lighter(112) : primaryBg.darker(108);
+    const QColor primaryPressed = isDark ? primaryBg.darker(108) : primaryBg.darker(120);
+    const QColor primaryText = contrastTextOn(primaryBg);
 
     QColor sbIdle = blend(s.inputBorder, s.buttonText, isDark ? 0.55 : 0.32);
     sbIdle.setAlpha(std::max(58, sbIdle.alpha() / 2));
@@ -391,21 +475,32 @@ QString ThemeManager::buildStyleSheet(const ThemeMode mode, const FontDensity de
 
     qss += QStringLiteral(
         "QTableWidget#property_grid{background:%1;alternate-background-color:%9;color:%2;border:none;gridline-color:%10;outline:0;}\n"
-        "QTableWidget#property_grid::item{padding:0px 4px;border:none;}\n"
+        "QTableWidget#property_grid::item{padding:0px 6px;border:none;}\n"
         "QTableWidget#property_grid QLineEdit,QTableWidget#property_grid QComboBox,"
         "QTableWidget#property_grid QSpinBox,QTableWidget#property_grid QDoubleSpinBox{"
-        "border:none;border-radius:0px;background:transparent;padding:0px 4px;min-height:18px;}\n"
+        "border:1px solid transparent;border-radius:0px;background:transparent;padding:0px 5px;min-height:19px;}\n"
+        "QTableWidget#property_grid QLineEdit:hover,QTableWidget#property_grid QComboBox:hover,"
+        "QTableWidget#property_grid QSpinBox:hover,QTableWidget#property_grid QDoubleSpinBox:hover{"
+        "background:%9;border:1px solid %10;}\n"
         "QTableWidget#property_grid QLineEdit:focus,QTableWidget#property_grid QComboBox:focus,"
         "QTableWidget#property_grid QSpinBox:focus,QTableWidget#property_grid QDoubleSpinBox:focus{"
         "background:%1;border:1px solid %5;}\n"
+        "QLineEdit[invalidInput=\"true\"]{border:1px solid #c43b3b;background:%9;}\n"
+        "QPushButton#property_action_btn{background:%7;color:%8;border:1px solid %11;border-radius:2px;padding:0px 8px;min-height:18px;max-height:19px;font-size:%15px;}\n"
+        "QPushButton#property_action_btn:hover{background:%12;border-color:%5;}\n"
+        "QPushButton#property_action_btn:pressed{background:%13;}\n"
+        "QPushButton#property_color_btn{background:transparent;color:%2;border:1px solid transparent;border-radius:2px;padding:0px 5px;text-align:left;min-height:19px;}\n"
+        "QPushButton#property_color_btn:hover{background:%9;border:1px solid %10;}\n"
         "QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox,QTextEdit,QPlainTextEdit{"
-        "background:%1;color:%2;border:1px solid %3;border-radius:2px;padding:1px 5px;min-height:%4px;}\n"
+        "background:%1;color:%2;border:1px solid %3;border-radius:3px;padding:2px 6px;min-height:%4px;}\n"
         "QLineEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus,QComboBox:focus,QTextEdit:focus,QPlainTextEdit:focus{"
         "border:1px solid %5;}\n"
-        "QComboBox{padding-right:16px;}\n"
-        "QComboBox::drop-down{background:transparent;border:none;width:15px;subcontrol-origin:padding;subcontrol-position:top right;}\n"
-        "QComboBox::down-arrow{image:url(%6);width:8px;height:5px;border:none;margin-right:3px;}\n"
-        "QPushButton,QToolButton{background:%7;color:%8;border:1px solid %11;border-radius:3px;padding:2px 9px;min-height:%4px;}\n"
+        "QLineEdit:disabled,QSpinBox:disabled,QDoubleSpinBox:disabled,QComboBox:disabled{color:%14;background:%7;}\n"
+        "QComboBox{padding-right:18px;}\n"
+        "QComboBox::drop-down{background:transparent;border:none;width:16px;subcontrol-origin:padding;subcontrol-position:top right;}\n"
+        "QComboBox::down-arrow{image:url(%6);width:8px;height:5px;border:none;margin-right:4px;}\n"
+        "QComboBox QAbstractItemView{background:%1;color:%2;border:1px solid %3;selection-background-color:%12;selection-color:%2;outline:0;padding:2px;}\n"
+        "QPushButton,QToolButton{background:%7;color:%8;border:1px solid %11;border-radius:3px;padding:3px 10px;min-height:%4px;}\n"
         "QPushButton:hover,QToolButton:hover{background:%12;}\n"
         "QPushButton:pressed,QToolButton:pressed{background:%13;}\n"
         "QPushButton:disabled,QToolButton:disabled{color:%14;border-color:%3;}\n")
@@ -413,32 +508,88 @@ QString ThemeManager::buildStyleSheet(const ThemeMode mode, const FontDensity de
         .arg(ctrlH - 4)
         .arg(colorCss(s.focusBorder), chevronPath, colorCss(s.button), colorCss(s.buttonText),
              colorCss(s.alternateBase), colorCss(softBorder), colorCss(s.buttonBorder),
-             colorCss(s.buttonHover), colorCss(s.buttonPressed), colorCss(s.disabledButtonText));
+             colorCss(s.buttonHover), colorCss(s.buttonPressed), colorCss(s.disabledButtonText))
+        .arg(std::max(11, mainPx - 1));
 
     qss += QStringLiteral(
-        "QMenu{background:%1;color:%2;border:1px solid %3;padding:2px;}\n"
-        "QMenu::item{padding:4px 22px 4px 10px;}\n"
+        "QSpinBox,QDoubleSpinBox{padding-right:16px;}\n"
+        "QSpinBox::up-button,QDoubleSpinBox::up-button{subcontrol-origin:border;subcontrol-position:top right;width:15px;border:none;background:transparent;border-top-right-radius:2px;}\n"
+        "QSpinBox::down-button,QDoubleSpinBox::down-button{subcontrol-origin:border;subcontrol-position:bottom right;width:15px;border:none;background:transparent;border-bottom-right-radius:2px;}\n"
+        "QSpinBox::up-button:hover,QDoubleSpinBox::up-button:hover,QSpinBox::down-button:hover,QDoubleSpinBox::down-button:hover{background:%1;}\n"
+        "QSpinBox::up-arrow,QDoubleSpinBox::up-arrow{image:url(%2);width:7px;height:5px;}\n"
+        "QSpinBox::down-arrow,QDoubleSpinBox::down-arrow{image:url(%3);width:7px;height:5px;}\n"
+        "QCheckBox{spacing:6px;background:transparent;}\n"
+        "QCheckBox::indicator,QTreeView::indicator,QListView::indicator{width:13px;height:13px;}\n"
+        "QCheckBox::indicator:unchecked,QTreeView::indicator:unchecked,QListView::indicator:unchecked{image:url(%4);}\n"
+        "QCheckBox::indicator:unchecked:hover,QTreeView::indicator:unchecked:hover,QListView::indicator:unchecked:hover{image:url(%5);}\n"
+        "QCheckBox::indicator:checked,QTreeView::indicator:checked,QListView::indicator:checked{image:url(%6);}\n"
+        "QCheckBox::indicator:disabled,QTreeView::indicator:disabled,QListView::indicator:disabled{image:url(%7);}\n"
+        "QRadioButton{spacing:6px;background:transparent;}\n"
+        "QRadioButton::indicator{width:13px;height:13px;}\n"
+        "QRadioButton::indicator:unchecked{image:url(%8);}\n"
+        "QRadioButton::indicator:unchecked:hover{image:url(%9);}\n"
+        "QRadioButton::indicator:checked{image:url(%10);}\n"
+        "QRadioButton::indicator:disabled{image:url(%11);}\n"
+        "QPushButton[primary=\"true\"]{background:%12;color:%13;border:1px solid %12;font-weight:600;}\n"
+        "QPushButton[primary=\"true\"]:hover{background:%14;border-color:%14;}\n"
+        "QPushButton[primary=\"true\"]:pressed{background:%15;border-color:%15;}\n")
+        .arg(colorCss(s.buttonHover), spinUpPath, spinDownPath,
+             chkOff, chkHov, chkOn, chkDis,
+             radOff, radHov, radOn, radDis,
+             colorCss(primaryBg), colorCss(primaryText), colorCss(primaryHover), colorCss(primaryPressed));
+
+    qss += QStringLiteral(
+        "QGroupBox{background:%1;border:1px solid %2;border-radius:3px;margin-top:9px;padding:10px 8px 8px 8px;}\n"
+        "QGroupBox::title{subcontrol-origin:margin;subcontrol-position:top left;left:8px;padding:0 5px;color:%3;font-weight:600;background:%4;}\n"
+        "QListWidget,QTreeView{background:%1;color:%3;border:1px solid %5;outline:0;}\n"
+        "QListWidget::item{padding:4px 8px;}\n"
+        "QListWidget::item:selected{background:%6;color:%3;}\n"
+        "QListWidget::item:hover:!selected{background:%7;}\n"
+        "QFrame#dialog_footer_sep{background:%2;min-height:1px;max-height:1px;border:none;}\n"
+        "QFrame#run_status_panel{background:%1;border:1px solid %5;border-radius:0px;}\n"
+        "QToolButton#viewport_micro_btn{background:rgba(%8,%9,%10,195);color:%3;border:1px solid %5;border-radius:3px;padding:0px;}\n"
+        "QToolButton#viewport_micro_btn:hover{background:%7;border-color:%11;}\n"
+        "QToolButton#viewport_micro_btn:checked{background:%6;border-color:%11;}\n")
+        .arg(colorCss(s.base), colorCss(softBorder), colorCss(s.text), colorCss(s.window),
+             colorCss(pBorder), colorCss(s.menuHover), colorCss(s.buttonHover))
+        .arg(s.base.red()).arg(s.base.green()).arg(s.base.blue())
+        .arg(colorCss(s.focusBorder));
+
+    qss += QStringLiteral(
+        "QMenu{background:%1;color:%2;border:1px solid %3;padding:3px 2px;}\n"
+        "QMenu::item{padding:4px 24px 4px 10px;border-radius:2px;}\n"
         "QMenu::item:selected{background:%4;color:%2;}\n"
-        "QMenu::separator{height:1px;background:%5;margin:2px 6px;}\n"
+        "QMenu::item:disabled{color:%15;}\n"
+        "QMenu::separator{height:1px;background:%5;margin:3px 8px;}\n"
         "QStatusBar{background:%6;color:%2;border-top:1px solid %3;min-height:20px;max-height:20px;}\n"
         "QStatusBar::item{border:none;}\n"
         "QTableView,QTableWidget{background:%7;alternate-background-color:%8;gridline-color:%5;border:1px solid %3;}\n"
         "QHeaderView::section{background:%9;color:%2;border:none;border-right:1px solid %5;border-bottom:1px solid %5;padding:3px 6px;font-weight:600;}\n"
-        "QScrollBar:vertical{background:transparent;width:8px;margin:2px 0;}\n"
-        "QScrollBar::handle:vertical{background:transparent;border:1px solid %10;border-radius:4px;min-height:24px;}\n"
+        "QScrollBar:vertical{background:transparent;width:8px;margin:8px 0px 8px 0px;}\n"
+        "QScrollBar::handle:vertical{background:transparent;border:1px solid %10;border-radius:4px;min-height:26px;}\n"
         "QScrollBar::handle:vertical:hover{border:1px solid %11;}\n"
         "QScrollBar::handle:vertical:pressed{background:%12;border:1px solid %12;}\n"
-        "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;border:none;}\n"
-        "QScrollBar:horizontal{background:transparent;height:8px;margin:0 2px;}\n"
-        "QScrollBar::handle:horizontal{background:transparent;border:1px solid %10;border-radius:4px;min-width:24px;}\n"
+        "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{background:transparent;border:none;width:8px;height:8px;}\n"
+        "QScrollBar::add-line:vertical{subcontrol-origin:margin;subcontrol-position:bottom;}\n"
+        "QScrollBar::sub-line:vertical{subcontrol-origin:margin;subcontrol-position:top;}\n"
+        "QScrollBar::up-arrow:vertical,QScrollBar::down-arrow:vertical{width:5px;height:5px;background:transparent;border:1px solid %10;border-radius:3px;}\n"
+        "QScrollBar::up-arrow:vertical:hover,QScrollBar::down-arrow:vertical:hover{border:1px solid %11;}\n"
+        "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}\n"
+        "QScrollBar:horizontal{background:transparent;height:8px;margin:0px 8px 0px 8px;}\n"
+        "QScrollBar::handle:horizontal{background:transparent;border:1px solid %10;border-radius:4px;min-width:26px;}\n"
         "QScrollBar::handle:horizontal:hover{border:1px solid %11;}\n"
         "QScrollBar::handle:horizontal:pressed{background:%12;border:1px solid %12;}\n"
-        "QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal{width:0;border:none;}\n"
-        "QToolTip{background:%13;color:%14;border:1px solid %3;padding:3px 6px;border-radius:3px;}\n")
+        "QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal{background:transparent;border:none;width:8px;height:8px;}\n"
+        "QScrollBar::add-line:horizontal{subcontrol-origin:margin;subcontrol-position:right;}\n"
+        "QScrollBar::sub-line:horizontal{subcontrol-origin:margin;subcontrol-position:left;}\n"
+        "QScrollBar::left-arrow:horizontal,QScrollBar::right-arrow:horizontal{width:5px;height:5px;background:transparent;border:1px solid %10;border-radius:3px;}\n"
+        "QScrollBar::left-arrow:horizontal:hover,QScrollBar::right-arrow:horizontal:hover{border:1px solid %11;}\n"
+        "QScrollBar::add-page:horizontal,QScrollBar::sub-page:horizontal{background:transparent;}\n"
+        "QToolTip{background:%13;color:%14;border:1px solid %3;padding:3px 7px;border-radius:3px;}\n")
         .arg(colorCss(s.base), colorCss(s.text), colorCss(pBorder), colorCss(s.menuHover),
              colorCss(softBorder), colorCss(s.window), colorCss(s.base), colorCss(s.alternateBase),
              colorCss(s.header), colorCss(sbIdle), colorCss(sbHover), colorCss(s.focusBorder),
-             colorCss(s.tooltipBase), colorCss(s.tooltipText));
+             colorCss(s.tooltipBase), colorCss(s.tooltipText), colorCss(s.disabledText));
 
     return qss;
 }

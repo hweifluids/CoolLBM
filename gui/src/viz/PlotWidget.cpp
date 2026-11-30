@@ -1,12 +1,19 @@
 #include "PlotWidget.hpp"
 
+#include "app/VectorIcons.hpp"
+
 #include <QFile>
+#include <QFileDialog>
 #include <QFont>
+#include <QHBoxLayout>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QResizeEvent>
 #include <QSaveFile>
 #include <QTextStream>
+#include <QToolButton>
 #include <QWheelEvent>
 #include <QtMath>
 
@@ -17,6 +24,21 @@
 namespace coollbm::gui {
 
 namespace {
+
+QString toSuperscript(int n) {
+    static const QString digits = QStringLiteral("⁰¹²³⁴⁵⁶⁷⁸⁹");
+    QString out;
+    if (n < 0) {
+        out += QChar(0x207B); // superscript minus
+        n = -n;
+    }
+    const QString s = QString::number(n);
+    for (QChar ch : s) {
+        const int d = ch.digitValue();
+        if (d >= 0 && d <= 9) out += digits[d];
+    }
+    return out;
+}
 
 double niceStep(double range, int targetTicks) {
     if (range <= 0.0 || !std::isfinite(range)) return 1.0;
@@ -33,14 +55,14 @@ double niceStep(double range, int targetTicks) {
 
 QString formatTick(double v, bool isLogExponent = false) {
     if (isLogExponent) {
-        return QStringLiteral("1e%1").arg(qRound(v));
+        return QStringLiteral("10") + toSuperscript(qRound(v));
     }
     const double av = std::abs(v);
-    if (av == 0.0) return QStringLiteral("0");
-    if (av >= 1.0e4 || av < 1.0e-3) return QString::number(v, 'e', 1);
+    if (av < 1.0e-12) return QStringLiteral("0");
+    if (av >= 1.0e5 || av < 1.0e-3) return QString::number(v, 'e', 1);
+    if (std::abs(v - std::round(v)) < 1.0e-6) return QString::number(static_cast<qlonglong>(std::llround(v)));
     if (av >= 100.0) return QString::number(v, 'f', 0);
-    if (av >= 1.0) return QString::number(v, 'f', 2);
-    return QString::number(v, 'g', 3);
+    return QString::number(v, 'g', 4);
 }
 
 } // namespace
@@ -55,6 +77,76 @@ PlotWidget::PlotWidget(const QString& title,
     , yLabel_(yLabel) {
     setMouseTracking(true);
     setMinimumSize(280, 180);
+    setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(this, &QWidget::customContextMenuRequested, this, [this](const QPoint& pt) {
+        showPlotContextMenu(mapToGlobal(pt));
+    });
+
+    microBar_ = new QWidget(this);
+    auto* lay = new QHBoxLayout(microBar_);
+    lay->setContentsMargins(0, 0, 0, 0);
+    lay->setSpacing(3);
+    auto mk = [&](const QString& tip, bool checkable) {
+        auto* b = new QToolButton(microBar_);
+        b->setObjectName(QStringLiteral("viewport_micro_btn"));
+        b->setFixedSize(22, 22);
+        b->setIconSize(QSize(13, 13));
+        b->setToolTip(tip);
+        b->setCheckable(checkable);
+        b->setCursor(Qt::PointingHandCursor);
+        lay->addWidget(b);
+        return b;
+    };
+    btnReset_ = mk(QStringLiteral("Reset Plot Zoom (Double-Click)"), false);
+    btnLog_ = mk(QStringLiteral("Toggle Logarithmic Y-Axis"), true);
+    btnPng_ = mk(QStringLiteral("Export Plot Image (PNG)..."), false);
+    btnCsv_ = mk(QStringLiteral("Export Plot Data (CSV)..."), false);
+    refreshMicroBarIcons();
+    positionMicroBar();
+
+    connect(btnReset_, &QToolButton::clicked, this, &PlotWidget::resetZoom);
+    connect(btnLog_, &QToolButton::toggled, this, &PlotWidget::setLogScaleY);
+    connect(btnPng_, &QToolButton::clicked, this, [this]() {
+        const QString p = QFileDialog::getSaveFileName(this, QStringLiteral("Export Plot PNG"), title_ + QStringLiteral(".png"), QStringLiteral("PNG (*.png)"));
+        if (!p.isEmpty()) exportPng(p);
+    });
+    connect(btnCsv_, &QToolButton::clicked, this, [this]() {
+        const QString p = QFileDialog::getSaveFileName(this, QStringLiteral("Export Plot CSV"), title_ + QStringLiteral(".csv"), QStringLiteral("CSV (*.csv)"));
+        if (!p.isEmpty()) exportCsv(p);
+    });
+}
+
+void PlotWidget::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    positionMicroBar();
+}
+
+void PlotWidget::positionMicroBar() {
+    if (!microBar_) return;
+    microBar_->adjustSize();
+    microBar_->move(qMax(6, width() - microBar_->width() - 12), 7);
+    microBar_->raise();
+}
+
+void PlotWidget::refreshMicroBarIcons() {
+    const ThemeSpec s = ThemeManager::spec(themeMode_);
+    if (btnReset_) btnReset_->setIcon(VectorIcons::icon(GlyphId::Scene, s.buttonText, s.highlight, 13));
+    if (btnLog_) btnLog_->setIcon(VectorIcons::icon(GlyphId::Plot, s.buttonText, s.highlight, 13));
+    if (btnPng_) btnPng_->setIcon(VectorIcons::icon(GlyphId::Screenshot, s.buttonText, s.highlight, 13));
+    if (btnCsv_) btnCsv_->setIcon(VectorIcons::icon(GlyphId::Spreadsheet, s.buttonText, s.highlight, 13));
+}
+
+void PlotWidget::showPlotContextMenu(const QPoint& globalPos) {
+    QMenu m(this);
+    m.addAction(QStringLiteral("Reset Zoom"), this, &PlotWidget::resetZoom);
+    auto* actLog = m.addAction(QStringLiteral("Logarithmic Y-Axis"));
+    actLog->setCheckable(true);
+    actLog->setChecked(logY_);
+    connect(actLog, &QAction::toggled, this, &PlotWidget::setLogScaleY);
+    m.addSeparator();
+    m.addAction(QStringLiteral("Export PNG Image..."), btnPng_, &QToolButton::click);
+    m.addAction(QStringLiteral("Export CSV Data..."), btnCsv_, &QToolButton::click);
+    m.exec(globalPos);
 }
 
 void PlotWidget::setTitle(const QString& title) {
@@ -71,12 +163,17 @@ void PlotWidget::setAxisLabels(const QString& xLabel, const QString& yLabel) {
 void PlotWidget::setLogScaleY(bool enabled) {
     if (logY_ == enabled) return;
     logY_ = enabled;
+    if (btnLog_ && btnLog_->isChecked() != enabled) {
+        QSignalBlocker b(btnLog_);
+        btnLog_->setChecked(enabled);
+    }
     manualZoom_ = false;
     update();
 }
 
 void PlotWidget::applyTheme(ThemeMode mode) {
     themeMode_ = mode;
+    refreshMicroBarIcons();
     update();
 }
 
@@ -213,15 +310,15 @@ void PlotWidget::renderToPainter(QPainter& p, const QRect& bounds) const {
     QColor gridCol = spec.inputBorder;
     gridCol.setAlpha(110);
 
-    QFont tickFont(QStringLiteral("Times New Roman"), 9);
-    QFont labelFont(QStringLiteral("Times New Roman"), 10, QFont::DemiBold);
+    QFont tickFont(QStringLiteral("Segoe UI"), 8);
+    QFont labelFont(QStringLiteral("Segoe UI"), 9, QFont::DemiBold);
     QFont titleFont(QStringLiteral("Segoe UI"), 10, QFont::DemiBold);
 
     // Title
     p.setFont(titleFont);
     p.setPen(spec.text);
-    const QString fullTitle = logY_ ? (title_ + QStringLiteral("  [Log10 Y]")) : title_;
-    p.drawText(QRectF(area.left(), bounds.top() + 8.0, area.width(), 24.0), Qt::AlignLeft | Qt::AlignVCenter, fullTitle);
+    const QString fullTitle = logY_ ? (title_ + QStringLiteral("  (Log10 Y)")) : title_;
+    p.drawText(QRectF(area.left(), bounds.top() + 8.0, area.width() - 108.0, 24.0), Qt::AlignLeft | Qt::AlignVCenter, fullTitle);
 
     // X ticks & vertical gridlines
     p.setFont(tickFont);
@@ -230,24 +327,34 @@ void PlotWidget::renderToPainter(QPainter& p, const QRect& bounds) const {
     for (double x = xStart; x <= xMax + dxTick * 0.001; x += dxTick) {
         const double px = mapX(x);
         if (px < area.left() - 1.0 || px > area.right() + 1.0) continue;
-        p.setPen(QPen(gridCol, 1.0, Qt::DashLine));
+        p.setPen(QPen(gridCol, 0.8, Qt::DashLine));
         p.drawLine(QPointF(px, area.top()), QPointF(px, area.bottom()));
         p.setPen(spec.text);
         p.drawLine(QPointF(px, area.bottom()), QPointF(px, area.bottom() + 4.0));
         p.drawText(QRectF(px - 36.0, area.bottom() + 6.0, 72.0, 16.0), Qt::AlignCenter, formatTick(x, false));
     }
 
-    // Y ticks & horizontal gridlines
+    // Y ticks & horizontal gridlines (with subtle log10 minor ticks when logarithmic)
     const double dyTick = logY_ ? qMax(1.0, std::ceil((yMax - yMin) / 6.0)) : niceStep(yMax - yMin, 6);
     const double yStart = std::ceil(yMin / dyTick) * dyTick;
     for (double y = yStart; y <= yMax + dyTick * 0.001; y += dyTick) {
         const double py = area.bottom() - (y - yMin) / qMax(1.0e-12, yMax - yMin) * area.height();
         if (py < area.top() - 1.0 || py > area.bottom() + 1.0) continue;
-        p.setPen(QPen(gridCol, 1.0, Qt::DashLine));
+        p.setPen(QPen(gridCol, 0.8, Qt::DashLine));
         p.drawLine(QPointF(area.left(), py), QPointF(area.right(), py));
         p.setPen(spec.text);
         p.drawLine(QPointF(area.left() - 4.0, py), QPointF(area.left(), py));
         p.drawText(QRectF(bounds.left() + 4.0, py - 8.0, 62.0, 16.0), Qt::AlignRight | Qt::AlignVCenter, formatTick(y, logY_));
+        if (logY_ && dyTick <= 1.01) {
+            for (int m = 2; m <= 9; ++m) {
+                const double ym = y + std::log10(static_cast<double>(m));
+                if (ym > yMax) break;
+                const double pym = area.bottom() - (ym - yMin) / qMax(1.0e-12, yMax - yMin) * area.height();
+                if (pym >= area.top() && pym <= area.bottom()) {
+                    p.drawLine(QPointF(area.left() - 2.0, pym), QPointF(area.left(), pym));
+                }
+            }
+        }
     }
 
     // Axis box
@@ -298,34 +405,44 @@ void PlotWidget::renderToPainter(QPainter& p, const QRect& bounds) const {
         p.drawText(area, Qt::AlignCenter, QStringLiteral("Waiting for telemetry or probe data..."));
     }
 
-    // Legend (top-right inside plot)
-    int visibleCount = 0;
+    // Interactive Legend (top-right inside plot; click any item to toggle curve visibility)
+    legendItemRects_.clear();
+    int populatedCount = 0;
     for (const auto& s : series_) {
-        if (s.visible && !s.points.isEmpty()) ++visibleCount;
+        if (!s.points.isEmpty()) ++populatedCount;
     }
-    if (visibleCount > 0) {
+    if (populatedCount > 0) {
         const QFont legFont(QStringLiteral("Segoe UI"), 8);
         p.setFont(legFont);
         const QFontMetrics fm(legFont);
         int maxW = 60;
         for (const auto& s : series_) {
-            if (s.visible && !s.points.isEmpty()) maxW = qMax(maxW, fm.horizontalAdvance(s.name));
+            if (!s.points.isEmpty()) maxW = qMax(maxW, fm.horizontalAdvance(s.name));
         }
         const int legW = maxW + 34;
-        const int legH = visibleCount * 18 + 10;
+        const int legH = populatedCount * 18 + 10;
         const QRectF legRect(area.right() - legW - 10.0, area.top() + 8.0, legW, legH);
-        QColor legBg = spec.window;
-        legBg.setAlpha(220);
+        QColor legBg = spec.base;
+        legBg.setAlpha(232);
         p.setBrush(legBg);
         p.setPen(QPen(spec.inputBorder, 1.0));
-        p.drawRoundedRect(legRect, 4.0, 4.0);
+        p.drawRoundedRect(legRect, 3.0, 3.0);
 
         double cy = legRect.top() + 14.0;
-        for (const auto& s : series_) {
-            if (!s.visible || s.points.isEmpty()) continue;
-            p.setPen(QPen(s.color, 2.4));
+        for (int i = 0; i < series_.size(); ++i) {
+            const auto& s = series_[i];
+            if (s.points.isEmpty()) {
+                legendItemRects_.append(QRectF());
+                continue;
+            }
+            const QRectF hitRect(legRect.left() + 4.0, cy - 9.0, legW - 8.0, 18.0);
+            legendItemRects_.append(hitRect);
+            QColor lineCol = s.color;
+            if (!s.visible) lineCol.setAlpha(70);
+            p.setPen(QPen(lineCol, 2.2));
             p.drawLine(QPointF(legRect.left() + 8.0, cy), QPointF(legRect.left() + 22.0, cy));
-            p.setPen(spec.text);
+            QColor txtCol = s.visible ? spec.text : spec.disabledText;
+            p.setPen(txtCol);
             p.drawText(QRectF(legRect.left() + 28.0, cy - 8.0, legW - 32.0, 16.0), Qt::AlignVCenter | Qt::AlignLeft, s.name);
             cy += 18.0;
         }
@@ -408,13 +525,22 @@ void PlotWidget::wheelEvent(QWheelEvent* event) {
 }
 
 void PlotWidget::mousePressEvent(QMouseEvent* event) {
-    if (event->button() == Qt::LeftButton && plotRect().contains(event->pos())) {
-        if (!manualZoom_) {
-            computeAutoBounds(viewXMin_, viewXMax_, viewYMin_, viewYMax_);
-            manualZoom_ = true;
+    if (event->button() == Qt::LeftButton) {
+        for (int i = 0; i < legendItemRects_.size() && i < series_.size(); ++i) {
+            if (legendItemRects_[i].contains(event->pos())) {
+                series_[i].visible = !series_[i].visible;
+                update();
+                return;
+            }
         }
-        dragging_ = true;
-        lastDragPos_ = event->pos();
+        if (plotRect().contains(event->pos())) {
+            if (!manualZoom_) {
+                computeAutoBounds(viewXMin_, viewXMax_, viewYMin_, viewYMax_);
+                manualZoom_ = true;
+            }
+            dragging_ = true;
+            lastDragPos_ = event->pos();
+        }
     }
 }
 

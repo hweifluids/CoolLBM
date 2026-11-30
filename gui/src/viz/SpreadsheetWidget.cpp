@@ -8,6 +8,7 @@
 #include <QMessageBox>
 #include <QSaveFile>
 #include <QTextStream>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <cmath>
@@ -18,22 +19,38 @@ namespace coollbm::gui {
 SpreadsheetWidget::SpreadsheetWidget(QWidget* parent)
     : QWidget(parent) {
     auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(6, 6, 6, 6);
-    root->setSpacing(6);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
 
-    auto* bar = new QHBoxLayout();
+    auto* hdr = new QWidget(this);
+    hdr->setObjectName(QStringLiteral("panel_header"));
+    auto* bar = new QHBoxLayout(hdr);
+    bar->setContentsMargins(8, 2, 8, 2);
     bar->setSpacing(6);
-    fileLabel_ = new QLabel(QStringLiteral("No CSV table loaded"), this);
+
+    fileLabel_ = new QLabel(QStringLiteral("No CSV table loaded"), hdr);
     fileLabel_->setObjectName(QStringLiteral("mutedLabel"));
 
-    filterEdit_ = new QLineEdit(this);
+    filterEdit_ = new QLineEdit(hdr);
     filterEdit_->setPlaceholderText(QStringLiteral("Filter rows..."));
-    filterEdit_->setMaximumWidth(220);
+    filterEdit_->setClearButtonEnabled(true);
+    filterEdit_->setFixedHeight(20);
+    filterEdit_->setMaximumWidth(210);
 
-    auto* openBtn = new QPushButton(QStringLiteral("Open CSV..."), this);
-    auto* saveBtn = new QPushButton(QStringLiteral("Save CSV..."), this);
-    auto* addRowBtn = new QPushButton(QStringLiteral("+ Row"), this);
-    auto* delRowBtn = new QPushButton(QStringLiteral("- Row"), this);
+    auto mkBtn = [&](const QString& text, const QString& tip) {
+        auto* b = new QToolButton(hdr);
+        b->setObjectName(QStringLiteral("workflow_action"));
+        b->setAutoRaise(true);
+        b->setText(text);
+        b->setToolTip(tip);
+        b->setFixedHeight(20);
+        b->setCursor(Qt::PointingHandCursor);
+        return b;
+    };
+    auto* openBtn = mkBtn(QStringLiteral("Open CSV"), QStringLiteral("Open CSV Table"));
+    auto* saveBtn = mkBtn(QStringLiteral("Save CSV"), QStringLiteral("Save Table as CSV"));
+    auto* addRowBtn = mkBtn(QStringLiteral("+ Row"), QStringLiteral("Append Blank Row"));
+    auto* delRowBtn = mkBtn(QStringLiteral("- Row"), QStringLiteral("Remove Selected Row"));
 
     bar->addWidget(fileLabel_, 1);
     bar->addWidget(filterEdit_);
@@ -41,24 +58,32 @@ SpreadsheetWidget::SpreadsheetWidget(QWidget* parent)
     bar->addWidget(saveBtn);
     bar->addWidget(addRowBtn);
     bar->addWidget(delRowBtn);
-    root->addLayout(bar);
+    root->addWidget(hdr);
 
     table_ = new QTableWidget(this);
     table_->setAlternatingRowColors(true);
     table_->horizontalHeader()->setStretchLastSection(true);
+    table_->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     table_->verticalHeader()->setDefaultSectionSize(22);
+    table_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    table_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     root->addWidget(table_, 1);
 
-    statsLabel_ = new QLabel(QStringLiteral("Rows: 0 | Columns: 0"), this);
+    auto* footer = new QWidget(this);
+    footer->setObjectName(QStringLiteral("panel_header"));
+    auto* fl = new QHBoxLayout(footer);
+    fl->setContentsMargins(8, 0, 8, 0);
+    statsLabel_ = new QLabel(QStringLiteral("Rows: 0 | Columns: 0"), footer);
     statsLabel_->setObjectName(QStringLiteral("mutedLabel"));
-    root->addWidget(statsLabel_);
+    fl->addWidget(statsLabel_, 1);
+    root->addWidget(footer);
 
     connect(filterEdit_, &QLineEdit::textChanged, this, &SpreadsheetWidget::onFilterChanged);
     connect(table_, &QTableWidget::itemSelectionChanged, this, &SpreadsheetWidget::onSelectionChanged);
-    connect(openBtn, &QPushButton::clicked, this, &SpreadsheetWidget::onBrowseOpen);
-    connect(saveBtn, &QPushButton::clicked, this, &SpreadsheetWidget::onSaveAs);
-    connect(addRowBtn, &QPushButton::clicked, this, &SpreadsheetWidget::onAddRow);
-    connect(delRowBtn, &QPushButton::clicked, this, &SpreadsheetWidget::onDeleteRow);
+    connect(openBtn, &QToolButton::clicked, this, &SpreadsheetWidget::onBrowseOpen);
+    connect(saveBtn, &QToolButton::clicked, this, &SpreadsheetWidget::onSaveAs);
+    connect(addRowBtn, &QToolButton::clicked, this, &SpreadsheetWidget::onAddRow);
+    connect(delRowBtn, &QToolButton::clicked, this, &SpreadsheetWidget::onDeleteRow);
 }
 
 bool SpreadsheetWidget::loadCsv(const QString& filePath, QString& error) {

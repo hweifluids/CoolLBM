@@ -34,7 +34,9 @@ int main(int argc, char* argv[]) {
         }
 #endif
     } else {
-        QSurfaceFormat::setDefaultFormat(QVTKOpenGLNativeWidget::defaultFormat());
+        QSurfaceFormat fmt = QVTKOpenGLNativeWidget::defaultFormat();
+        fmt.setSamples(4);
+        QSurfaceFormat::setDefaultFormat(fmt);
     }
 
     QApplication app(argc, argv);

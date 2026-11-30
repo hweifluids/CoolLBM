@@ -172,25 +172,47 @@ QColor mixColors(const QColor& a, const QColor& b, double w) {
 // ---------------------------------------------------------------------------
 // LeftRunStatusWidget (StreamCenter+ exact bottom-of-left-dock run monitor)
 // ---------------------------------------------------------------------------
+class LeftRunStatusWidget::StatusDot final : public QWidget {
+public:
+    explicit StatusDot(QWidget* parent = nullptr) : QWidget(parent) {
+        setFixedSize(8, 8);
+    }
+    void setColor(const QColor& c) { color_ = c; update(); }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+        p.setBrush(color_);
+        p.drawEllipse(QRectF(1.0, 1.0, 6.0, 6.0));
+    }
+
+private:
+    QColor color_ = QColor("#8ea0ac");
+};
+
 LeftRunStatusWidget::LeftRunStatusWidget(QWidget* parent)
     : QFrame(parent) {
     setObjectName(QStringLiteral("left_run_status"));
     setFrameShape(QFrame::NoFrame);
-    setFixedHeight(38);
+    setFixedHeight(40);
 
     auto* lay = new QVBoxLayout(this);
-    lay->setContentsMargins(6, 4, 6, 4);
-    lay->setSpacing(3);
+    lay->setContentsMargins(7, 5, 7, 5);
+    lay->setSpacing(4);
 
     auto* topRow = new QHBoxLayout();
     topRow->setContentsMargins(0, 0, 0, 0);
-    topRow->setSpacing(6);
+    topRow->setSpacing(5);
+    dot_ = new StatusDot(this);
     stageLabel_ = new QLabel(QStringLiteral("Idle"), this);
     stageLabel_->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 11px;"));
     metricLabel_ = new QLabel(QStringLiteral("Ready"), this);
     metricLabel_->setObjectName(QStringLiteral("mutedLabel"));
     metricLabel_->setStyleSheet(QStringLiteral("font-size: 11px;"));
     metricLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    topRow->addWidget(dot_, 0, Qt::AlignVCenter);
     topRow->addWidget(stageLabel_);
     topRow->addWidget(metricLabel_, 1);
     lay->addLayout(topRow);
@@ -199,7 +221,7 @@ LeftRunStatusWidget::LeftRunStatusWidget(QWidget* parent)
     progressBar_->setRange(0, 100);
     progressBar_->setValue(0);
     progressBar_->setTextVisible(false);
-    progressBar_->setFixedHeight(5);
+    progressBar_->setFixedHeight(4);
     lay->addWidget(progressBar_);
 
     applyTheme(ThemeMode::Siemens);
@@ -209,21 +231,38 @@ void LeftRunStatusWidget::applyTheme(ThemeMode mode) {
     themeMode_ = mode;
     const ThemeSpec s = ThemeManager::spec(mode);
     const QColor border = ThemeManager::panelBorder(s);
+    const bool dark = s.base.lightnessF() < 0.45;
+    const QColor track = mixColors(s.base, s.text, dark ? 0.24 : 0.12);
+    if (stageLabel_->text() == QStringLiteral("Idle")) {
+        dot_->setColor(s.muted);
+    }
     setStyleSheet(QStringLiteral(
         "QFrame#left_run_status { background: %1; border: 1px solid %2; }"
         "QProgressBar { background: %3; border: none; border-radius: 2px; }"
         "QProgressBar::chunk { background: %4; border-radius: 2px; }")
-                      .arg(s.base.name(), border.name(), s.window.name(), s.progressChunk.name()));
+                      .arg(s.base.name(), border.name(), track.name(), s.progressChunk.name()));
 }
 
 void LeftRunStatusWidget::resetStages() {
     stageLabel_->setText(QStringLiteral("Idle"));
     metricLabel_->setText(QStringLiteral("Ready"));
     progressBar_->setValue(0);
+    dot_->setColor(ThemeManager::spec(themeMode_).muted);
 }
 
 void LeftRunStatusWidget::updateStage(const QString& stage, const QString& state) {
     stageLabel_->setText(QStringLiteral("%1 (%2)").arg(stage, state));
+    if (state == QStringLiteral("running")) {
+        dot_->setColor(ThemeManager::spec(themeMode_).highlight);
+    } else if (state == QStringLiteral("paused")) {
+        dot_->setColor(QColor("#c88414"));
+    } else if (state == QStringLiteral("failed")) {
+        dot_->setColor(QColor("#c43b3b"));
+    } else if (state == QStringLiteral("done") || state == QStringLiteral("completed")) {
+        dot_->setColor(QColor("#1e8a5c"));
+    } else {
+        dot_->setColor(ThemeManager::spec(themeMode_).muted);
+    }
 }
 
 void LeftRunStatusWidget::updateProgress(const SolverProgressInfo& info) {
@@ -231,6 +270,7 @@ void LeftRunStatusWidget::updateProgress(const SolverProgressInfo& info) {
 }
 
 void LeftRunStatusWidget::updateTelemetry(const LiveTelemetry& sample) {
+    dot_->setColor(ThemeManager::spec(themeMode_).highlight);
     stageLabel_->setText(QStringLiteral("Step %1 / %2")
                              .arg(static_cast<qulonglong>(sample.step))
                              .arg(static_cast<qulonglong>(sample.totalSteps)));
@@ -241,6 +281,11 @@ void LeftRunStatusWidget::updateTelemetry(const LiveTelemetry& sample) {
 
 void LeftRunStatusWidget::setSummaryText(const QString& text) {
     metricLabel_->setText(text);
+    if (text.contains(QStringLiteral("Failed"), Qt::CaseInsensitive)) {
+        dot_->setColor(QColor("#c43b3b"));
+    } else if (text.contains(QStringLiteral("Completed"), Qt::CaseInsensitive)) {
+        dot_->setColor(QColor("#1e8a5c"));
+    }
 }
 
 // ---------------------------------------------------------------------------

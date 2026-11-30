@@ -27,6 +27,7 @@
 #include <atomic>
 
 class QVTKOpenGLNativeWidget;
+class QToolButton;
 
 namespace coollbm::gui {
 
@@ -81,6 +82,8 @@ public:
 
     void resetCamera();
     void setStandardView(const QString& viewKey); // "+X", "-X", "+Y", "-Y", "+Z", "-Z", "Iso"
+    void setParallelProjection(bool parallel);
+    bool isParallelProjection() const;
     CameraPreset captureCameraPreset(const QString& name) const;
     void applyCameraPreset(const CameraPreset& preset);
 
@@ -110,6 +113,11 @@ signals:
                                 const std::array<double, 3>& origin,
                                 const std::array<double, 3>& normal);
     void statusBannerText(const QString& text);
+    void screenshotRequested();
+    void editAttributesRequested(const QString& sceneId);
+
+protected:
+    void resizeEvent(QResizeEvent* event) override;
 
 private:
     struct CachedDataset {
@@ -142,9 +150,17 @@ private:
     void configureLighting(const SceneVisualSettings& visual);
     void configureOspray(const SceneVisualSettings& visual);
     void updateScalarBarContrast(const SceneVisualSettings& visual);
+    void showViewportContextMenu(const QPoint& globalPos);
+    void positionMicroBar();
+    void refreshMicroBarIcons();
 
     QString sceneId_;
     QVTKOpenGLNativeWidget* vtkWidget_ = nullptr;
+    QWidget* microBar_ = nullptr;
+    QToolButton* btnFit_ = nullptr;
+    QToolButton* btnIso_ = nullptr;
+    QToolButton* btnOrtho_ = nullptr;
+    QToolButton* btnAxes_ = nullptr;
     vtkSmartPointer<vtkGenericOpenGLRenderWindow> renderWindow_;
     vtkSmartPointer<vtkRenderer> renderer_;
     vtkSmartPointer<vtkOrientationMarkerWidget> axesWidget_;

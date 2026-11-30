@@ -1280,6 +1280,10 @@ void MainWindow::onOpenSceneTab(const QString& sceneId) {
             onModelEdited(next, QStringLiteral("Move Plane Section"), true);
         }
     });
+    connect(sw, &VtkSceneWidget::screenshotRequested, this, &MainWindow::onScreenshot);
+    connect(sw, &VtkSceneWidget::editAttributesRequested, this, [this](const QString& sid) {
+        simTree_->selectNodeByKey(QStringLiteral("scene.attrs:%1").arg(sid));
+    });
 
     openSceneWidgets_.insert(sceneId, sw);
     const int idx = workspaceTabs_->addTab(sw, sc->name);
@@ -1754,17 +1758,54 @@ int MainWindow::runSelfTest(const QString& screenshotDumpPath) {
         return 19;
     }
 
-    // Optional UI layout visual dump for automated visual inspection
+    // Optional UI layout visual dump for automated pixel inspection across themes & dialogs
     if (!screenshotDumpPath.isEmpty()) {
         toast_->hide();
-        simTree_->selectNodeByKey(QStringLiteral("continua.models"));
-        inspector_->inspectNode(QStringLiteral("continua.models"), model_);
-        onOpenSceneTab(model_.scenes.first().id);
         resize(1440, 880);
         show();
         QCoreApplication::processEvents();
-        const QPixmap pm = grab();
-        pm.save(screenshotDumpPath);
+
+        // 1. Siemens theme: Scalar Displayer properties (ColorMapComboBox, Color swatch, CheckBoxes, Precision edits, Plot tab)
+        const QString sc2Id = model_.scenes.last().id;
+        const QString dispScalarId = model_.scenes.last().displayers.size() > 1 ? model_.scenes.last().displayers[1].id : QString();
+        if (!dispScalarId.isEmpty()) {
+            const QString key = QStringLiteral("displayer.item:%1:%2").arg(sc2Id, dispScalarId);
+            simTree_->selectNodeByKey(key);
+            inspector_->inspectNode(key, model_);
+        }
+        if (!model_.plots.isEmpty()) {
+            onOpenPlotTab(model_.plots.first().id);
+        }
+        QCoreApplication::processEvents();
+        grab().save(screenshotDumpPath);
+
+        const QFileInfo fi(screenshotDumpPath);
+        const QString base = QDir(fi.absolutePath()).filePath(fi.completeBaseName());
+
+        // 2. DarkDefault theme: Fluid Properties (scientific notation + units + Vec3) & 3D Scene micro-bar
+        applyThemeAndDensity(ThemeMode::DarkDefault, FontDensity::Normal);
+        simTree_->selectNodeByKey(QStringLiteral("continua.physics"));
+        inspector_->inspectNode(QStringLiteral("continua.physics"), model_);
+        onOpenSceneTab(model_.scenes.first().id);
+        QCoreApplication::processEvents();
+        grab().save(base + QStringLiteral("_dark.png"));
+
+        // 3. SelectModelsDialog + PartPickerDialog in Siemens theme
+        applyThemeAndDensity(ThemeMode::Siemens, FontDensity::Normal);
+        {
+            SelectModelsDialog dlg(model_.deck, this);
+            dlg.show();
+            QCoreApplication::processEvents();
+            dlg.grab().save(base + QStringLiteral("_models.png"));
+            dlg.hide();
+        }
+        {
+            PartPickerDialog dlg(model_, {QStringLiteral("domain_surface"), QStringLiteral("geometries")}, this);
+            dlg.show();
+            QCoreApplication::processEvents();
+            dlg.grab().save(base + QStringLiteral("_parts.png"));
+            dlg.hide();
+        }
     }
 
     setDirty(false);

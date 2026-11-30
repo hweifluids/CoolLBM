@@ -7,13 +7,18 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFileDialog>
+#include <QFocusEvent>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLineEdit>
+#include <QPainter>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSpinBox>
+#include <QStyleOptionComboBox>
+#include <QStylePainter>
 #include <QUuid>
 #include <QVBoxLayout>
 
@@ -24,6 +29,191 @@ namespace coollbm::gui {
 
 namespace {
 
+// Prevents accidental value changes when scrolling the property sheet with the mouse wheel.
+class NoWheelGuard final : public QObject {
+public:
+    explicit NoWheelGuard(QObject* parent = nullptr) : QObject(parent) {}
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::Wheel) {
+            if (auto* w = qobject_cast<QWidget*>(watched); w && !w->hasFocus()) {
+                event->ignore();
+                return true;
+            }
+        }
+        return QObject::eventFilter(watched, event);
+    }
+};
+
+// Crisp STAR-CCM+ / StreamCenter+ section band inside the 2-column property grid.
+class PropertySectionBanner final : public QWidget {
+public:
+    explicit PropertySectionBanner(const QString& title, QWidget* parent = nullptr)
+        : QWidget(parent), title_(title) {
+        setMinimumHeight(23);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        const QPalette pal = palette();
+        const QColor base = pal.color(QPalette::Base);
+        const QColor hi = pal.color(QPalette::Highlight);
+        const bool dark = base.lightnessF() < 0.45;
+        QColor bg = QColor::fromRgbF(
+            base.redF() * (dark ? 0.86 : 0.94) + hi.redF() * (dark ? 0.14 : 0.06),
+            base.greenF() * (dark ? 0.86 : 0.94) + hi.greenF() * (dark ? 0.14 : 0.06),
+            base.blueF() * (dark ? 0.86 : 0.94) + hi.blueF() * (dark ? 0.14 : 0.06));
+        p.fillRect(rect(), bg);
+        // Subtle 2px vertical accent mark on the left edge
+        p.fillRect(QRect(0, 3, 2, height() - 6), hi);
+        QFont f = font();
+        f.setBold(true);
+        if (f.pixelSize() > 1) f.setPixelSize(qMax(10, f.pixelSize() - 1));
+        else f.setPointSizeF(qMax(8.5, f.pointSizeF() - 0.5));
+        p.setFont(f);
+        p.setPen(pal.color(QPalette::Text));
+        p.drawText(rect().adjusted(8, 0, -6, 0), Qt::AlignVCenter | Qt::AlignLeft, title_);
+    }
+
+private:
+    QString title_;
+};
+
+// Scientific-notation-capable precision numeric editor (like StreamCenter+'s PrecisionNumericLineEdit).
+class PrecisionNumberEdit final : public QLineEdit {
+public:
+    PrecisionNumberEdit(double initialValue, double lo, double hi, int sigDigits, QWidget* parent = nullptr)
+        : QLineEdit(parent), lo_(lo), hi_(hi), sigDigits_(qBound(3, sigDigits, 12)) {
+        setValue(initialValue);
+        connect(this, &QLineEdit::textChanged, this, [this](const QString& t) {
+            double v = 0.0;
+            const bool ok = parse(t, v);
+            setInvalidState(!ok);
+            setToolTip(t);
+        });
+    }
+
+    void setValue(double v) {
+        lastValid_ = std::clamp(v, lo_, hi_);
+        setText(formatValue(lastValid_));
+        setToolTip(text());
+        setInvalidState(false);
+    }
+
+    double value() const { return lastValid_; }
+
+    bool commitIfValid(double& outVal) {
+        double parsed = 0.0;
+        if (parse(text(), parsed)) {
+            const bool changed = std::abs(parsed - lastValid_) > 1e-15 * std::max(1.0, std::abs(lastValid_));
+            lastValid_ = parsed;
+            setText(formatValue(lastValid_));
+            setInvalidState(false);
+            outVal = lastValid_;
+            return changed;
+        }
+        setText(formatValue(lastValid_));
+        setInvalidState(false);
+        return false;
+    }
+
+protected:
+    void focusInEvent(QFocusEvent* e) override {
+        QLineEdit::focusInEvent(e);
+        selectAll();
+    }
+
+private:
+    bool parse(const QString& raw, double& out) const {
+        bool ok = false;
+        const double v = raw.trimmed().toDouble(&ok);
+        if (!ok || !std::isfinite(v)) return false;
+        if (v < lo_ || v > hi_) return false;
+        out = v;
+        return true;
+    }
+
+    QString formatValue(double v) const {
+        if (std::abs(v) < 1.0e-15) return QStringLiteral("0");
+        const double av = std::abs(v);
+        if (av < 1.0e-3 || av >= 1.0e5) {
+            QString s = QString::number(v, 'e', qBound(2, sigDigits_ - 1, 6));
+            const int eIdx = s.indexOf('e');
+            if (eIdx > 0) {
+                QString mant = s.left(eIdx);
+                QString exp = s.mid(eIdx + 1);
+                if (mant.contains('.')) {
+                    while (mant.endsWith('0')) mant.chop(1);
+                    if (mant.endsWith('.')) mant.chop(1);
+                }
+                const int expVal = exp.toInt();
+                return mant + QStringLiteral("e") + QString::number(expVal);
+            }
+            return s;
+        }
+        return QString::number(v, 'g', sigDigits_);
+    }
+
+    void setInvalidState(bool invalid) {
+        if (property("invalidInput").toBool() == invalid) return;
+        setProperty("invalidInput", invalid);
+        style()->unpolish(this);
+        style()->polish(this);
+    }
+
+    double lo_ = -1e12;
+    double hi_ = 1e12;
+    int sigDigits_ = 6;
+    double lastValid_ = 0.0;
+};
+
+// StreamCenter+-style ColorMapComboBox that paints the live gradient bar in its closed state too.
+class ColorMapComboBox final : public QComboBox {
+public:
+    explicit ColorMapComboBox(QWidget* parent = nullptr) : QComboBox(parent) {
+        setItemDelegate(new ColorMapItemDelegate(this));
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QStylePainter painter(this);
+        QStyleOptionComboBox opt;
+        initStyleOption(&opt);
+        opt.currentText.clear();
+        opt.currentIcon = QIcon();
+        painter.drawComplexControl(QStyle::CC_ComboBox, opt);
+
+        const QRect field = style()->subControlRect(QStyle::CC_ComboBox, &opt, QStyle::SC_ComboBoxEditField, this);
+        const int barW = qMin(42, qMax(24, field.width() / 3));
+        const int barH = qMin(10, qMax(6, field.height() - 8));
+        const QRect barRect(field.right() - barW - 2, field.center().y() - barH / 2, barW, barH);
+        const QRect textRect = field.adjusted(2, 0, -(barW + 8), 0);
+
+        const QString name = currentText();
+        painter.setPen(palette().color(isEnabled() ? QPalette::Active : QPalette::Disabled, QPalette::Text));
+        painter.drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft,
+                         fontMetrics().elidedText(name, Qt::ElideRight, textRect.width()));
+
+        const QPixmap swatch = ColorMapCatalog::instance().previewPixmap(name, barW, barH);
+        painter.drawPixmap(barRect.topLeft(), swatch);
+    }
+};
+
+// StreamCenter+-style 13px circular color swatch icon with subtle rim.
+QIcon makeCircularColorIcon(const QColor& c) {
+    QPixmap pm(26, 26);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(QColor(0, 0, 0, 92), 1.8));
+    p.setBrush(c.isValid() ? c : QColor(Qt::white));
+    p.drawEllipse(QRectF(2.0, 2.0, 22.0, 22.0));
+    pm.setDevicePixelRatio(2.0);
+    return QIcon(pm);
+}
+
 bool parseVec3Text(const QString& raw, std::array<double, 3>& out) {
     QString cleaned = raw;
     cleaned.remove('[').remove(']').remove('(').remove(')');
@@ -33,13 +223,13 @@ bool parseVec3Text(const QString& raw, std::array<double, 3>& out) {
     const double x = parts[0].toDouble(&ok0);
     const double y = parts[1].toDouble(&ok1);
     const double z = parts[2].toDouble(&ok2);
-    if (!ok0 || !ok1 || !ok2) return false;
+    if (!ok0 || !ok1 || !ok2 || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
     out = {x, y, z};
     return true;
 }
 
 QString formatVec3(const std::array<double, 3>& v, int decimals) {
-    return QStringLiteral("%1, %2, %3")
+    return QStringLiteral("[%1, %2, %3]")
         .arg(v[0], 0, 'g', decimals)
         .arg(v[1], 0, 'g', decimals)
         .arg(v[2], 0, 'g', decimals);
@@ -82,13 +272,17 @@ PropertyInspectorWidget::PropertyInspectorWidget(QWidget* parent)
     grid_->setObjectName(QStringLiteral("property_grid"));
     grid_->setHorizontalHeaderLabels({QStringLiteral("Property"), QStringLiteral("Value")});
     grid_->verticalHeader()->setVisible(false);
-    grid_->verticalHeader()->setDefaultSectionSize(23);
+    grid_->verticalHeader()->setDefaultSectionSize(24);
     grid_->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     grid_->horizontalHeader()->setStretchLastSection(true);
     grid_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
-    grid_->setColumnWidth(0, 155);
+    grid_->horizontalHeader()->setFixedHeight(23);
+    grid_->setColumnWidth(0, 152);
     grid_->setAlternatingRowColors(true);
     grid_->setSelectionMode(QAbstractItemView::NoSelection);
+    grid_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    grid_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    grid_->setTextElideMode(Qt::ElideRight);
     grid_->setShowGrid(true);
     root->addWidget(grid_, 1);
 }
@@ -108,9 +302,10 @@ void PropertyInspectorWidget::resetGrid(const QString& title) {
 int PropertyInspectorWidget::appendRow(const QString& label, QWidget* editor) {
     const int row = grid_->rowCount();
     grid_->insertRow(row);
-    grid_->setRowHeight(row, 23);
+    grid_->setRowHeight(row, 24);
     auto* item = new QTableWidgetItem(label);
     item->setFlags(Qt::ItemIsEnabled);
+    item->setToolTip(label);
     grid_->setItem(row, 0, item);
     if (editor) {
         grid_->setCellWidget(row, 1, editor);
@@ -121,27 +316,24 @@ int PropertyInspectorWidget::appendRow(const QString& label, QWidget* editor) {
 void PropertyInspectorWidget::addSection(const QString& sectionTitle) {
     const int row = grid_->rowCount();
     grid_->insertRow(row);
-    grid_->setRowHeight(row, 22);
+    grid_->setRowHeight(row, 23);
     grid_->setSpan(row, 0, 1, 2);
-    auto* item = new QTableWidgetItem(sectionTitle);
-    item->setFlags(Qt::ItemIsEnabled);
-    QFont f = item->font();
-    f.setBold(true);
-    item->setFont(f);
-    item->setBackground(palette().color(QPalette::Window));
-    grid_->setItem(row, 0, item);
+    grid_->setCellWidget(row, 0, new PropertySectionBanner(sectionTitle, grid_));
 }
 
 void PropertyInspectorWidget::addReadOnly(const QString& label, const QString& value, const QColor& textColor) {
     const int row = appendRow(label, nullptr);
     auto* valItem = new QTableWidgetItem(value);
     valItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+    valItem->setToolTip(value);
     if (textColor.isValid()) valItem->setForeground(QBrush(textColor));
     grid_->setItem(row, 1, valItem);
 }
 
 void PropertyInspectorWidget::addText(const QString& label, const QString& value, std::function<void(const QString&)> onChanged) {
     auto* edit = new QLineEdit(value);
+    edit->setToolTip(value);
+    connect(edit, &QLineEdit::textChanged, edit, [edit](const QString& t) { edit->setToolTip(t); });
     connect(edit, &QLineEdit::editingFinished, this, [edit, value, onChanged]() {
         if (edit->text() != value) onChanged(edit->text());
     });
@@ -151,19 +343,28 @@ void PropertyInspectorWidget::addText(const QString& label, const QString& value
 void PropertyInspectorWidget::addBool(const QString& label, bool value, std::function<void(bool)> onChanged) {
     auto* host = new QWidget();
     auto* h = new QHBoxLayout(host);
-    h->setContentsMargins(5, 0, 4, 0);
-    auto* chk = new QCheckBox(host);
+    h->setContentsMargins(6, 0, 4, 0);
+    h->setSpacing(6);
+    auto* chk = new QCheckBox(value ? QStringLiteral("Enabled") : QStringLiteral("Disabled"), host);
     chk->setChecked(value);
+    chk->setCursor(Qt::PointingHandCursor);
     h->addWidget(chk);
     h->addStretch(1);
-    connect(chk, &QCheckBox::toggled, this, [onChanged](bool on) { onChanged(on); });
+    connect(chk, &QCheckBox::toggled, this, [chk, onChanged](bool on) {
+        chk->setText(on ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
+        onChanged(on);
+    });
     appendRow(label, host);
 }
 
 void PropertyInspectorWidget::addCombo(const QString& label, const QStringList& items, int currentIndex, std::function<void(int)> onChanged) {
     auto* cb = new QComboBox();
+    cb->setFocusPolicy(Qt::StrongFocus);
+    cb->installEventFilter(new NoWheelGuard(cb));
     cb->addItems(items);
     if (currentIndex >= 0 && currentIndex < items.size()) cb->setCurrentIndex(currentIndex);
+    cb->setToolTip(cb->currentText());
+    connect(cb, &QComboBox::currentTextChanged, cb, [cb](const QString& t) { cb->setToolTip(t); });
     connect(cb, &QComboBox::currentIndexChanged, this, [onChanged](int idx) { onChanged(idx); });
     appendRow(label, cb);
 }
@@ -171,27 +372,46 @@ void PropertyInspectorWidget::addCombo(const QString& label, const QStringList& 
 void PropertyInspectorWidget::addEditableCombo(const QString& label, const QStringList& items, const QString& currentText, std::function<void(const QString&)> onChanged) {
     auto* cb = new QComboBox();
     cb->setEditable(true);
+    cb->setFocusPolicy(Qt::StrongFocus);
+    cb->installEventFilter(new NoWheelGuard(cb));
     cb->addItems(items);
     cb->setCurrentText(currentText);
-    connect(cb, &QComboBox::currentTextChanged, this, [onChanged](const QString& t) { onChanged(t.trimmed()); });
+    cb->setToolTip(currentText);
+    connect(cb, &QComboBox::currentTextChanged, this, [cb, onChanged](const QString& t) {
+        cb->setToolTip(t);
+        onChanged(t.trimmed());
+    });
     appendRow(label, cb);
 }
 
 void PropertyInspectorWidget::addDouble(const QString& label, double value, double lo, double hi, int decimals, double step, const QString& suffix, std::function<void(double)> onChanged) {
-    auto* sp = new QDoubleSpinBox();
-    sp->setRange(lo, hi);
-    sp->setDecimals(decimals);
-    sp->setSingleStep(step);
-    if (!suffix.isEmpty()) sp->setSuffix(QStringLiteral(" ") + suffix);
-    sp->setValue(value);
-    connect(sp, &QDoubleSpinBox::editingFinished, this, [sp, value, onChanged]() {
-        if (std::abs(sp->value() - value) > 1e-12) onChanged(sp->value());
+    Q_UNUSED(step);
+    auto* edit = new PrecisionNumberEdit(value, lo, hi, qMax(5, decimals));
+    connect(edit, &QLineEdit::editingFinished, this, [edit, onChanged]() {
+        double v = 0.0;
+        if (edit->commitIfValid(v)) onChanged(v);
     });
-    appendRow(label, sp);
+    if (suffix.isEmpty()) {
+        appendRow(label, edit);
+        return;
+    }
+    auto* host = new QWidget();
+    auto* h = new QHBoxLayout(host);
+    h->setContentsMargins(0, 0, 5, 0);
+    h->setSpacing(4);
+    edit->setParent(host);
+    auto* unitLbl = new QLabel(suffix, host);
+    unitLbl->setObjectName(QStringLiteral("mutedLabel"));
+    unitLbl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    h->addWidget(edit, 1);
+    h->addWidget(unitLbl, 0);
+    appendRow(label, host);
 }
 
 void PropertyInspectorWidget::addInt(const QString& label, int value, int lo, int hi, const QString& suffix, std::function<void(int)> onChanged) {
     auto* sp = new QSpinBox();
+    sp->setFocusPolicy(Qt::StrongFocus);
+    sp->installEventFilter(new NoWheelGuard(sp));
     sp->setRange(lo, hi);
     if (!suffix.isEmpty()) sp->setSuffix(QStringLiteral(" ") + suffix);
     sp->setValue(value);
@@ -211,35 +431,49 @@ void PropertyInspectorWidget::addOptionalDouble(const QString& label,
                                                 std::function<void(std::optional<double>)> onChanged) {
     auto* host = new QWidget();
     auto* h = new QHBoxLayout(host);
-    h->setContentsMargins(4, 0, 2, 0);
-    h->setSpacing(4);
+    h->setContentsMargins(6, 0, 5, 0);
+    h->setSpacing(5);
     auto* chk = new QCheckBox(host);
     chk->setChecked(optVal.has_value());
-    auto* sp = new QDoubleSpinBox(host);
-    sp->setRange(lo, hi);
-    sp->setDecimals(decimals);
-    if (!suffix.isEmpty()) sp->setSuffix(QStringLiteral(" ") + suffix);
-    sp->setValue(optVal.value_or(defaultVal));
-    sp->setEnabled(optVal.has_value());
-    h->addWidget(chk);
-    h->addWidget(sp, 1);
-    connect(chk, &QCheckBox::toggled, this, [sp, onChanged](bool on) {
-        sp->setEnabled(on);
-        if (on) onChanged(sp->value());
+    chk->setCursor(Qt::PointingHandCursor);
+    auto* edit = new PrecisionNumberEdit(optVal.value_or(defaultVal), lo, hi, qMax(5, decimals), host);
+    edit->setEnabled(optVal.has_value());
+    h->addWidget(chk, 0);
+    h->addWidget(edit, 1);
+    if (!suffix.isEmpty()) {
+        auto* unitLbl = new QLabel(suffix, host);
+        unitLbl->setObjectName(QStringLiteral("mutedLabel"));
+        h->addWidget(unitLbl, 0);
+    }
+    connect(chk, &QCheckBox::toggled, this, [edit, onChanged](bool on) {
+        edit->setEnabled(on);
+        if (on) onChanged(edit->value());
         else onChanged(std::nullopt);
     });
-    connect(sp, &QDoubleSpinBox::editingFinished, this, [chk, sp, onChanged]() {
-        if (chk->isChecked()) onChanged(sp->value());
+    connect(edit, &QLineEdit::editingFinished, this, [chk, edit, onChanged]() {
+        double v = 0.0;
+        if (chk->isChecked() && edit->commitIfValid(v)) onChanged(v);
     });
     appendRow(label, host);
 }
 
 void PropertyInspectorWidget::addVec3(const QString& label, const std::array<double, 3>& value, int decimals, std::function<void(std::array<double, 3>)> onChanged) {
     auto* edit = new QLineEdit(formatVec3(value, decimals));
-    edit->setToolTip(QStringLiteral("Vector [x, y, z]"));
+    edit->setToolTip(QStringLiteral("3D Vector [x, y, z]"));
+    connect(edit, &QLineEdit::textChanged, edit, [edit](const QString& t) {
+        std::array<double, 3> tmp{};
+        const bool bad = !parseVec3Text(t, tmp);
+        if (edit->property("invalidInput").toBool() != bad) {
+            edit->setProperty("invalidInput", bad);
+            edit->style()->unpolish(edit);
+            edit->style()->polish(edit);
+        }
+        edit->setToolTip(t);
+    });
     connect(edit, &QLineEdit::editingFinished, this, [edit, value, decimals, onChanged]() {
         std::array<double, 3> parsed{};
         if (parseVec3Text(edit->text(), parsed)) {
+            edit->setText(formatVec3(parsed, decimals));
             if (parsed != value) onChanged(parsed);
         } else {
             edit->setText(formatVec3(value, decimals));
@@ -249,11 +483,22 @@ void PropertyInspectorWidget::addVec3(const QString& label, const std::array<dou
 }
 
 void PropertyInspectorWidget::addUint3(const QString& label, const std::array<std::uint32_t, 3>& value, int lo, int hi, std::function<void(std::array<std::uint32_t, 3>)> onChanged) {
-    const QString init = QStringLiteral("%1, %2, %3").arg(value[0]).arg(value[1]).arg(value[2]);
+    const QString init = QStringLiteral("[%1, %2, %3]").arg(value[0]).arg(value[1]).arg(value[2]);
     auto* edit = new QLineEdit(init);
+    edit->setToolTip(init);
+    connect(edit, &QLineEdit::textChanged, edit, [edit, lo, hi](const QString& t) {
+        std::array<std::uint32_t, 3> tmp{};
+        const bool bad = !parseUint3Text(t, lo, hi, tmp);
+        if (edit->property("invalidInput").toBool() != bad) {
+            edit->setProperty("invalidInput", bad);
+            edit->style()->unpolish(edit);
+            edit->style()->polish(edit);
+        }
+    });
     connect(edit, &QLineEdit::editingFinished, this, [edit, value, lo, hi, init, onChanged]() {
         std::array<std::uint32_t, 3> parsed{};
         if (parseUint3Text(edit->text(), lo, hi, parsed)) {
+            edit->setText(QStringLiteral("[%1, %2, %3]").arg(parsed[0]).arg(parsed[1]).arg(parsed[2]));
             if (parsed != value) onChanged(parsed);
         } else {
             edit->setText(init);
@@ -265,11 +510,14 @@ void PropertyInspectorWidget::addUint3(const QString& label, const std::array<st
 void PropertyInspectorWidget::addFile(const QString& label, const QString& path, const QString& filter, std::function<void(const QString&)> onChanged) {
     auto* host = new QWidget();
     auto* h = new QHBoxLayout(host);
-    h->setContentsMargins(0, 0, 2, 0);
-    h->setSpacing(2);
+    h->setContentsMargins(0, 1, 3, 1);
+    h->setSpacing(3);
     auto* edit = new QLineEdit(path, host);
+    edit->setToolTip(path);
     auto* btn = new QPushButton(QStringLiteral("..."), host);
+    btn->setObjectName(QStringLiteral("property_action_btn"));
     btn->setFixedSize(24, 19);
+    btn->setCursor(Qt::PointingHandCursor);
     h->addWidget(edit, 1);
     h->addWidget(btn);
     connect(edit, &QLineEdit::editingFinished, this, [edit, path, onChanged]() {
@@ -286,10 +534,12 @@ void PropertyInspectorWidget::addFile(const QString& label, const QString& path,
 }
 
 void PropertyInspectorWidget::addColor(const QString& label, const QColor& color, std::function<void(const QColor&)> onChanged) {
-    auto* btn = new QPushButton(color.name());
-    btn->setFixedHeight(20);
-    btn->setStyleSheet(QStringLiteral("QPushButton { background: %1; color: %2; border: 1px solid #808080; text-align: left; padding-left: 6px; }")
-                           .arg(color.name(), color.lightness() < 128 ? QStringLiteral("#ffffff") : QStringLiteral("#111111")));
+    auto* btn = new QPushButton(color.name(QColor::HexRgb));
+    btn->setObjectName(QStringLiteral("property_color_btn"));
+    btn->setIcon(makeCircularColorIcon(color));
+    btn->setIconSize(QSize(13, 13));
+    btn->setCursor(Qt::PointingHandCursor);
+    btn->setToolTip(QStringLiteral("Click to select color (%1)").arg(color.name(QColor::HexRgb)));
     connect(btn, &QPushButton::clicked, this, [this, color, onChanged]() {
         const QColor chosen = QColorDialog::getColor(color, this, QStringLiteral("Select Color"));
         if (chosen.isValid()) onChanged(chosen);
@@ -298,19 +548,30 @@ void PropertyInspectorWidget::addColor(const QString& label, const QColor& color
 }
 
 void PropertyInspectorWidget::addColorMap(const QString& label, const QString& currentMap, std::function<void(const QString&)> onChanged) {
-    auto* cb = new QComboBox();
-    cb->setItemDelegate(new ColorMapItemDelegate(cb));
+    auto* cb = new ColorMapComboBox();
+    cb->setFocusPolicy(Qt::StrongFocus);
+    cb->installEventFilter(new NoWheelGuard(cb));
     cb->addItems(ColorMapCatalog::instance().names());
     cb->setCurrentText(currentMap);
-    connect(cb, &QComboBox::currentTextChanged, this, [onChanged](const QString& cm) { onChanged(cm); });
+    cb->setToolTip(currentMap);
+    connect(cb, &QComboBox::currentTextChanged, this, [cb, onChanged](const QString& cm) {
+        cb->setToolTip(cm);
+        onChanged(cm);
+    });
     appendRow(label, cb);
 }
 
 void PropertyInspectorWidget::addAction(const QString& label, const QString& buttonText, std::function<void()> onClick) {
-    auto* btn = new QPushButton(buttonText);
-    btn->setFixedHeight(20);
+    auto* host = new QWidget();
+    auto* h = new QHBoxLayout(host);
+    h->setContentsMargins(4, 2, 4, 2);
+    h->setSpacing(0);
+    auto* btn = new QPushButton(buttonText, host);
+    btn->setObjectName(QStringLiteral("property_action_btn"));
+    btn->setCursor(Qt::PointingHandCursor);
+    h->addWidget(btn, 1);
     connect(btn, &QPushButton::clicked, this, [onClick]() { onClick(); });
-    appendRow(label, btn);
+    appendRow(label, host);
 }
 
 QStringList PropertyInspectorWidget::allFieldFunctionNames() const {
@@ -421,7 +682,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("continua.units")) {
         resetGrid(QStringLiteral("Reference Values & Units"));
-        addSection(QStringLiteral("[units]"));
+        addSection(QStringLiteral("Unit System & Reference Scales"));
         addCombo(QStringLiteral("Unit Mode"), {QStringLiteral("si"), QStringLiteral("lattice")}, si ? 0 : 1, [this, commit](int idx) {
             SimulationModel next = model_;
             next.deck.unit_mode = (idx == 0) ? coollbm::generic::UnitMode::SI : coollbm::generic::UnitMode::Lattice;
@@ -447,7 +708,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("continua.lattice")) {
         resetGrid(QStringLiteral("Lattice & Precision"));
-        addSection(QStringLiteral("[lattice]"));
+        addSection(QStringLiteral("Lattice Discretization"));
         addCombo(QStringLiteral("Momentum Velocity Set"), {QStringLiteral("D3Q19"), QStringLiteral("D3Q27")},
                  model_.deck.velocity_set == Momentum_Lattice::Q27 ? 1 : 0, [this, commit](int idx) {
                      SimulationModel next = model_;
@@ -475,7 +736,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("continua.domain") || nodeKey == QStringLiteral("continua.mesh_root") || nodeKey == QStringLiteral("continua.gpu_split")) {
         resetGrid(QStringLiteral("Mesh 1 - Domain & Decomposition"));
-        addSection(QStringLiteral("[domain]"));
+        addSection(QStringLiteral("Fluid Domain Sizing"));
         addCombo(QStringLiteral("Sizing Method"), {QStringLiteral("Physical Size + Cell Size (dx)"), QStringLiteral("Explicit Resolution (Nx, Ny, Nz)")},
                  model_.deck.has_size ? 0 : 1, [this, commit](int idx) {
                      SimulationModel next = model_;
@@ -516,7 +777,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("continua.nesting")) {
         resetGrid(QStringLiteral("Vertical Grid Nesting"));
-        addSection(QStringLiteral("[nesting]"));
+        addSection(QStringLiteral("Conservative Vertical Nesting"));
         addBool(QStringLiteral("Enabled"), model_.deck.nesting_enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.nesting_enabled = on; commit(next, QStringLiteral("Toggle Nesting"), true);
         });
@@ -540,7 +801,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("continua.physics") || nodeKey == QStringLiteral("continua.thermal")) {
         resetGrid(QStringLiteral("Fluid & Thermal Properties"));
-        addSection(QStringLiteral("[physics]"));
+        addSection(QStringLiteral("Fluid Properties"));
         addDouble(QStringLiteral("Kinematic Viscosity nu"), model_.deck.kinematic_viscosity, 1e-9, 100.0, 7, 1e-5, si ? QStringLiteral("m^2/s") : QStringLiteral("lu^2/ts"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.kinematic_viscosity = v; commit(next, QStringLiteral("Edit Viscosity"), false);
         });
@@ -571,7 +832,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("continua.sgs")) {
         resetGrid(QStringLiteral("Smagorinsky-Lilly LES"));
-        addSection(QStringLiteral("[physics.sgs]"));
+        addSection(QStringLiteral("Smagorinsky-Lilly LES"));
         addBool(QStringLiteral("Enabled"), model_.deck.sgs.enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.sgs.enabled = on; commit(next, QStringLiteral("Toggle SGS LES"), false);
         });
@@ -595,7 +856,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("continua.wall")) {
         resetGrid(QStringLiteral("Equilibrium Wall Model"));
-        addSection(QStringLiteral("[physics.wall_model]"));
+        addSection(QStringLiteral("Equilibrium Log-Law Wall Model"));
         addBool(QStringLiteral("Enabled"), model_.deck.wall_model.enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.wall_model.enabled = on; commit(next, QStringLiteral("Toggle Wall Model"), false);
         });
@@ -625,7 +886,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("continua.ibm")) {
         resetGrid(QStringLiteral("SurfaceIBM"));
-        addSection(QStringLiteral("[physics.surface_ibm]"));
+        addSection(QStringLiteral("SurfaceIBM Immersed Boundary"));
         addBool(QStringLiteral("Enabled"), model_.deck.surface_ibm.enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.surface_ibm.enabled = on; commit(next, QStringLiteral("Toggle SurfaceIBM"), true);
         });
@@ -671,7 +932,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("continua.initial")) {
         resetGrid(QStringLiteral("Initial Conditions"));
-        addSection(QStringLiteral("[initial]"));
+        addSection(QStringLiteral("Initial Conditions"));
         addVec3(QStringLiteral("Velocity (u, v, w)"), model_.deck.initial_velocity, 5, [this, commit](auto v) {
             SimulationModel next = model_; next.deck.initial_velocity = v; commit(next, QStringLiteral("Edit Initial Velocity"), false);
         });
@@ -833,7 +1094,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("bc.buffer")) {
         resetGrid(QStringLiteral("Buffer Nudging"));
-        addSection(QStringLiteral("[boundaries.buffer_nudging]"));
+        addSection(QStringLiteral("Buffer Nudging Zone"));
         addBool(QStringLiteral("Enabled"), model_.deck.buffer_nudging.enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.buffer_nudging.enabled = on; commit(next, QStringLiteral("Toggle Buffer Nudging"), false);
         });
@@ -858,7 +1119,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("bc.sponge")) {
         resetGrid(QStringLiteral("Top Sponge Layer"));
-        addSection(QStringLiteral("[boundaries.top_sponge]"));
+        addSection(QStringLiteral("Top Sponge Damping"));
         addBool(QStringLiteral("Enabled"), model_.deck.top_sponge.enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.top_sponge.enabled = on; commit(next, QStringLiteral("Toggle Top Sponge"), false);
         });
@@ -876,7 +1137,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("bc.vkinlet")) {
         resetGrid(QStringLiteral("Von Karman Synthetic Inlet"));
-        addSection(QStringLiteral("[boundaries.vk_inlet]"));
+        addSection(QStringLiteral("Von Karman Synthetic Inlet"));
         addBool(QStringLiteral("Enabled"), model_.deck.vk_inlet.enable, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.vk_inlet.enable = on; commit(next, QStringLiteral("Toggle VK Inlet"), false);
         });
@@ -933,7 +1194,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("solver.time") || nodeKey == QStringLiteral("solver.root") || nodeKey == QStringLiteral("stopping.root")) {
         resetGrid(QStringLiteral("Time Marching & Stopping Criteria"));
-        addSection(QStringLiteral("[time]"));
+        addSection(QStringLiteral("Time Marching & Stopping Criteria"));
         addCombo(QStringLiteral("Stopping Mode"), {QStringLiteral("Maximum Steps"), QStringLiteral("Maximum Physical Time")},
                  model_.deck.has_steps ? 0 : 1, [this, commit](int idx) {
                      SimulationModel next = model_;
@@ -956,7 +1217,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("solver.stats")) {
         resetGrid(QStringLiteral("Field Mean & Turbulence Statistics"));
-        addSection(QStringLiteral("[statistics]"));
+        addSection(QStringLiteral("Field Mean & Turbulence Statistics"));
         addBool(QStringLiteral("Enabled"), model_.deck.statistics_enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.statistics_enabled = on; commit(next, QStringLiteral("Toggle Statistics"), false);
         });
@@ -984,7 +1245,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("solver.particles")) {
         resetGrid(QStringLiteral("Lagrangian Particle Advection"));
-        addSection(QStringLiteral("[particles]"));
+        addSection(QStringLiteral("Lagrangian Particle Tracking"));
         addBool(QStringLiteral("Enabled"), model_.deck.particles.enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.particles.enabled = on; commit(next, QStringLiteral("Toggle Particles"), false);
         });
@@ -1034,7 +1295,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("solver.output")) {
         resetGrid(QStringLiteral("Auto-Save & Export"));
-        addSection(QStringLiteral("[output]"));
+        addSection(QStringLiteral("Auto-Save & Result Export"));
         addText(QStringLiteral("Directory"), QString::fromStdString(model_.deck.output_dir), [this, commit](const QString& v) {
             SimulationModel next = model_; next.deck.output_dir = v.trimmed().toStdString(); commit(next, QStringLiteral("Edit Output Dir"), false);
         });

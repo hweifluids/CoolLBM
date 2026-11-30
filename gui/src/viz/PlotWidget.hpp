@@ -8,6 +8,8 @@
 #include <QVector>
 #include <QWidget>
 
+class QToolButton;
+
 namespace coollbm::gui {
 
 struct PlotSeries {
@@ -43,6 +45,7 @@ public:
 
 protected:
     void paintEvent(QPaintEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
@@ -55,6 +58,9 @@ private:
     void computeAutoBounds(double& xMin, double& xMax, double& yMin, double& yMax) const;
     void renderToPainter(QPainter& painter, const QRect& bounds) const;
     QColor nextPaletteColor(int idx) const;
+    void positionMicroBar();
+    void refreshMicroBarIcons();
+    void showPlotContextMenu(const QPoint& globalPos);
 
     QString title_;
     QString xLabel_;
@@ -62,6 +68,13 @@ private:
     bool logY_ = false;
     ThemeMode themeMode_ = ThemeMode::Siemens;
     QVector<PlotSeries> series_;
+    mutable QVector<QRectF> legendItemRects_;
+
+    QWidget* microBar_ = nullptr;
+    QToolButton* btnReset_ = nullptr;
+    QToolButton* btnLog_ = nullptr;
+    QToolButton* btnPng_ = nullptr;
+    QToolButton* btnCsv_ = nullptr;
 
     bool manualZoom_ = false;
     double viewXMin_ = 0.0;
