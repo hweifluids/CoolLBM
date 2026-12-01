@@ -1,15 +1,26 @@
 #include "halo_exchanger.hpp"
 #include "subdomain.hpp"
 
+#include <cstring>
+
 namespace coollbm::solver {
 namespace {
+
+bool cuda_aware_mpi_requested() {
+	const char* const value = std::getenv("COOLLBM_CUDA_AWARE_MPI");
+	if(value==nullptr) return false;
+	for(const char* on : {"1", "on", "ON", "true", "TRUE"})
+		if(std::strcmp(value, on)==0) return true;
+	return false;
+}
 
 unsigned slot_of(const HaloField field) {
 	switch(field) {
 	case HaloField::macros: return 0u;
 	case HaloField::flags: return 1u;
-	case HaloField::temperature: return 2u;
-	default: return 3u;
+	case HaloField::velocity: return 2u;
+	case HaloField::temperature: return 3u;
+	default: return 4u;
 	}
 }
 
@@ -17,6 +28,7 @@ const char* kernel_suffix(const HaloField field, const bool temperature_enabled)
 	switch(field) {
 	case HaloField::macros: return "rho_u_flags";
 	case HaloField::flags: return "flags";
+	case HaloField::velocity: return "u";
 	case HaloField::temperature: return "T";
 	default: return temperature_enabled ? "fi_gi" : "fi";
 	}
@@ -28,6 +40,7 @@ uint halo_cell_bytes(const HaloField field, const FeatureSet& f) {
 	switch(field) {
 	case HaloField::macros: return 17u; // rho, three velocity components, flags
 	case HaloField::flags: return 1u;
+	case HaloField::velocity: return 12u; // three velocity components
 	case HaloField::temperature: return f.temperature_enabled ? 4u : 0u;
 	default: return (f.face_ddfs+(f.temperature_enabled ? f.temperature_face_ddfs : 0u))*f.ddf_bytes;
 	}
@@ -60,6 +73,7 @@ HaloPort::HaloPort(const gpu::Device& device, FieldSet& fields, const index_t fa
 	};
 	connect(HaloField::macros, fields.density, fields.velocity, fields.flags);
 	connect(HaloField::flags, fields.flags);
+	connect(HaloField::velocity, fields.velocity);
 	if(temperature_enabled) {
 		connect(HaloField::temperature, fields.temperature);
 		connect(HaloField::populations, fields.ddf, fields.thermal_ddf);
@@ -78,7 +92,11 @@ void HaloPort::unpack(const HaloField field, const uint axis, const ulong t, con
 
 HaloExchanger::HaloExchanger(const Decomposition& grid, std::vector<Subdomain*> locals, const bool distributed,
 	const unsigned owned, const FeatureSet& features)
-	: grid_(grid), locals_(std::move(locals)), distributed_(distributed), owned_(owned), features_(features) {}
+	: grid_(grid), locals_(std::move(locals)), distributed_(distributed), owned_(owned), features_(features),
+	  cuda_aware_mpi_(distributed && cuda_aware_mpi_requested()) {
+	if(cuda_aware_mpi_ && coollbm::mpi_is_root())
+		log_info("MPI halo exchanges use CUDA-aware device pointers (COOLLBM_CUDA_AWARE_MPI=1).");
+}
 
 void HaloExchanger::exchange(const HaloField field) {
 	if(field==HaloField::temperature && !features_.temperature_enabled) return;
@@ -90,7 +108,22 @@ void HaloExchanger::exchange(const HaloField field) {
 	}
 }
 
+void HaloExchanger::flush_peer_copies() {
+	if(!peer_copies_pending_) return;
+	for(uint id=0u; id<(uint)locals_.size(); ++id) {
+		const uint upper = grid_.upper_neighbour(id, last_peer_axis_);
+		const uint lower = grid_.lower_neighbour(id, last_peer_axis_);
+		locals_[id]->device().wait_for_peer_copies(locals_[upper]->device());
+		if(lower!=upper) locals_[id]->device().wait_for_peer_copies(locals_[lower]->device());
+	}
+	peer_copies_pending_ = false;
+}
+
 void HaloExchanger::exchange_devices(const HaloField field, const uint axis, const uint cell_bytes) {
+	// Wait for any previous axis/step's peer copies to finish reading our
+	// outbound buffers right before pack overwrites them, allowing stream_collide
+	// to overlap with slow peer copies.
+	flush_peer_copies();
 	// Pack every face, then copy all of them, then unpack: the copy streams of
 	// all GPUs run while every compute stream waits only for its own inputs.
 	for(Subdomain* s : locals_) {
@@ -108,12 +141,8 @@ void HaloExchanger::exchange_devices(const HaloField field, const uint axis, con
 	for(Subdomain* s : locals_) s->device().halo_copies_end();
 	for(Subdomain* s : locals_) s->halo().unpack(field, axis, s->time(), s->placement().face_cells(axis));
 	for(Subdomain* s : locals_) s->device().halo_buffers_consumed();
-	for(uint id=0u; id<(uint)locals_.size(); ++id) {
-		// The send buffers of this GPU may still be read by its neighbours.
-		const uint upper = grid_.upper_neighbour(id, axis), lower = grid_.lower_neighbour(id, axis);
-		locals_[id]->device().wait_for_peer_copies(locals_[upper]->device());
-		if(lower!=upper) locals_[id]->device().wait_for_peer_copies(locals_[lower]->device());
-	}
+	peer_copies_pending_ = true;
+	last_peer_axis_ = axis;
 }
 
 void HaloExchanger::exchange_ranks(const HaloField field, const uint axis, const uint cell_bytes) {
@@ -122,15 +151,27 @@ void HaloExchanger::exchange_ranks(const HaloField field, const uint axis, const
 	const index_t face = self.placement().face_cells(axis);
 	const index_t bytes = face*cell_bytes;
 	port.pack(field, axis, self.time(), face);
-	port.to_upper.download_async(0u, bytes);
-	port.to_lower.download_async(0u, bytes);
-	self.synchronize();
 	const int tag = 100+(int)field*8+(int)axis*2;
-	coollbm::mpi_exchange_halo_pair_bytes(port.to_upper.data(), port.to_lower.data(), (std::uint64_t)bytes,
-		(int)grid_.upper_neighbour(owned_, axis), (int)grid_.lower_neighbour(owned_, axis),
-		port.from_upper.data(), port.from_lower.data(), tag, tag+1);
-	port.from_upper.upload_async(0u, bytes);
-	port.from_lower.upload_async(0u, bytes);
+	if(cuda_aware_mpi_) {
+		self.synchronize();
+		coollbm::mpi_exchange_halo_pair_bytes(
+			reinterpret_cast<const void*>(port.to_upper.address()),
+			reinterpret_cast<const void*>(port.to_lower.address()),
+			(std::uint64_t)bytes,
+			(int)grid_.upper_neighbour(owned_, axis), (int)grid_.lower_neighbour(owned_, axis),
+			reinterpret_cast<void*>(port.from_upper.address()),
+			reinterpret_cast<void*>(port.from_lower.address()),
+			tag, tag+1);
+	} else {
+		port.to_upper.download_async(0u, bytes);
+		port.to_lower.download_async(0u, bytes);
+		self.synchronize();
+		coollbm::mpi_exchange_halo_pair_bytes(port.to_upper.data(), port.to_lower.data(), (std::uint64_t)bytes,
+			(int)grid_.upper_neighbour(owned_, axis), (int)grid_.lower_neighbour(owned_, axis),
+			port.from_upper.data(), port.from_lower.data(), tag, tag+1);
+		port.from_upper.upload_async(0u, bytes);
+		port.from_lower.upload_async(0u, bytes);
+	}
 	port.unpack(field, axis, self.time(), face);
 }
 

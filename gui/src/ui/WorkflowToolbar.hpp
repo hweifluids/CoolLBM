@@ -7,6 +7,8 @@
 #include <QToolButton>
 #include <QWidget>
 
+#include <cstdint>
+
 namespace coollbm::gui {
 
 // Single-row StreamCenter+-style industrial workflow bar with 3-dot separators
@@ -19,11 +21,13 @@ public:
 
     void applyTheme(ThemeMode mode);
     void setSolverRunning(bool running, bool paused);
+    void setCheckpointInfo(bool hasCheckpoint, std::uint64_t step);
     void setUndoRedoState(bool canUndo, bool canRedo);
     void setFrameList(const QStringList& labels, int currentIndex);
     void setAnimationPlaying(bool playing);
     void setLeftPanelCollapsed(bool collapsed);
     void setConsoleVisible(bool visible);
+    void setViewToggleState(bool parallelProjection, bool orientationAxes, bool coordinateGrid);
 
 signals:
     void newProjectRequested();
@@ -35,8 +39,11 @@ signals:
     void validateRequested();
     void runRequested();
     void pauseResumeRequested();
+    void pullFieldRequested();
     void snapshotRequested();
     void stopRequested();
+    void restartFromZeroRequested();
+    void clearSolutionRequested();
 
     void firstFrameRequested();
     void prevFrameRequested();
@@ -49,6 +56,9 @@ signals:
     void exportAnimationRequested();
     void cameraViewRequested(const QString& viewKey);
     void resetCameraRequested();
+    void parallelProjectionToggled(bool enabled);
+    void orientationAxesToggled(bool enabled);
+    void coordinateGridToggled(bool enabled);
     void newSceneRequested(const QString& kind); // "Geometry", "Scalar", "Vector", "Empty"
     void toggleLeftPaneRequested();
     void toggleConsoleRequested();
@@ -67,6 +77,8 @@ private:
     QToolButton* btnPause_ = nullptr;
     QToolButton* btnSnapshot_ = nullptr;
     QToolButton* btnStop_ = nullptr;
+    QToolButton* btnRestart_ = nullptr;
+    QToolButton* btnClear_ = nullptr;
 
     QToolButton* btnFirst_ = nullptr;
     QToolButton* btnPrev_ = nullptr;
@@ -79,11 +91,17 @@ private:
     QToolButton* btnVideo_ = nullptr;
     QToolButton* btnCamera_ = nullptr;
     QToolButton* btnNewScene_ = nullptr;
+    QAction* actParallelProj_ = nullptr;
+    QAction* actOrientAxes_ = nullptr;
+    QAction* actCoordGrid_ = nullptr;
 
     QToolButton* btnToggleLeft_ = nullptr;
     QToolButton* btnToggleConsole_ = nullptr;
 
     bool paused_ = false;
+    bool running_ = false;
+    bool hasCheckpoint_ = false;
+    std::uint64_t checkpointStep_ = 0u;
     bool playing_ = false;
     ThemeMode themeMode_ = ThemeMode::Siemens;
 };

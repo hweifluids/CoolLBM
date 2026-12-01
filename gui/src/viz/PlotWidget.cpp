@@ -1,19 +1,17 @@
 #include "PlotWidget.hpp"
 
-#include "app/VectorIcons.hpp"
-
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFont>
-#include <QHBoxLayout>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
-#include <QResizeEvent>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QTextStream>
-#include <QToolButton>
 #include <QWheelEvent>
 #include <QtMath>
 
@@ -81,71 +79,182 @@ PlotWidget::PlotWidget(const QString& title,
     connect(this, &QWidget::customContextMenuRequested, this, [this](const QPoint& pt) {
         showPlotContextMenu(mapToGlobal(pt));
     });
+}
 
-    microBar_ = new QWidget(this);
-    auto* lay = new QHBoxLayout(microBar_);
-    lay->setContentsMargins(0, 0, 0, 0);
-    lay->setSpacing(3);
-    auto mk = [&](const QString& tip, bool checkable) {
-        auto* b = new QToolButton(microBar_);
-        b->setObjectName(QStringLiteral("viewport_micro_btn"));
-        b->setFixedSize(22, 22);
-        b->setIconSize(QSize(13, 13));
-        b->setToolTip(tip);
-        b->setCheckable(checkable);
-        b->setCursor(Qt::PointingHandCursor);
-        lay->addWidget(b);
-        return b;
+void PlotWidget::promptExportPng() {
+    const QString p = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Export Plot Image"), title_ + QStringLiteral(".png"), QStringLiteral("PNG Image (*.png)"));
+    if (!p.isEmpty()) exportPng(p);
+}
+
+void PlotWidget::promptExportCsv() {
+    const QString p = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Export Plot Data"), title_ + QStringLiteral(".csv"), QStringLiteral("CSV Data (*.csv)"));
+    if (!p.isEmpty()) exportCsv(p);
+}
+
+bool PlotWidget::overlayReferenceCsv(const QString& filePath, QString* errorOut) {
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot open CSV file: %1").arg(filePath);
+        return false;
+    }
+    const QString baseName = QFileInfo(filePath).completeBaseName();
+    QTextStream in(&file);
+    QStringList headers;
+    QVector<PlotSeries> added;
+    bool parsedFirst = false;
+    bool tidyFormat = false; // series,x,y (exported by PlotWidget::exportCsv)
+    static const QRegularExpression kWsSplit(QStringLiteral("\\s+"));
+
+    auto splitRow = [&](const QString& line) -> QStringList {
+        if (line.contains(',')) return line.split(',', Qt::KeepEmptyParts);
+        if (line.contains(';')) return line.split(';', Qt::KeepEmptyParts);
+        if (line.contains('\t')) return line.split('\t', Qt::KeepEmptyParts);
+        return line.split(kWsSplit, Qt::SkipEmptyParts);
     };
-    btnReset_ = mk(QStringLiteral("Reset Plot Zoom (Double-Click)"), false);
-    btnLog_ = mk(QStringLiteral("Toggle Logarithmic Y-Axis"), true);
-    btnPng_ = mk(QStringLiteral("Export Plot Image (PNG)..."), false);
-    btnCsv_ = mk(QStringLiteral("Export Plot Data (CSV)..."), false);
-    refreshMicroBarIcons();
-    positionMicroBar();
 
-    connect(btnReset_, &QToolButton::clicked, this, &PlotWidget::resetZoom);
-    connect(btnLog_, &QToolButton::toggled, this, &PlotWidget::setLogScaleY);
-    connect(btnPng_, &QToolButton::clicked, this, [this]() {
-        const QString p = QFileDialog::getSaveFileName(this, QStringLiteral("Export Plot PNG"), title_ + QStringLiteral(".png"), QStringLiteral("PNG (*.png)"));
-        if (!p.isEmpty()) exportPng(p);
-    });
-    connect(btnCsv_, &QToolButton::clicked, this, [this]() {
-        const QString p = QFileDialog::getSaveFileName(this, QStringLiteral("Export Plot CSV"), title_ + QStringLiteral(".csv"), QStringLiteral("CSV (*.csv)"));
-        if (!p.isEmpty()) exportCsv(p);
-    });
+    while (!in.atEnd()) {
+        const QString line = in.readLine().trimmed();
+        if (line.isEmpty() || line.startsWith('#')) continue;
+        const QStringList cols = splitRow(line);
+        if (cols.size() < 2) continue;
+
+        bool ok0 = false, ok1 = false, ok2 = false;
+        const double xVal0 = cols[0].trimmed().toDouble(&ok0);
+        const double yVal1 = cols[1].trimmed().toDouble(&ok1);
+        const double yVal2 = (cols.size() >= 3) ? cols[2].trimmed().toDouble(&ok2) : 0.0;
+        if (!parsedFirst && (!ok0 || !ok1)) {
+            if (!ok0 && cols.size() >= 3 && ok1 && ok2) {
+                tidyFormat = true;
+            } else {
+                headers = cols;
+                if (cols.size() >= 3 &&
+                    cols[0].trimmed().compare(QStringLiteral("series"), Qt::CaseInsensitive) == 0) {
+                    tidyFormat = true;
+                }
+                parsedFirst = true;
+                continue;
+            }
+        }
+        parsedFirst = true;
+
+        if (tidyFormat) {
+            if (cols.size() < 3 || !ok1 || !ok2 || !std::isfinite(yVal1) || !std::isfinite(yVal2)) continue;
+            QString sName = cols[0].trimmed();
+            if (sName.startsWith('"') && sName.endsWith('"') && sName.size() >= 2) {
+                sName = sName.mid(1, sName.size() - 2).replace(QStringLiteral("\"\""), QStringLiteral("\""));
+            }
+            const QString fullName = QStringLiteral("Ref: %1 (%2)").arg(baseName, sName.isEmpty() ? QStringLiteral("Series") : sName);
+            int idx = -1;
+            for (int i = 0; i < added.size(); ++i) {
+                if (added[i].name == fullName) { idx = i; break; }
+            }
+            if (idx < 0) {
+                PlotSeries s;
+                s.name = fullName;
+                s.color = nextPaletteColor(series_.size() + added.size());
+                s.isReference = true;
+                s.lineWidth = 1.8;
+                idx = added.size();
+                added.append(s);
+            }
+            added[idx].points.append(QPointF(yVal1, yVal2));
+            continue;
+        }
+
+        if (!ok0 || !std::isfinite(xVal0)) continue;
+        const int nSeries = cols.size() - 1;
+        if (added.isEmpty()) {
+            for (int c = 0; c < nSeries; ++c) {
+                PlotSeries s;
+                const QString colTitle = (c + 1 < headers.size() && !headers[c + 1].trimmed().isEmpty())
+                    ? headers[c + 1].trimmed()
+                    : QStringLiteral("Col %1").arg(c + 2);
+                s.name = QStringLiteral("Ref: %1 (%2)").arg(baseName, colTitle);
+                s.color = nextPaletteColor(series_.size() + c);
+                s.isReference = true;
+                s.lineWidth = 1.8;
+                added.append(s);
+            }
+        }
+        for (int c = 0; c < qMin(nSeries, added.size()); ++c) {
+            bool okY = false;
+            const double yv = cols[c + 1].trimmed().toDouble(&okY);
+            if (okY && std::isfinite(yv)) {
+                added[c].points.append(QPointF(xVal0, yv));
+            }
+        }
+    }
+
+    int countAdded = 0;
+    for (const auto& s : added) {
+        if (!s.points.isEmpty()) {
+            series_.append(s);
+            ++countAdded;
+        }
+    }
+    if (countAdded == 0) {
+        if (errorOut) *errorOut = QStringLiteral("No numeric (x, y) pairs found in CSV file.");
+        return false;
+    }
+    manualZoom_ = false;
+    update();
+    return true;
 }
 
-void PlotWidget::resizeEvent(QResizeEvent* event) {
-    QWidget::resizeEvent(event);
-    positionMicroBar();
+void PlotWidget::clearReferenceOverlays() {
+    QVector<PlotSeries> kept;
+    for (const auto& s : series_) {
+        if (!s.isReference) kept.append(s);
+    }
+    series_ = kept;
+    manualZoom_ = false;
+    update();
 }
 
-void PlotWidget::positionMicroBar() {
-    if (!microBar_) return;
-    microBar_->adjustSize();
-    microBar_->move(qMax(6, width() - microBar_->width() - 12), 7);
-    microBar_->raise();
-}
-
-void PlotWidget::refreshMicroBarIcons() {
-    const ThemeSpec s = ThemeManager::spec(themeMode_);
-    if (btnReset_) btnReset_->setIcon(VectorIcons::icon(GlyphId::Scene, s.buttonText, s.highlight, 13));
-    if (btnLog_) btnLog_->setIcon(VectorIcons::icon(GlyphId::Plot, s.buttonText, s.highlight, 13));
-    if (btnPng_) btnPng_->setIcon(VectorIcons::icon(GlyphId::Screenshot, s.buttonText, s.highlight, 13));
-    if (btnCsv_) btnCsv_->setIcon(VectorIcons::icon(GlyphId::Spreadsheet, s.buttonText, s.highlight, 13));
+void PlotWidget::promptOverlayReferenceCsv() {
+    const QString p = QFileDialog::getOpenFileName(
+        this,
+        QStringLiteral("Overlay Reference / Experimental CSV"),
+        QString(),
+        QStringLiteral("CSV / Tabular Data (*.csv *.tsv *.txt);;All Files (*.*)"));
+    if (p.isEmpty()) return;
+    QString err;
+    if (!overlayReferenceCsv(p, &err)) {
+        QMessageBox::warning(this, QStringLiteral("Reference CSV Overlay"), err);
+    }
 }
 
 void PlotWidget::showPlotContextMenu(const QPoint& globalPos) {
     QMenu m(this);
-    m.addAction(QStringLiteral("Reset Zoom"), this, &PlotWidget::resetZoom);
+    QString menuHeader = title_.isEmpty() ? QStringLiteral("Plot") : title_;
+    menuHeader.replace(QLatin1Char('&'), QStringLiteral("&&"));
+    if (auto* hdr = m.addAction(menuHeader)) {
+        QFont bf = m.font();
+        bf.setBold(true);
+        hdr->setFont(bf);
+        hdr->setEnabled(false);
+    }
+    m.addSeparator();
+    m.addAction(QStringLiteral("Reset View"), this, &PlotWidget::resetZoom);
     auto* actLog = m.addAction(QStringLiteral("Logarithmic Y-Axis"));
     actLog->setCheckable(true);
     actLog->setChecked(logY_);
     connect(actLog, &QAction::toggled, this, &PlotWidget::setLogScaleY);
     m.addSeparator();
-    m.addAction(QStringLiteral("Export PNG Image..."), btnPng_, &QToolButton::click);
-    m.addAction(QStringLiteral("Export CSV Data..."), btnCsv_, &QToolButton::click);
+    m.addAction(QStringLiteral("Overlay Reference CSV..."), this, &PlotWidget::promptOverlayReferenceCsv);
+    bool hasRef = false;
+    for (const auto& s : series_) {
+        if (s.isReference) { hasRef = true; break; }
+    }
+    if (hasRef) {
+        m.addAction(QStringLiteral("Clear Reference Overlays"), this, &PlotWidget::clearReferenceOverlays);
+    }
+    m.addAction(QStringLiteral("Spectral Analysis (FFT / Strouhal)..."), this, &PlotWidget::spectralAnalysisRequested);
+    m.addSeparator();
+    m.addAction(QStringLiteral("Export Image (PNG)..."), this, &PlotWidget::promptExportPng);
+    m.addAction(QStringLiteral("Export Data (CSV)..."), this, &PlotWidget::promptExportCsv);
     m.exec(globalPos);
 }
 
@@ -163,35 +272,44 @@ void PlotWidget::setAxisLabels(const QString& xLabel, const QString& yLabel) {
 void PlotWidget::setLogScaleY(bool enabled) {
     if (logY_ == enabled) return;
     logY_ = enabled;
-    if (btnLog_ && btnLog_->isChecked() != enabled) {
-        QSignalBlocker b(btnLog_);
-        btnLog_->setChecked(enabled);
-    }
     manualZoom_ = false;
     update();
 }
 
 void PlotWidget::applyTheme(ThemeMode mode) {
     themeMode_ = mode;
-    refreshMicroBarIcons();
     update();
 }
 
-void PlotWidget::clearSeries() {
-    series_.clear();
+void PlotWidget::clearSeries(bool keepReferences) {
+    if (keepReferences) {
+        QVector<PlotSeries> refs;
+        for (const auto& s : series_) {
+            if (s.isReference) refs.append(s);
+        }
+        series_ = refs;
+    } else {
+        series_.clear();
+    }
     manualZoom_ = false;
     update();
 }
 
 void PlotWidget::setSeries(const QVector<PlotSeries>& series) {
+    QVector<PlotSeries> refs;
+    for (const auto& s : series_) {
+        if (s.isReference) refs.append(s);
+    }
     series_ = series;
     for (int i = 0; i < series_.size(); ++i) {
         if (!series_[i].color.isValid()) {
             series_[i].color = nextPaletteColor(i);
         }
     }
-    if (!manualZoom_) update();
-    else update();
+    for (const auto& r : refs) {
+        series_.append(r);
+    }
+    update();
 }
 
 QColor PlotWidget::nextPaletteColor(int idx) const {
@@ -247,7 +365,10 @@ void PlotWidget::computeAutoBounds(double& xMin, double& xMax, double& yMin, dou
     for (const auto& s : series_) {
         if (!s.visible) continue;
         for (const QPointF& pt : s.points) {
-            const double yVal = logY_ ? (pt.y() > 1.0e-15 ? std::log10(pt.y()) : -15.0) : pt.y();
+            if (!std::isfinite(pt.x()) || !std::isfinite(pt.y())) continue;
+            if (logY_ && pt.y() <= 0.0) continue;
+            const double yVal = logY_ ? std::log10(pt.y()) : pt.y();
+            if (!std::isfinite(yVal)) continue;
             xMin = qMin(xMin, pt.x());
             xMax = qMax(xMax, pt.x());
             yMin = qMin(yMin, yVal);
@@ -297,11 +418,12 @@ void PlotWidget::renderToPainter(QPainter& p, const QRect& bounds) const {
         computeAutoBounds(xMin, xMax, yMin, yMax);
     }
 
+    const double logFloor = yMin - 2.0;
     auto mapX = [&](double x) -> double {
         return area.left() + (x - xMin) / qMax(1.0e-12, xMax - xMin) * area.width();
     };
     auto mapY = [&](double yRaw) -> double {
-        const double y = logY_ ? (yRaw > 1.0e-15 ? std::log10(yRaw) : -15.0) : yRaw;
+        const double y = logY_ ? (yRaw > 0.0 ? std::log10(yRaw) : logFloor) : yRaw;
         return area.bottom() - (y - yMin) / qMax(1.0e-12, yMax - yMin) * area.height();
     };
 
@@ -310,15 +432,20 @@ void PlotWidget::renderToPainter(QPainter& p, const QRect& bounds) const {
     QColor gridCol = spec.inputBorder;
     gridCol.setAlpha(110);
 
-    QFont tickFont(QStringLiteral("Segoe UI"), 8);
-    QFont labelFont(QStringLiteral("Segoe UI"), 9, QFont::DemiBold);
-    QFont titleFont(QStringLiteral("Segoe UI"), 10, QFont::DemiBold);
+    QFont tickFont(QStringLiteral("Segoe UI"));
+    tickFont.setPixelSize(11);
+    QFont labelFont(QStringLiteral("Segoe UI"));
+    labelFont.setPixelSize(12);
+    labelFont.setWeight(QFont::DemiBold);
+    QFont titleFont(QStringLiteral("Segoe UI"));
+    titleFont.setPixelSize(13);
+    titleFont.setWeight(QFont::DemiBold);
 
-    // Title
+    // Centered plot title matching STAR-CCM+ 2602 XY Plot layout
     p.setFont(titleFont);
     p.setPen(spec.text);
-    const QString fullTitle = logY_ ? (title_ + QStringLiteral("  (Log10 Y)")) : title_;
-    p.drawText(QRectF(area.left(), bounds.top() + 8.0, area.width() - 108.0, 24.0), Qt::AlignLeft | Qt::AlignVCenter, fullTitle);
+    const QString fullTitle = logY_ ? (title_ + QStringLiteral(" (Logarithmic)")) : title_;
+    p.drawText(QRectF(area.left(), bounds.top() + 8.0, area.width(), 24.0), Qt::AlignCenter, fullTitle);
 
     // X ticks & vertical gridlines
     p.setFont(tickFont);
@@ -334,8 +461,11 @@ void PlotWidget::renderToPainter(QPainter& p, const QRect& bounds) const {
         p.drawText(QRectF(px - 36.0, area.bottom() + 6.0, 72.0, 16.0), Qt::AlignCenter, formatTick(x, false));
     }
 
-    // Y ticks & horizontal gridlines (with subtle log10 minor ticks when logarithmic)
-    const double dyTick = logY_ ? qMax(1.0, std::ceil((yMax - yMin) / 6.0)) : niceStep(yMax - yMin, 6);
+    // Y ticks & horizontal gridlines (with subtle log10 minor ticks or sub-decade labels when zoomed)
+    const bool logSubDecade = logY_ && ((yMax - yMin) < 1.2);
+    const double dyTick = logY_
+        ? (logSubDecade ? niceStep(yMax - yMin, 5) : qMax(1.0, std::ceil((yMax - yMin) / 6.0)))
+        : niceStep(yMax - yMin, 6);
     const double yStart = std::ceil(yMin / dyTick) * dyTick;
     for (double y = yStart; y <= yMax + dyTick * 0.001; y += dyTick) {
         const double py = area.bottom() - (y - yMin) / qMax(1.0e-12, yMax - yMin) * area.height();
@@ -344,8 +474,11 @@ void PlotWidget::renderToPainter(QPainter& p, const QRect& bounds) const {
         p.drawLine(QPointF(area.left(), py), QPointF(area.right(), py));
         p.setPen(spec.text);
         p.drawLine(QPointF(area.left() - 4.0, py), QPointF(area.left(), py));
-        p.drawText(QRectF(bounds.left() + 4.0, py - 8.0, 62.0, 16.0), Qt::AlignRight | Qt::AlignVCenter, formatTick(y, logY_));
-        if (logY_ && dyTick <= 1.01) {
+        const QString tickLabel = logSubDecade
+            ? formatTick(std::pow(10.0, y), false)
+            : formatTick(y, logY_);
+        p.drawText(QRectF(bounds.left() + 4.0, py - 8.0, 62.0, 16.0), Qt::AlignRight | Qt::AlignVCenter, tickLabel);
+        if (logY_ && !logSubDecade && dyTick <= 1.01) {
             for (int m = 2; m <= 9; ++m) {
                 const double ym = y + std::log10(static_cast<double>(m));
                 if (ym > yMax) break;
@@ -388,31 +521,45 @@ void PlotWidget::renderToPainter(QPainter& p, const QRect& bounds) const {
                 path.lineTo(mapped);
             }
         }
-        p.setPen(QPen(s.color, s.lineWidth, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(s.color, s.lineWidth, s.isReference ? Qt::DashLine : Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.drawPath(path);
-        if (s.points.size() <= 80) {
+        if (s.isReference) {
+            p.setBrush(spec.base);
+            p.setPen(QPen(s.color, 1.5));
+            const int step = qMax(1, s.points.size() / 60);
+            for (int pi = 0; pi < s.points.size(); pi += step) {
+                p.drawEllipse(QPointF(mapX(s.points[pi].x()), mapY(s.points[pi].y())), 3.2, 3.2);
+            }
+            p.setBrush(Qt::NoBrush);
+        } else if (s.points.size() <= 80) {
             p.setBrush(s.color);
             for (const QPointF& pt : s.points) {
                 p.drawEllipse(QPointF(mapX(pt.x()), mapY(pt.y())), 2.5, 2.5);
             }
+            p.setBrush(Qt::NoBrush);
         }
     }
     p.restore();
 
     if (!hasAnyPoint) {
-        p.setFont(QFont(QStringLiteral("Segoe UI"), 10));
+        QFont emptyFont(QStringLiteral("Segoe UI"));
+        emptyFont.setPixelSize(12);
+        p.setFont(emptyFont);
         p.setPen(spec.emptyState);
-        p.drawText(area, Qt::AlignCenter, QStringLiteral("Waiting for telemetry or probe data..."));
+        p.drawText(area, Qt::AlignCenter, QStringLiteral("No monitor data available yet."));
     }
 
     // Interactive Legend (top-right inside plot; click any item to toggle curve visibility)
-    legendItemRects_.clear();
+    const bool updateInteractiveHitRects = (bounds == rect());
+    if (updateInteractiveHitRects) legendItemRects_.clear();
     int populatedCount = 0;
     for (const auto& s : series_) {
         if (!s.points.isEmpty()) ++populatedCount;
     }
     if (populatedCount > 0) {
-        const QFont legFont(QStringLiteral("Segoe UI"), 8);
+        QFont legFont(QStringLiteral("Segoe UI"));
+        legFont.setPixelSize(11);
         p.setFont(legFont);
         const QFontMetrics fm(legFont);
         int maxW = 60;
@@ -432,14 +579,14 @@ void PlotWidget::renderToPainter(QPainter& p, const QRect& bounds) const {
         for (int i = 0; i < series_.size(); ++i) {
             const auto& s = series_[i];
             if (s.points.isEmpty()) {
-                legendItemRects_.append(QRectF());
+                if (updateInteractiveHitRects) legendItemRects_.append(QRectF());
                 continue;
             }
             const QRectF hitRect(legRect.left() + 4.0, cy - 9.0, legW - 8.0, 18.0);
-            legendItemRects_.append(hitRect);
+            if (updateInteractiveHitRects) legendItemRects_.append(hitRect);
             QColor lineCol = s.color;
             if (!s.visible) lineCol.setAlpha(70);
-            p.setPen(QPen(lineCol, 2.2));
+            p.setPen(QPen(lineCol, 2.2, s.isReference ? Qt::DashLine : Qt::SolidLine));
             p.drawLine(QPointF(legRect.left() + 8.0, cy), QPointF(legRect.left() + 22.0, cy));
             QColor txtCol = s.visible ? spec.text : spec.disabledText;
             p.setPen(txtCol);
@@ -462,7 +609,9 @@ void PlotWidget::renderToPainter(QPainter& p, const QRect& bounds) const {
         for (const auto& s : series_) {
             if (!s.visible) continue;
             for (const QPointF& pt : s.points) {
+                if (logY_ && pt.y() <= 0.0) continue;
                 const QPointF sp(mapX(pt.x()), mapY(pt.y()));
+                if (!area.contains(sp)) continue;
                 const double dx = sp.x() - hoverPos_.x();
                 const double dy = sp.y() - hoverPos_.y();
                 const double d2 = dx * dx + dy * dy;
@@ -474,12 +623,13 @@ void PlotWidget::renderToPainter(QPainter& p, const QRect& bounds) const {
                 }
             }
         }
-        if (bestDist2 < 2400.0) {
+        if (bestDist2 < 2400.0 && area.contains(bestScreen)) {
             p.setBrush(spec.highlight);
             p.setPen(spec.base);
             p.drawEllipse(bestScreen, 4.0, 4.0);
 
-            QFont tipFont(QStringLiteral("Segoe UI"), 8);
+            QFont tipFont(QStringLiteral("Segoe UI"));
+            tipFont.setPixelSize(11);
             p.setFont(tipFont);
             const QFontMetrics fm(tipFont);
             const int tw = fm.horizontalAdvance(bestLabel) + 14;

@@ -17,6 +17,8 @@ enum class GlyphId {
     Run,
     Pause,
     Stop,
+    Restart,
+    ClearSolution,
     Snapshot,
     FirstFrame,
     PrevFrame,

@@ -573,7 +573,10 @@ bool ProjectArchive::saveProject(const QString& archivePath,
         QStringLiteral(".coollbm_cache_owner"),
         QStringLiteral(".tx_staging"),
         QStringLiteral(".tx_backup"),
-        QStringLiteral(".tx_journals")
+        QStringLiteral(".tx_journals"),
+        QStringLiteral(".runs"),
+        QStringLiteral(".report_tmp"),
+        QStringLiteral(".grid_preview")
     };
     return packDirectory(workspaceDir, archivePath, excluded, error);
 }

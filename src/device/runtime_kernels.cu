@@ -1,19 +1,91 @@
 
 
+// Bake static runtime acceleration hint bits into unused phase/aux bits of
+// device flags so stream_collide and update_fields skip neighbor/IBM/wall-SGS
+// memory traffic on bulk interior fluid cells. Stripped on host downloads.
+extern "C" __global__ void coollbm_bake_flag_hints(uchar *flags
+#ifdef SURFACE_IBM
+                                                   , const uchar *surface_ibm_active
+#endif
+#ifdef WALL_MODEL_SGS
+                                                   , const ushort *wall_model_surface
+#endif
+) {
+  const cell_idx_t n = (cell_idx_t)cuda_global_thread_id(0);
+  if (n >= (cell_idx_t)kcfg::cells)
+    return;
+  const uint3 xyz = cell_coord(n);
+  if (is_halo_coord(xyz))
+    return;
+  const uchar orig = flags[n];
+  const uchar base = (uchar)(orig & ~CELL_RT_HINT_MASK);
+  const uchar bo = base & CELL_BOUNDARY_MASK;
+  if (bo == CELL_SOLID || (base & CELL_GAS) != 0u) {
+    if (orig != base)
+      flags[n] = base;
+    return;
+  }
+  uchar hints = 0u;
+#ifdef WALL_MODEL
+  {
+    const AxisOffsets o = make_axis_offsets(xyz);
+    if (wall_model_solid(flags[o.xp + o.y0 + o.z0]) ||
+        wall_model_solid(flags[o.xm + o.y0 + o.z0]) ||
+        wall_model_solid(flags[o.x0 + o.yp + o.z0]) ||
+        wall_model_solid(flags[o.x0 + o.ym + o.z0]) ||
+        wall_model_solid(flags[o.x0 + o.y0 + o.zp]) ||
+        wall_model_solid(flags[o.x0 + o.y0 + o.zm])) {
+      hints |= CELL_RT_WALL_ADJ;
+    }
+  }
+#endif
+#ifdef SURFACE_IBM
+  if (surface_ibm_active[n] != (uchar)0u)
+    hints |= CELL_RT_IBM;
+#endif
+#if defined(SUBGRID) && defined(WALL_MODEL_SGS)
+  {
+    const uint zs = (uint)wall_model_surface[xyz.x + xyz.y * kcfg::nx];
+    const float zw = (float)((int)xyz.z + kcfg::origin_z - (int)zs) + 0.5f;
+    if (zs != 0xFFFFu && zw > 0.0f && zw < kcfg::wm_sgs_layers)
+      hints |= CELL_RT_WALL_SGS;
+  }
+#elif defined(WALL_MODEL_SGS)
+  (void)wall_model_surface;
+#endif
+  const uchar next = (uchar)(base | hints);
+  if (next != orig)
+    flags[n] = next;
+}
+
 #ifdef TEMPERATURE
 // Macro-field mirror used for diagnostics on the GEA atmospheric validation
 // walls.  Population-level impermeable/free-slip behavior is provided by the
-// FREE_SLIP_BOUNDARIES path in stream_collide.  The production case/deck target
-// does not define that extension or call this kernel.
+// FREE_SLIP_BOUNDARIES path in stream_collide.  Launched per active outer face
+// (2D face area rather than the full 3D volume).
 extern "C" __global__ void coollbm_update_free_slip_boundaries(float *rho, float *u, float *T, const uchar *flags,
-                                                             const uint face_mask) {
-  const cell_idx_t n = cuda_global_thread_id(0);
-  if (n >= (cell_idx_t)kcfg::cells || is_halo_index(n))
+                                                             const uint face_mask, const uint face_id) {
+  const uint flat = (uint)cuda_global_thread_id(0);
+  const uint axis = face_id >> 1u;
+  const uint area = face_area_of(axis);
+  if (flat >= area)
     return;
+  const int plane_i = face_id == 0u   ? kcfg::west_x
+                    : face_id == 1u   ? kcfg::east_x
+                    : face_id == 2u   ? kcfg::south_y
+                    : face_id == 3u   ? kcfg::north_y
+                    : face_id == 4u   ? (-kcfg::origin_z)
+                                      : kcfg::top_z;
+  const uint limit = axis == 0u ? kcfg::nx : (axis == 1u ? kcfg::ny : kcfg::nz);
+  if (plane_i < 0 || plane_i >= (int)limit)
+    return;
+  const uint3 xyz = face_coord(flat, axis, (uint)plane_i);
+  if (is_halo_coord(xyz))
+    return;
+  const cell_idx_t n = cell_linear(xyz);
   if ((flags[n] & CELL_BOUNDARY_MASK) != CELL_SOLID)
     return;
 
-  const uint3 xyz = cell_coord(n);
   const int x_global = (int)xyz.x + kcfg::origin_x;
   const int y_global = (int)xyz.y + kcfg::origin_y;
   const int z_global = (int)xyz.z + kcfg::origin_z;
@@ -25,6 +97,10 @@ extern "C" __global__ void coollbm_update_free_slip_boundaries(float *rho, float
   const bool bottom = (face_mask & 16u) != 0u && z_global == 0;
   const bool top = (face_mask & 32u) != 0u && z_global == (int)kcfg::global_nz - 1;
   if (!(west || east || south || north || bottom || top))
+    return;
+  // Deduplicate edges/corners: let the lowest matching face_id write once.
+  if ((face_id > 0u && west) || (face_id > 1u && east) || (face_id > 2u && south) ||
+      (face_id > 3u && north) || (face_id > 4u && bottom))
     return;
 
   uint3 interior = xyz;
@@ -48,57 +124,65 @@ extern "C" __global__ void coollbm_update_free_slip_boundaries(float *rho, float
   u[n] = (west || east) ? 0.0f : u[source_index];
   u[(ulong)kcfg::cells + (ulong)n] = (south || north) ? 0.0f : u[(ulong)kcfg::cells + (ulong)source_index];
   u[2ull * (ulong)kcfg::cells + (ulong)n] = (bottom || top) ? 0.0f : u[2ull * (ulong)kcfg::cells + (ulong)source_index];
-  // CELL_SOLID without CELL_THERMAL uses the production scalar bounce-back path.
-  // Keeping the macro value mirrored makes diagnostics at the ghost wall
-  // consistent without imposing a Dirichlet thermal boundary.
   T[n] = T[source_index];
 }
 #endif
 
-extern "C" __global__ void coollbm_accumulate_statistics(const float *rho, const float *u,
+extern "C" __global__ void coollbm_accumulate_statistics(const float *__restrict__ rho, const float *__restrict__ u,
+                                                       const uchar *__restrict__ flags,
 #ifdef TEMPERATURE
-                                                       const float *T,
+                                                       const float *__restrict__ T,
 #endif
-                                                       float *mean_u, float *mean_rho, float *M2_u,
+                                                       float *__restrict__ mean_u, float *__restrict__ mean_rho,
+                                                       float *__restrict__ M2_u,
 #ifdef TEMPERATURE
-                                                       float *mean_T,
+                                                       float *__restrict__ mean_T,
 #endif
                                                        const float inverse_sample_count) {
-  const ulong n = cuda_global_thread_id(0);
-  if (n >= (ulong)kcfg::cells || is_halo_index((cell_idx_t)n))
+  const cell_idx_t n = (cell_idx_t)cuda_global_thread_id(0);
+  if (n >= (cell_idx_t)kcfg::cells || is_halo_index(n))
     return;
+  const uchar fl = flags[n];
+  if ((fl & CELL_GAS) != 0u)
+    return;
+  const bool track_m2 = (M2_u != nullptr) && ((fl & CELL_BOUNDARY_MASK) != CELL_SOLID);
 
-  const float ux = u[n];
-  const float uy = u[(ulong)kcfg::cells + n];
-  const float uz = u[2ull * (ulong)kcfg::cells + n];
+  const ulong cells = (ulong)kcfg::cells;
+  const ulong idx0 = (ulong)n;
+  const ulong idx1 = cells + idx0;
+  const ulong idx2 = 2ull * cells + idx0;
 
-  float mean = mean_u[n];
+  const float ux = u[idx0];
+  const float uy = u[idx1];
+  const float uz = u[idx2];
+
+  float mean = mean_u[idx0];
   float delta = ux - mean;
-  mean += delta * inverse_sample_count;
-  M2_u[n] += delta * (ux - mean);
-  mean_u[n] = mean;
+  mean = fmaf(delta, inverse_sample_count, mean);
+  if (track_m2) M2_u[idx0] = fmaf(delta, ux - mean, M2_u[idx0]);
+  mean_u[idx0] = mean;
 
-  mean = mean_u[(ulong)kcfg::cells + n];
+  mean = mean_u[idx1];
   delta = uy - mean;
-  mean += delta * inverse_sample_count;
-  M2_u[(ulong)kcfg::cells + n] += delta * (uy - mean);
-  mean_u[(ulong)kcfg::cells + n] = mean;
+  mean = fmaf(delta, inverse_sample_count, mean);
+  if (track_m2) M2_u[idx1] = fmaf(delta, uy - mean, M2_u[idx1]);
+  mean_u[idx1] = mean;
 
-  mean = mean_u[2ull * (ulong)kcfg::cells + n];
+  mean = mean_u[idx2];
   delta = uz - mean;
-  mean += delta * inverse_sample_count;
-  M2_u[2ull * (ulong)kcfg::cells + n] += delta * (uz - mean);
-  mean_u[2ull * (ulong)kcfg::cells + n] = mean;
+  mean = fmaf(delta, inverse_sample_count, mean);
+  if (track_m2) M2_u[idx2] = fmaf(delta, uz - mean, M2_u[idx2]);
+  mean_u[idx2] = mean;
 
-  mean = mean_rho[n];
-  delta = rho[n] - mean;
-  mean_rho[n] = mean + delta * inverse_sample_count;
+  mean = mean_rho[idx0];
+  delta = rho[idx0] - mean;
+  mean_rho[idx0] = fmaf(delta, inverse_sample_count, mean);
 
 #ifdef TEMPERATURE
   if (mean_T != nullptr) {
-    mean = mean_T[n];
-    delta = T[n] - mean;
-    mean_T[n] = mean + delta * inverse_sample_count;
+    mean = mean_T[idx0];
+    delta = T[idx0] - mean;
+    mean_T[idx0] = fmaf(delta, inverse_sample_count, mean);
   }
 #endif
 }
@@ -118,6 +202,118 @@ extern "C" __global__ void coollbm_gather_probe_velocity(const float *u, const u
   values[i] = u[n];
   values[count + i] = u[(ulong)kcfg::cells + n];
   values[2ull * count + i] = u[2ull * (ulong)kcfg::cells + n];
+}
+
+__device__ __forceinline__ int live_float_to_ordered_int(const float v) {
+  const int bits = __float_as_int(v);
+  return bits >= 0 ? bits : (bits ^ 0x7FFFFFFF);
+}
+
+// Warp-reduced single-pass GPU live telemetry sampler (zero full-grid PCIe transfer).
+// out_sums[0..6] = sum_rho, sum_u_mag, sum_u_sq, sum_ke, sum_rho_dev_sq, sum_T, sum_rho_T
+// out_max_u2[0]  = max |u|^2 (non-negative float stored via atomicMax on uint bits)
+// out_t_ext[0..1]= min_T, max_T (ordered-int encoded floats)
+// out_count[0]   = active interior fluid cell count
+extern "C" __global__ void coollbm_reduce_live_metrics(
+    const float *__restrict__ rho,
+    const float *__restrict__ u,
+    const uchar *__restrict__ flags,
+#ifdef TEMPERATURE
+    const float *__restrict__ T,
+#endif
+    double *__restrict__ out_sums,
+    uint *__restrict__ out_max_u2,
+    int *__restrict__ out_t_ext,
+    ulong *__restrict__ out_count) {
+  const cell_idx_t n = (cell_idx_t)cuda_global_thread_id(0);
+  uint cnt = 0u;
+  double s_rho = 0.0;
+  double s_umag = 0.0;
+  double s_usq = 0.0;
+  double s_ke = 0.0;
+  double s_rdev2 = 0.0;
+  float max_u2 = 0.0f;
+#ifdef TEMPERATURE
+  double s_T = 0.0;
+  double s_rhoT = 0.0;
+  float min_T = 3.4028234e38f;
+  float max_T = -3.4028234e38f;
+  uint t_cnt = 0u;
+#endif
+
+  if (n < (cell_idx_t)kcfg::cells && !is_halo_index(n)) {
+    const uchar fl = flags[n];
+    if ((fl & CELL_BOUNDARY_MASK) != CELL_SOLID && (fl & CELL_GAS) == 0u) {
+      const ulong cells = (ulong)kcfg::cells;
+      const ulong idx = (ulong)n;
+      const double r = (double)rho[idx];
+      const double ux = (double)u[idx];
+      const double uy = (double)u[cells + idx];
+      const double uz = (double)u[2ull * cells + idx];
+      const double u2 = ux * ux + uy * uy + uz * uz;
+      if (isfinite(r) && isfinite(u2)) {
+        cnt = 1u;
+        s_rho = r;
+        s_umag = sqrt(u2);
+        s_usq = u2;
+        s_ke = 0.5 * r * u2;
+        const double dr = r - 1.0;
+        s_rdev2 = dr * dr;
+        max_u2 = (float)u2;
+#ifdef TEMPERATURE
+        if (T != nullptr) {
+          const float tf = T[idx];
+          if (isfinite(tf)) {
+            s_T = (double)tf;
+            s_rhoT = r * (double)tf;
+            min_T = tf;
+            max_T = tf;
+            t_cnt = 1u;
+          }
+        }
+#endif
+      }
+    }
+  }
+
+  const uint lane = ((uint)threadIdx.x) & 31u;
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    cnt += __shfl_down_sync(0xFFFFFFFFu, cnt, off);
+    s_rho += __shfl_down_sync(0xFFFFFFFFu, s_rho, off);
+    s_umag += __shfl_down_sync(0xFFFFFFFFu, s_umag, off);
+    s_usq += __shfl_down_sync(0xFFFFFFFFu, s_usq, off);
+    s_ke += __shfl_down_sync(0xFFFFFFFFu, s_ke, off);
+    s_rdev2 += __shfl_down_sync(0xFFFFFFFFu, s_rdev2, off);
+    const float o_max = __shfl_down_sync(0xFFFFFFFFu, max_u2, off);
+    if (o_max > max_u2) max_u2 = o_max;
+#ifdef TEMPERATURE
+    t_cnt += __shfl_down_sync(0xFFFFFFFFu, t_cnt, off);
+    s_T += __shfl_down_sync(0xFFFFFFFFu, s_T, off);
+    s_rhoT += __shfl_down_sync(0xFFFFFFFFu, s_rhoT, off);
+    const float o_minT = __shfl_down_sync(0xFFFFFFFFu, min_T, off);
+    const float o_maxT = __shfl_down_sync(0xFFFFFFFFu, max_T, off);
+    if (o_minT < min_T) min_T = o_minT;
+    if (o_maxT > max_T) max_T = o_maxT;
+#endif
+  }
+
+  if (lane == 0u && cnt > 0u) {
+    atomicAdd(&out_sums[0], s_rho);
+    atomicAdd(&out_sums[1], s_umag);
+    atomicAdd(&out_sums[2], s_usq);
+    atomicAdd(&out_sums[3], s_ke);
+    atomicAdd(&out_sums[4], s_rdev2);
+    atomicMax(out_max_u2, __float_as_uint(max_u2));
+    atomicAdd((unsigned long long *)out_count, (unsigned long long)cnt);
+#ifdef TEMPERATURE
+    if (t_cnt > 0u) {
+      atomicAdd(&out_sums[5], s_T);
+      atomicAdd(&out_sums[6], s_rhoT);
+      atomicMin(&out_t_ext[0], live_float_to_ordered_int(min_T));
+      atomicMax(&out_t_ext[1], live_float_to_ordered_int(max_T));
+    }
+#endif
+  }
 }
 
 // Both slab allocations live in the same CUDA primary context (one launch per
@@ -148,7 +344,7 @@ extern "C" __global__ void coollbm_nested_face_exchange(
     for (unsigned j = 0u; j < 4u; ++j)
         if ((ff[fd * fp + child[j]] & CELL_SOLID) == 0u) mask |= 1u << j;
     if ((cf[coarse] & CELL_SOLID) != 0u || __popc(mask) < 3) mask = 0u;
-    const uchar flags_mask = CELL_SOLID | CELL_EQUILIBRIUM
+    const uchar flags_mask = CELL_SOLID | CELL_EQUILIBRIUM | CELL_RT_HINT_MASK
 #ifdef TEMPERATURE
         | CELL_THERMAL
 #endif
@@ -290,7 +486,7 @@ extern "C" __global__ void coollbm_nested_vol_prepare(
     }
     unsigned mask = (!c_solid && (__popc(raw_mask) >= 3 || (c_eq && raw_mask != 0u))) ? raw_mask : 0u;
 
-    const uchar clear_mask = (uchar)(CELL_BOUNDARY_MASK | CELL_PHASE_MASK | CELL_THERMAL);
+    const uchar clear_mask = (uchar)(CELL_BOUNDARY_MASK | CELL_PHASE_MASK | CELL_THERMAL | CELL_RT_HINT_MASK);
     const uchar open_tag = (uchar)CELL_GAS;
     const uchar closed_tag = (uchar)CELL_SOLID;
     const uchar new_cf = (uchar)((cf[ghost] & ~clear_mask) | (mask ? open_tag : closed_tag));
@@ -347,7 +543,7 @@ extern "C" __global__ void coollbm_nested_vol_push_down(
         const uint gx = nested_wrap_axis((int)fx - vx, f_nx);
         const uint gy = nested_wrap_axis((int)fy - vy, f_ny);
         const uchar g_flag = ff[(ulong)fg * fp + (ulong)gx + (ulong)gy * (ulong)f_nx];
-        if ((g_flag & CELL_PHASE_MASK) != CELL_GAS) continue;
+        if ((g_flag & CELL_GAS) == 0u) continue;
 
         // Rohde 2-step donor coarse cell in inner coordinates:
         //   substep 0 (1 fine step from fg):   floor((fx_in - vx) / 2)
@@ -390,7 +586,7 @@ extern "C" __global__ void coollbm_nested_vol_push_down(
             const int vy = vel_cy(dir);
             const uint gx = nested_wrap_axis((int)fx - vx, f_nx);
             const uint gy = nested_wrap_axis((int)fy - vy, f_ny);
-            if ((ff[(ulong)fg * fp + (ulong)gx + (ulong)gy * (ulong)f_nx] & CELL_PHASE_MASK) != CELL_GAS) continue;
+            if ((ff[(ulong)fg * fp + (ulong)gx + (ulong)gy * (ulong)f_nx] & CELL_GAS) == 0u) continue;
             const int px_in = substep == 0u ? (((int)fx_in - vx) >> 1) : ((int)(fx_in >> 1) - vx);
             const int py_in = substep == 0u ? (((int)fy_in - vy) >> 1) : ((int)(fy_in >> 1) - vy);
             uint px = c_hx > 0u ? (uint)(px_in + (int)c_hx) : nested_wrap_axis(px_in, c_nx);
@@ -588,7 +784,7 @@ extern "C" __global__ void coollbm_nested_vol_apply_s1(
         // Coarse ghost cell (cx - vx, cy - vy, cg) must be open (CELL_GAS).
         const uint gx = c_hx > 0u ? (uint)((int)cx - vx) : nested_wrap_axis((int)cx - vx, c_nx);
         const uint gy = c_hy > 0u ? (uint)((int)cy - vy) : nested_wrap_axis((int)cy - vy, c_ny);
-        if ((cf[(ulong)cg * cp + (ulong)gx + (ulong)gy * (ulong)c_nx] & CELL_PHASE_MASK) != CELL_GAS) continue;
+        if ((cf[(ulong)cg * cp + (ulong)gx + (ulong)gy * (ulong)c_nx] & CELL_GAS) == 0u) continue;
 
         const ulong s0_flat = (ulong)gx + (ulong)gy * (ulong)c_nx;
         const uint s0_closed = (uint)stage_closed[s0_flat];
@@ -643,7 +839,7 @@ extern "C" __global__ void coollbm_nested_vol_apply_s1(
             const int vy = vel_cy(dir);
             const uint gx = c_hx > 0u ? (uint)((int)cx - vx) : nested_wrap_axis((int)cx - vx, c_nx);
             const uint gy = c_hy > 0u ? (uint)((int)cy - vy) : nested_wrap_axis((int)cy - vy, c_ny);
-            if ((cf[(ulong)cg * cp + (ulong)gx + (ulong)gy * (ulong)c_nx] & CELL_PHASE_MASK) != CELL_GAS) continue;
+            if ((cf[(ulong)cg * cp + (ulong)gx + (ulong)gy * (ulong)c_nx] & CELL_GAS) == 0u) continue;
 
             const ulong s0_flat = (ulong)gx + (ulong)gy * (ulong)c_nx;
             const uint s0_closed = (uint)stage_closed[s0_flat];

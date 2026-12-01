@@ -87,6 +87,73 @@ bool vtkhdf_file_valid(const std::filesystem::path& path) {
     H5Fclose(file);
     return valid;
 }
+
+bool vtkhdf_multichunk_roundtrip_valid(const std::filesystem::path& path) {
+    constexpr std::uint32_t nx = 133u, ny = 131u, nz = 21u, z_begin = 2u;
+    constexpr std::uint32_t out_nz = nz - z_begin;
+    constexpr std::uint64_t total = static_cast<std::uint64_t>(nx) * ny * nz;
+    constexpr std::uint64_t out_total = static_cast<std::uint64_t>(nx) * ny * out_nz;
+    std::vector<float> vx(total), vy(total), vz(total), rho(total), temp(total);
+    std::vector<std::uint8_t> fl(total);
+    for (std::uint64_t i = 0ull; i < total; ++i) {
+        vx[i] = static_cast<float>((i % 97ull) * 0.25 - 10.0);
+        vy[i] = static_cast<float>((i % 89ull) * 0.50 - 20.0);
+        vz[i] = static_cast<float>((i % 83ull) * 0.125);
+        rho[i] = 1.0f + static_cast<float>(i % 101ull) * 1.0e-3f;
+        temp[i] = 280.0f + static_cast<float>(i % 53ull) * 0.5f;
+        fl[i] = static_cast<std::uint8_t>(i % 7ull);
+    }
+    coollbm::PhysicalGridView g;
+    g.nx = nx; g.ny = ny; g.nz = nz; g.z_begin = z_begin;
+    g.origin_x = 1.0; g.origin_y = 2.0; g.origin_z = 3.0;
+    g.spacing_x = 0.5; g.spacing_y = 0.5; g.spacing_z = 0.5;
+    g.velocity_x = vx.data(); g.velocity_y = vy.data(); g.velocity_z = vz.data();
+    g.density = rho.data(); g.flags = fl.data(); g.temperature = temp.data();
+    g.velocity_scale = 2.0; g.density_scale = 1.25;
+    g.temperature_scale = 1.0; g.temperature_offset = 0.0;
+
+    std::string err;
+    if (!coollbm::write_global_structured_vtkhdf(path.string(), g, err)) {
+        std::cerr << "multi-chunk VTKHDF write failed: " << err << "\n";
+        return false;
+    }
+
+    hid_t file = H5Fopen(path.string().c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (file == H5I_INVALID_HID) return false;
+    bool ok = true;
+    std::vector<float> r_vel(3ull * out_total, 0.0f);
+    std::vector<float> r_rho(out_total, 0.0f);
+    std::vector<float> r_temp(out_total, 0.0f);
+    std::vector<std::uint8_t> r_fl(out_total, 0u);
+    auto read_dset = [&](const char* dname, hid_t mtype, void* dst) -> bool {
+        hid_t d = H5Dopen2(file, dname, H5P_DEFAULT);
+        if (d == H5I_INVALID_HID) return false;
+        const bool good = H5Dread(d, mtype, H5S_ALL, H5S_ALL, H5P_DEFAULT, dst) >= 0;
+        H5Dclose(d);
+        return good;
+    };
+    ok = ok && read_dset("/VTKHDF/PointData/velocity", H5T_NATIVE_FLOAT, r_vel.data());
+    ok = ok && read_dset("/VTKHDF/PointData/rho", H5T_NATIVE_FLOAT, r_rho.data());
+    ok = ok && read_dset("/VTKHDF/PointData/flags", H5T_NATIVE_UCHAR, r_fl.data());
+    ok = ok && read_dset("/VTKHDF/PointData/temperature", H5T_NATIVE_FLOAT, r_temp.data());
+    H5Fclose(file);
+    if (!ok) return false;
+
+    const std::uint64_t offset = static_cast<std::uint64_t>(z_begin) * nx * ny;
+    for (std::uint64_t i = 0ull; i < out_total; ++i) {
+        const std::uint64_t src = offset + i;
+        if (r_vel[3ull * i] != static_cast<float>(static_cast<double>(vx[src]) * 2.0) ||
+            r_vel[3ull * i + 1ull] != static_cast<float>(static_cast<double>(vy[src]) * 2.0) ||
+            r_vel[3ull * i + 2ull] != static_cast<float>(static_cast<double>(vz[src]) * 2.0) ||
+            r_rho[i] != static_cast<float>(static_cast<double>(rho[src]) * 1.25) ||
+            r_temp[i] != temp[src] ||
+            r_fl[i] != fl[src]) {
+            std::cerr << "multi-chunk VTKHDF mismatch at index " << i << "\n";
+            return false;
+        }
+    }
+    return true;
+}
 #endif
 
 } // namespace
@@ -179,7 +246,8 @@ int main() {
         file_starts_with(global_nc, cdf2) &&
         file_starts_with(agl_nc, cdf2);
 #if COOLLBM_HAS_VTKHDF
-    valid = valid && vtkhdf_file_valid(global_vtkhdf);
+    valid = valid && vtkhdf_file_valid(global_vtkhdf) &&
+        vtkhdf_multichunk_roundtrip_valid(root / "multichunk.vtkhdf");
 #else
     valid = valid && vtkhdf_unavailable;
 #endif

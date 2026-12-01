@@ -32,8 +32,8 @@ __device__ __forceinline__ bool is_halo_index(const cell_idx_t idx) { return is_
 // DDF storage codecs (FP16C bit-exact custom 16-bit, FP16S scaled IEEE half, FP32)
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ ulong ddf_slot(const cell_idx_t cell, const uint dir) {
-  return (ulong)dir * kcfg::cells + (ulong)cell;
+__device__ __forceinline__ ddf_idx_t ddf_slot(const cell_idx_t cell, const uint dir) {
+  return (ddf_idx_t)dir * (ddf_idx_t)kcfg::cells + (ddf_idx_t)cell;
 }
 
 // Custom 16-bit floating-point format: 1 sign bit, 4-bit exponent (bias 15),
@@ -52,22 +52,28 @@ __device__ __forceinline__ ushort encode_fp16c(const float value) {
 }
 
 #if defined(DDF_FP16C)
-__device__ __forceinline__ float ddf_load(const ddf_elem_t *ptr, const ulong offset) {
+template <typename Idx>
+__device__ __forceinline__ float ddf_load(const ddf_elem_t *ptr, const Idx offset) {
   return decode_fp16c(ptr[offset]);
 }
-__device__ __forceinline__ void ddf_store(ddf_elem_t *ptr, const ulong offset, const float val) {
+template <typename Idx>
+__device__ __forceinline__ void ddf_store(ddf_elem_t *ptr, const Idx offset, const float val) {
   ptr[offset] = encode_fp16c(val);
 }
 #elif defined(DDF_FP16S)
-__device__ __forceinline__ float ddf_load(const ddf_elem_t *ptr, const ulong offset) {
+template <typename Idx>
+__device__ __forceinline__ float ddf_load(const ddf_elem_t *ptr, const Idx offset) {
   return __half2float(ptr[offset]) * 3.0517578E-5f;
 }
-__device__ __forceinline__ void ddf_store(ddf_elem_t *ptr, const ulong offset, const float val) {
+template <typename Idx>
+__device__ __forceinline__ void ddf_store(ddf_elem_t *ptr, const Idx offset, const float val) {
   ptr[offset] = __float2half_rn(val * 32768.0f);
 }
 #else
-__device__ __forceinline__ float ddf_load(const ddf_elem_t *ptr, const ulong offset) { return ptr[offset]; }
-__device__ __forceinline__ void ddf_store(ddf_elem_t *ptr, const ulong offset, const float val) { ptr[offset] = val; }
+template <typename Idx>
+__device__ __forceinline__ float ddf_load(const ddf_elem_t *ptr, const Idx offset) { return ptr[offset]; }
+template <typename Idx>
+__device__ __forceinline__ void ddf_store(ddf_elem_t *ptr, const Idx offset, const float val) { ptr[offset] = val; }
 #endif
 
 // ---------------------------------------------------------------------------
@@ -475,7 +481,7 @@ extern "C" __global__ void update_temperature_outlet(const ddf_elem_t *gi, float
     return;
   const cell_idx_t inner = cell_linear(inner_xyz);
   const uchar flags_inner = flags[inner];
-  if ((flags_inner & CELL_BOUNDARY_MASK) == CELL_SOLID || (flags_inner & CELL_PHASE_MASK) == CELL_GAS)
+  if ((flags_inner & CELL_BOUNDARY_MASK) == CELL_SOLID || (flags_inner & CELL_GAS) != 0u)
     return;
 
   float Tin;
@@ -796,7 +802,7 @@ __device__ __forceinline__ void apply_buffer_nudging(const cell_idx_t cell, cons
 // Initialization kernel
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ void initialize(ddf_elem_t *fi, const float *rho, float *u, uchar *flags
+extern "C" __global__ void initialize(ddf_elem_t *fi, const float *rho, float *u, const uchar *flags
 #ifdef VOLUME_FORCE
                                       ,
                                       const float fx, const float fy, const float fz, const float omega_x,
@@ -886,11 +892,11 @@ extern "C" __global__ void initialize(ddf_elem_t *fi, const float *rho, float *u
 // ---------------------------------------------------------------------------
 
 #if defined(D3Q19)
-extern "C" __global__ void __launch_bounds__(cuda_threads_per_block, 10) stream_collide(
+extern "C" __global__ void __launch_bounds__(kcfg::stream_block_size, (640u + kcfg::stream_block_size - 1u) / kcfg::stream_block_size) stream_collide(
 #else
 extern "C" __global__ void stream_collide(
 #endif
-    ddf_elem_t *fi, float *rho, float *u, uchar *flags, const ulong t,
+    ddf_elem_t *fi, float *rho, float *u, const uchar *flags, const ulong t,
                                           const float fx, const float fy, const float fz, const float omega_x,
                                           const float omega_y, const float omega_z
 #ifdef TEMPERATURE
@@ -924,8 +930,7 @@ extern "C" __global__ void stream_collide(
     return;
   const uchar flagsn = flags[n];
   const uchar flagsn_bo = flagsn & CELL_BOUNDARY_MASK;
-  const uchar flagsn_phase = flagsn & CELL_PHASE_MASK;
-  if (flagsn_bo == CELL_SOLID || flagsn_phase == CELL_GAS)
+  if (flagsn_bo == CELL_SOLID || (flagsn & CELL_GAS) != 0u)
     return;
 
   const AxisOffsets o = make_axis_offsets(xyz);
@@ -957,12 +962,14 @@ extern "C" __global__ void stream_collide(
   {
     reconstruct_moments(fhn, &rhon, &uxn, &uyn, &uzn);
 #ifdef WALL_MODEL
+    if ((flagsn & CELL_RT_WALL_ADJ) != 0u) {
 #ifdef WALL_MODEL_IBM
-    const uint ibm_face_mask = (uint)surface_ibm_active[n] >> 1u;
+      const uint ibm_face_mask = (flagsn & CELL_RT_IBM) != 0u ? ((uint)surface_ibm_active[n] >> 1u) : 0u;
 #else
-    const uint ibm_face_mask = 0u;
+      const uint ibm_face_mask = 0u;
 #endif
-    apply_wall_model_core(fhn, o, flags, ibm_face_mask, rhon, &uxn, &uyn, &uzn);
+      apply_wall_model_core(fhn, o, flags, ibm_face_mask, rhon, &uxn, &uyn, &uzn);
+    }
 #endif
   }
 
@@ -1003,7 +1010,7 @@ extern "C" __global__ void stream_collide(
 #endif
 
 #ifdef SURFACE_IBM
-  if (surface_ibm_active[n] != (uchar)0u) {
+  if ((flagsn & CELL_RT_IBM) != 0u) {
     fxn += F_ibm[n];
     fyn += F_ibm[kcfg::cells + (ulong)n];
     fzn += F_ibm[2ull * kcfg::cells + (ulong)n];
@@ -1063,7 +1070,8 @@ extern "C" __global__ void stream_collide(
 
 #ifdef SUBGRID
 #ifdef WALL_MODEL_SGS
-  const float sgs_pref = subgrid_prefactor_at(xyz, wall_model_surface);
+  const float sgs_pref =
+      (flagsn & CELL_RT_WALL_SGS) != 0u ? subgrid_prefactor_at(xyz, wall_model_surface) : kcfg::sgs_prefactor;
 #else
   const float sgs_pref = kcfg::sgs_prefactor;
 #endif
@@ -1257,217 +1265,358 @@ extern "C" __global__ void stream_collide(
     // without lab-frame velocity cross-coupling or anti-diffusion at tau -> 0.5.
 #if defined(D3Q27)
     // D3Q27 exact 3D separable central-moment transform on (1, c-u, (c-u)^2).
-    // Compute shifted full-order Maxwellian equilibrium delta without O(1)-O(1) cancellation.
     const float ux2 = uxn * uxn, uy2 = uyn * uyn, uz2 = uzn * uzn;
     const float wx1[3] = {1.0f / 6.0f, 2.0f / 3.0f, 1.0f / 6.0f};
     const float dx1[3] = {-0.5f * uxn + 0.5f * ux2, -ux2, 0.5f * uxn + 0.5f * ux2};
     const float dy1[3] = {-0.5f * uyn + 0.5f * uy2, -uy2, 0.5f * uyn + 0.5f * uy2};
     const float dz1[3] = {-0.5f * uzn + 0.5f * uz2, -uz2, 0.5f * uzn + 0.5f * uz2};
-    float G[3][3][3];
-    {
-      const float d0 = dx1[1] * (4.0f / 9.0f) + dy1[1] * (4.0f / 9.0f) + dz1[1] * (4.0f / 9.0f) +
-                       (dx1[1] * dy1[1] + dx1[1] * dz1[1] + dy1[1] * dz1[1]) * (2.0f / 3.0f) +
-                       dx1[1] * dy1[1] * dz1[1];
-      const float feq0 = fmaf(rhon, d0, kcfg::w0 * rhom1);
-      G[1][1][1] = fhn[0] - feq0;
-    }
-#pragma unroll
-    for (uint q = 1u; q < 27u; q += 2u) {
-      const int px = vel_cx(q) + 1;
-      const int py = vel_cy(q) + 1;
-      const int pz = vel_cz(q) + 1;
-      const int mx = 2 - px;
-      const int my = 2 - py;
-      const int mz = 2 - pz;
-      const float wi = mom_weight(q);
-      const float dp = dx1[px] * wx1[py] * wx1[pz] + wx1[px] * dy1[py] * wx1[pz] + wx1[px] * wx1[py] * dz1[pz] +
-                       dx1[px] * dy1[py] * wx1[pz] + dx1[px] * wx1[py] * dz1[pz] + wx1[px] * dy1[py] * dz1[pz] +
-                       dx1[px] * dy1[py] * dz1[pz];
-      const float dm = dx1[mx] * wx1[my] * wx1[mz] + wx1[mx] * dy1[my] * wx1[mz] + wx1[mx] * wx1[my] * dz1[mz] +
-                       dx1[mx] * dy1[my] * wx1[mz] + dx1[mx] * wx1[my] * dz1[mz] + wx1[mx] * dy1[my] * dz1[mz] +
-                       dx1[mx] * dy1[my] * dz1[mz];
-      G[px][py][pz] = fhn[q] - fmaf(rhon, dp, wi * rhom1);
-      G[mx][my][mz] = fhn[q + 1u] - fmaf(rhon, dm, wi * rhom1);
-    }
-    // Forward 3D separable central-moment transform: (gm, g0, gp) -> (m0, m1, m2).
-#pragma unroll
-    for (int iy = 0; iy < 3; ++iy) {
-#pragma unroll
-      for (int iz = 0; iz < 3; ++iz) {
-        const float gm = G[0][iy][iz], g0 = G[1][iy][iz], gp = G[2][iy][iz];
-        const float m0 = gm + g0 + gp;
-        const float s1 = gp - gm;
-        const float s2 = gp + gm;
-        G[0][iy][iz] = m0;
-        G[1][iy][iz] = fmaf(-uxn, m0, s1);
-        G[2][iy][iz] = fmaf(ux2, m0, fmaf(-2.0f * uxn, s1, s2));
-      }
-    }
-#pragma unroll
-    for (int ix = 0; ix < 3; ++ix) {
-#pragma unroll
-      for (int iz = 0; iz < 3; ++iz) {
-        const float gm = G[ix][0][iz], g0 = G[ix][1][iz], gp = G[ix][2][iz];
-        const float m0 = gm + g0 + gp;
-        const float s1 = gp - gm;
-        const float s2 = gp + gm;
-        G[ix][0][iz] = m0;
-        G[ix][1][iz] = fmaf(-uyn, m0, s1);
-        G[ix][2][iz] = fmaf(uy2, m0, fmaf(-2.0f * uyn, s1, s2));
-      }
-    }
-#pragma unroll
-    for (int ix = 0; ix < 3; ++ix) {
-#pragma unroll
-      for (int iy = 0; iy < 3; ++iy) {
-        const float gm = G[ix][iy][0], g0 = G[ix][iy][1], gp = G[ix][iy][2];
-        const float m0 = gm + g0 + gp;
-        const float s1 = gp - gm;
-        const float s2 = gp + gm;
-        G[ix][iy][0] = m0;
-        G[ix][iy][1] = fmaf(-uzn, m0, s1);
-        G[ix][iy][2] = fmaf(uz2, m0, fmaf(-2.0f * uzn, s1, s2));
-      }
-    }
-    // G now holds non-equilibrium central moments K^{neq} = K(f) - K^{eq}.
-    // Compute post-collision decrement dK so f_post = f - K^{-1}(dK).
-    G[0][0][0] = 0.0f;
+    if constexpr (kcfg::mrt_s_q == 1.0f && kcfg::mrt_s_m == 1.0f && kcfg::mrt_s_pi == 1.0f && kcfg::mrt_s_eps == 1.0f) {
+      // Exact algebraic reduction when all higher-order cumulant rates equal 1.0:
+      // only the 6 2nd-order non-equilibrium central moments depend on fhn[],
+      // so fhn[27] dies before G[3][3][3] is allocated (halving peak registers
+      // and eliminating the entire forward 3D separable transform).
+      const float shifted_p = rhom1 * (1.0f / 3.0f);
+      const float k_ppp = fhn[19] + fhn[20], k_ppm = fhn[21] + fhn[22];
+      const float k_pmp = fhn[23] + fhn[24], k_mpp = fhn[25] + fhn[26];
+      const float k_all = (k_ppp + k_ppm) + (k_pmp + k_mpp);
+      float dxx_pre = fhn[1] + fhn[2] + fhn[7] + fhn[8] + fhn[9] + fhn[10] + fhn[13] + fhn[14] + fhn[15] + fhn[16] +
+                      k_all - fmaf(rhon, ux2, shifted_p);
+      float dyy_pre = fhn[3] + fhn[4] + fhn[7] + fhn[8] + fhn[11] + fhn[12] + fhn[13] + fhn[14] + fhn[17] + fhn[18] +
+                      k_all - fmaf(rhon, uy2, shifted_p);
+      float dzz_pre = fhn[5] + fhn[6] + fhn[9] + fhn[10] + fhn[11] + fhn[12] + fhn[15] + fhn[16] + fhn[17] + fhn[18] +
+                      k_all - fmaf(rhon, uz2, shifted_p);
+      float dxy_pre = fhn[7] + fhn[8] - fhn[13] - fhn[14] + (k_ppp + k_ppm) - (k_pmp + k_mpp) - rhon * uxn * uyn;
+      float dxz_pre = fhn[9] + fhn[10] - fhn[15] - fhn[16] + (k_ppp + k_pmp) - (k_ppm + k_mpp) - rhon * uxn * uzn;
+      float dyz_pre = fhn[11] + fhn[12] - fhn[17] - fhn[18] + (k_ppp + k_mpp) - (k_ppm + k_pmp) - rhon * uyn * uzn;
 #ifdef VOLUME_FORCE
-    G[1][0][0] = -fxn;
-    G[0][1][0] = -fyn;
-    G[0][0][1] = -fzn;
-#else
-    G[1][0][0] = 0.0f;
-    G[0][1][0] = 0.0f;
-    G[0][0][1] = 0.0f;
+      dxx_pre = fmaf(uxn, fxn, dxx_pre);
+      dyy_pre = fmaf(uyn, fyn, dyy_pre);
+      dzz_pre = fmaf(uzn, fzn, dzz_pre);
+      dxy_pre = fmaf(0.5f, fmaf(uxn, fyn, uyn * fxn), dxy_pre);
+      dxz_pre = fmaf(0.5f, fmaf(uxn, fzn, uzn * fxn), dxz_pre);
+      dyz_pre = fmaf(0.5f, fmaf(uyn, fzn, uzn * fyn), dyz_pre);
 #endif
-    // 2nd-order central moments (already carry exact +0.5*(u_a F_b + u_b F_a)).
-    const float dxx_pre = G[2][0][0], dyy_pre = G[0][2][0], dzz_pre = G[0][0][2];
-    const float dxy_pre = G[1][1][0], dyz_pre = G[0][1][1], dxz_pre = G[1][0][1];
-    {
+      const float om_w = 1.0f - w;
       const float mean2 = (dxx_pre + dyy_pre + dzz_pre) * (1.0f / 3.0f);
-      const float bulk_corr = (kcfg::mrt_s_e - w) * mean2;
-      G[2][0][0] = fmaf(w, dxx_pre, bulk_corr);
-      G[0][2][0] = fmaf(w, dyy_pre, bulk_corr);
-      G[0][0][2] = fmaf(w, dzz_pre, bulk_corr);
-    }
-    G[1][1][0] = w * dxy_pre;
-    G[0][1][1] = w * dyz_pre;
-    G[1][0][1] = w * dxz_pre;
-    // 3rd-order central moments (energy flux s_q with exact forcing, ghost s_m).
-    {
+      const float bulk_shift = (w - kcfg::mrt_s_e) * mean2;
+      const float kxx = fmaf(om_w, dxx_pre, bulk_shift);
+      const float kyy = fmaf(om_w, dyy_pre, bulk_shift);
+      const float kzz = fmaf(om_w, dzz_pre, bulk_shift);
+      const float kxy = om_w * dxy_pre;
+      const float kyz = om_w * dyz_pre;
+      const float kxz = om_w * dxz_pre;
+
+      float G[3][3][3];
+      G[0][0][0] = 0.0f;
 #ifdef VOLUME_FORCE
-      const float fq_scale = (1.0f - 0.5f * kcfg::mrt_s_q) * (1.0f / 3.0f);
-      const float sx = 0.5f * kcfg::mrt_s_q * (G[1][2][0] + G[1][0][2]) - fq_scale * fxn;
-      const float dx = 0.5f * kcfg::mrt_s_m * (G[1][2][0] - G[1][0][2]);
-      G[1][2][0] = sx + dx;
-      G[1][0][2] = sx - dx;
-      const float sy = 0.5f * kcfg::mrt_s_q * (G[2][1][0] + G[0][1][2]) - fq_scale * fyn;
-      const float dy = 0.5f * kcfg::mrt_s_m * (G[2][1][0] - G[0][1][2]);
-      G[2][1][0] = sy + dy;
-      G[0][1][2] = sy - dy;
-      const float sz = 0.5f * kcfg::mrt_s_q * (G[2][0][1] + G[0][2][1]) - fq_scale * fzn;
-      const float dz = 0.5f * kcfg::mrt_s_m * (G[2][0][1] - G[0][2][1]);
-      G[2][0][1] = sz + dz;
-      G[0][2][1] = sz - dz;
+      G[1][0][0] = 0.5f * fxn;
+      G[0][1][0] = 0.5f * fyn;
+      G[0][0][1] = 0.5f * fzn;
+      G[1][2][0] = (1.0f / 6.0f) * fxn;
+      G[1][0][2] = (1.0f / 6.0f) * fxn;
+      G[2][1][0] = (1.0f / 6.0f) * fyn;
+      G[0][1][2] = (1.0f / 6.0f) * fyn;
+      G[2][0][1] = (1.0f / 6.0f) * fzn;
+      G[0][2][1] = (1.0f / 6.0f) * fzn;
+      G[1][2][2] = (1.0f / 18.0f) * fxn;
+      G[2][1][2] = (1.0f / 18.0f) * fyn;
+      G[2][2][1] = (1.0f / 18.0f) * fzn;
 #else
-      const float sx = 0.5f * kcfg::mrt_s_q * (G[1][2][0] + G[1][0][2]);
-      const float dx = 0.5f * kcfg::mrt_s_m * (G[1][2][0] - G[1][0][2]);
-      G[1][2][0] = sx + dx;
-      G[1][0][2] = sx - dx;
-      const float sy = 0.5f * kcfg::mrt_s_q * (G[2][1][0] + G[0][1][2]);
-      const float dy = 0.5f * kcfg::mrt_s_m * (G[2][1][0] - G[0][1][2]);
-      G[2][1][0] = sy + dy;
-      G[0][1][2] = sy - dy;
-      const float sz = 0.5f * kcfg::mrt_s_q * (G[2][0][1] + G[0][2][1]);
-      const float dz = 0.5f * kcfg::mrt_s_m * (G[2][0][1] - G[0][2][1]);
-      G[2][0][1] = sz + dz;
-      G[0][2][1] = sz - dz;
+      G[1][0][0] = 0.0f;
+      G[0][1][0] = 0.0f;
+      G[0][0][1] = 0.0f;
+      G[1][2][0] = 0.0f;
+      G[1][0][2] = 0.0f;
+      G[2][1][0] = 0.0f;
+      G[0][1][2] = 0.0f;
+      G[2][0][1] = 0.0f;
+      G[0][2][1] = 0.0f;
+      G[1][2][2] = 0.0f;
+      G[2][1][2] = 0.0f;
+      G[2][2][1] = 0.0f;
 #endif
-    }
-    G[1][1][1] *= kcfg::mrt_s_m;
-    // 4th-order pure/mixed even central moments with exact linearized cumulant
-    // separation (C_220 = K_220 - (dxx+dyy)/3, C_211 = K_211 - dyz/3,
-    // C_222 = K_222 - (dxx+dyy+dzz)/9): relaxes the cumulant C at s_pi/s_eps
-    // while preserving exact 2nd-order stress coupling (identical to SRT/TRT at
-    // s=w and unconditionally 3D Von Neumann stable at s=1.0).
-    {
-      const float c220 = G[2][2][0] - (1.0f / 3.0f) * (dxx_pre + dyy_pre);
-      const float c202 = G[2][0][2] - (1.0f / 3.0f) * (dxx_pre + dzz_pre);
-      const float c022 = G[0][2][2] - (1.0f / 3.0f) * (dyy_pre + dzz_pre);
-      const float mean4 = (c220 + c202 + c022) * (1.0f / 3.0f);
-      const float eps_corr = (kcfg::mrt_s_eps - kcfg::mrt_s_pi) * mean4;
-      G[2][2][0] = (1.0f / 3.0f) * (G[2][0][0] + G[0][2][0]) + fmaf(kcfg::mrt_s_pi, c220, eps_corr);
-      G[2][0][2] = (1.0f / 3.0f) * (G[2][0][0] + G[0][0][2]) + fmaf(kcfg::mrt_s_pi, c202, eps_corr);
-      G[0][2][2] = (1.0f / 3.0f) * (G[0][2][0] + G[0][0][2]) + fmaf(kcfg::mrt_s_pi, c022, eps_corr);
-    }
-    G[2][1][1] = (1.0f / 3.0f) * G[0][1][1] + kcfg::mrt_s_pi * (G[2][1][1] - (1.0f / 3.0f) * dyz_pre);
-    G[1][2][1] = (1.0f / 3.0f) * G[1][0][1] + kcfg::mrt_s_pi * (G[1][2][1] - (1.0f / 3.0f) * dxz_pre);
-    G[1][1][2] = (1.0f / 3.0f) * G[1][1][0] + kcfg::mrt_s_pi * (G[1][1][2] - (1.0f / 3.0f) * dxy_pre);
-    // 5th-order odd (s_m, with exact forcing) and 6th-order even (s_eps).
-#ifdef VOLUME_FORCE
-    {
-      const float f5_scale = (1.0f - 0.5f * kcfg::mrt_s_m) * (1.0f / 9.0f);
-      G[1][2][2] = fmaf(kcfg::mrt_s_m, G[1][2][2], -f5_scale * fxn);
-      G[2][1][2] = fmaf(kcfg::mrt_s_m, G[2][1][2], -f5_scale * fyn);
-      G[2][2][1] = fmaf(kcfg::mrt_s_m, G[2][2][1], -f5_scale * fzn);
-    }
-#else
-    G[1][2][2] *= kcfg::mrt_s_m;
-    G[2][1][2] *= kcfg::mrt_s_m;
-    G[2][2][1] *= kcfg::mrt_s_m;
-#endif
-    G[2][2][2] = (1.0f / 9.0f) * (G[2][0][0] + G[0][2][0] + G[0][0][2]) +
-                 kcfg::mrt_s_eps * (G[2][2][2] - (1.0f / 9.0f) * (dxx_pre + dyy_pre + dzz_pre));
-    // Inverse 3D separable central-moment transform: (m0, m1, m2) -> (gm, g0, gp).
+      G[2][0][0] = kxx;
+      G[0][2][0] = kyy;
+      G[0][0][2] = kzz;
+      G[1][1][0] = kxy;
+      G[0][1][1] = kyz;
+      G[1][0][1] = kxz;
+      G[1][1][1] = 0.0f;
+      G[2][2][0] = (1.0f / 3.0f) * (kxx + kyy);
+      G[2][0][2] = (1.0f / 3.0f) * (kxx + kzz);
+      G[0][2][2] = (1.0f / 3.0f) * (kyy + kzz);
+      G[2][1][1] = (1.0f / 3.0f) * kyz;
+      G[1][2][1] = (1.0f / 3.0f) * kxz;
+      G[1][1][2] = (1.0f / 3.0f) * kxy;
+      G[2][2][2] = (1.0f / 9.0f) * (kxx + kyy + kzz);
+
+      // Inverse 3D separable central-moment transform: G holds f_post - f_eq.
 #pragma unroll
-    for (int ix = 0; ix < 3; ++ix) {
+      for (int ix = 0; ix < 3; ++ix) {
+#pragma unroll
+        for (int iy = 0; iy < 3; ++iy) {
+          const float m0 = G[ix][iy][0], m1 = G[ix][iy][1], m2 = G[ix][iy][2];
+          const float s1 = fmaf(uzn, m0, m1);
+          const float s2 = fmaf(uz2, m0, fmaf(2.0f * uzn, m1, m2));
+          G[ix][iy][0] = 0.5f * (s2 - s1);
+          G[ix][iy][1] = m0 - s2;
+          G[ix][iy][2] = 0.5f * (s2 + s1);
+        }
+      }
+#pragma unroll
+      for (int ix = 0; ix < 3; ++ix) {
+#pragma unroll
+        for (int iz = 0; iz < 3; ++iz) {
+          const float m0 = G[ix][0][iz], m1 = G[ix][1][iz], m2 = G[ix][2][iz];
+          const float s1 = fmaf(uyn, m0, m1);
+          const float s2 = fmaf(uy2, m0, fmaf(2.0f * uyn, m1, m2));
+          G[ix][0][iz] = 0.5f * (s2 - s1);
+          G[ix][1][iz] = m0 - s2;
+          G[ix][2][iz] = 0.5f * (s2 + s1);
+        }
+      }
 #pragma unroll
       for (int iy = 0; iy < 3; ++iy) {
-        const float m0 = G[ix][iy][0], m1 = G[ix][iy][1], m2 = G[ix][iy][2];
-        const float s1 = fmaf(uzn, m0, m1);
-        const float s2 = fmaf(uz2, m0, fmaf(2.0f * uzn, m1, m2));
-        G[ix][iy][0] = 0.5f * (s2 - s1);
-        G[ix][iy][1] = m0 - s2;
-        G[ix][iy][2] = 0.5f * (s2 + s1);
+#pragma unroll
+        for (int iz = 0; iz < 3; ++iz) {
+          const float m0 = G[0][iy][iz], m1 = G[1][iy][iz], m2 = G[2][iy][iz];
+          const float s1 = fmaf(uxn, m0, m1);
+          const float s2 = fmaf(ux2, m0, fmaf(2.0f * uxn, m1, m2));
+          G[0][iy][iz] = 0.5f * (s2 - s1);
+          G[1][iy][iz] = m0 - s2;
+          G[2][iy][iz] = 0.5f * (s2 + s1);
+        }
       }
-    }
-#pragma unroll
-    for (int ix = 0; ix < 3; ++ix) {
-#pragma unroll
-      for (int iz = 0; iz < 3; ++iz) {
-        const float m0 = G[ix][0][iz], m1 = G[ix][1][iz], m2 = G[ix][2][iz];
-        const float s1 = fmaf(uyn, m0, m1);
-        const float s2 = fmaf(uy2, m0, fmaf(2.0f * uyn, m1, m2));
-        G[ix][0][iz] = 0.5f * (s2 - s1);
-        G[ix][1][iz] = m0 - s2;
-        G[ix][2][iz] = 0.5f * (s2 + s1);
+      {
+        const float d0 = dx1[1] * (4.0f / 9.0f) + dy1[1] * (4.0f / 9.0f) + dz1[1] * (4.0f / 9.0f) +
+                         (dx1[1] * dy1[1] + dx1[1] * dz1[1] + dy1[1] * dz1[1]) * (2.0f / 3.0f) +
+                         dx1[1] * dy1[1] * dz1[1];
+        ddf_store(fi, ddf_slot(n, 0u), fmaf(rhon, d0, kcfg::w0 * rhom1) + G[1][1][1]);
       }
-    }
 #pragma unroll
-    for (int iy = 0; iy < 3; ++iy) {
-#pragma unroll
-      for (int iz = 0; iz < 3; ++iz) {
-        const float m0 = G[0][iy][iz], m1 = G[1][iy][iz], m2 = G[2][iy][iz];
-        const float s1 = fmaf(uxn, m0, m1);
-        const float s2 = fmaf(ux2, m0, fmaf(2.0f * uxn, m1, m2));
-        G[0][iy][iz] = 0.5f * (s2 - s1);
-        G[1][iy][iz] = m0 - s2;
-        G[2][iy][iz] = 0.5f * (s2 + s1);
+      for (uint q = 1u; q < 27u; q += 2u) {
+        const int px = vel_cx(q) + 1;
+        const int py = vel_cy(q) + 1;
+        const int pz = vel_cz(q) + 1;
+        const int mx = 2 - px;
+        const int my = 2 - py;
+        const int mz = 2 - pz;
+        const float wi = mom_weight(q);
+        const float dp = dx1[px] * wx1[py] * wx1[pz] + wx1[px] * dy1[py] * wx1[pz] + wx1[px] * wx1[py] * dz1[pz] +
+                         dx1[px] * dy1[py] * wx1[pz] + dx1[px] * wx1[py] * dz1[pz] + wx1[px] * dy1[py] * dz1[pz] +
+                         dx1[px] * dy1[py] * dz1[pz];
+        const float dm = dx1[mx] * wx1[my] * wx1[mz] + wx1[mx] * dy1[my] * wx1[mz] + wx1[mx] * wx1[my] * dz1[mz] +
+                         dx1[mx] * dy1[my] * wx1[mz] + dx1[mx] * wx1[my] * dz1[mz] + wx1[mx] * dy1[my] * dz1[mz] +
+                         dx1[mx] * dy1[my] * dz1[mz];
+        const float out_p = fmaf(rhon, dp, wi * rhom1) + G[px][py][pz];
+        const float out_m = fmaf(rhon, dm, wi * rhom1) + G[mx][my][mz];
+        const uint slot_self = odd_step ? q : (q + 1u);
+        const uint slot_nb = odd_step ? (q + 1u) : q;
+        ddf_store(fi, ddf_slot(neighbor_cell(o, q), slot_nb), out_p);
+        ddf_store(fi, ddf_slot(n, slot_self), out_m);
       }
-    }
-    ddf_store(fi, ddf_slot(n, 0u), fhn[0] - G[1][1][1]);
+    } else {
+      // General arbitrary-rate D3Q27 central-moment MRT path.
+      float G[3][3][3];
+      {
+        const float d0 = dx1[1] * (4.0f / 9.0f) + dy1[1] * (4.0f / 9.0f) + dz1[1] * (4.0f / 9.0f) +
+                         (dx1[1] * dy1[1] + dx1[1] * dz1[1] + dy1[1] * dz1[1]) * (2.0f / 3.0f) +
+                         dx1[1] * dy1[1] * dz1[1];
+        const float feq0 = fmaf(rhon, d0, kcfg::w0 * rhom1);
+        G[1][1][1] = fhn[0] - feq0;
+      }
 #pragma unroll
-    for (uint q = 1u; q < 27u; q += 2u) {
-      const int px = vel_cx(q) + 1;
-      const int py = vel_cy(q) + 1;
-      const int pz = vel_cz(q) + 1;
-      const float out_p = fhn[q] - G[px][py][pz];
-      const float out_m = fhn[q + 1u] - G[2 - px][2 - py][2 - pz];
-      const uint slot_self = odd_step ? q : (q + 1u);
-      const uint slot_nb = odd_step ? (q + 1u) : q;
-      ddf_store(fi, ddf_slot(neighbor_cell(o, q), slot_nb), out_p);
-      ddf_store(fi, ddf_slot(n, slot_self), out_m);
+      for (uint q = 1u; q < 27u; q += 2u) {
+        const int px = vel_cx(q) + 1;
+        const int py = vel_cy(q) + 1;
+        const int pz = vel_cz(q) + 1;
+        const int mx = 2 - px;
+        const int my = 2 - py;
+        const int mz = 2 - pz;
+        const float wi = mom_weight(q);
+        const float dp = dx1[px] * wx1[py] * wx1[pz] + wx1[px] * dy1[py] * wx1[pz] + wx1[px] * wx1[py] * dz1[pz] +
+                         dx1[px] * dy1[py] * wx1[pz] + dx1[px] * wx1[py] * dz1[pz] + wx1[px] * dy1[py] * dz1[pz] +
+                         dx1[px] * dy1[py] * dz1[pz];
+        const float dm = dx1[mx] * wx1[my] * wx1[mz] + wx1[mx] * dy1[my] * wx1[mz] + wx1[mx] * wx1[my] * dz1[mz] +
+                         dx1[mx] * dy1[my] * wx1[mz] + dx1[mx] * wx1[my] * dz1[mz] + wx1[mx] * dy1[my] * dz1[mz] +
+                         dx1[mx] * dy1[my] * dz1[mz];
+        G[px][py][pz] = fhn[q] - fmaf(rhon, dp, wi * rhom1);
+        G[mx][my][mz] = fhn[q + 1u] - fmaf(rhon, dm, wi * rhom1);
+      }
+      // Forward 3D separable central-moment transform: (gm, g0, gp) -> (m0, m1, m2).
+#pragma unroll
+      for (int iy = 0; iy < 3; ++iy) {
+#pragma unroll
+        for (int iz = 0; iz < 3; ++iz) {
+          const float gm = G[0][iy][iz], g0 = G[1][iy][iz], gp = G[2][iy][iz];
+          const float m0 = gm + g0 + gp;
+          const float s1 = gp - gm;
+          const float s2 = gp + gm;
+          G[0][iy][iz] = m0;
+          G[1][iy][iz] = fmaf(-uxn, m0, s1);
+          G[2][iy][iz] = fmaf(ux2, m0, fmaf(-2.0f * uxn, s1, s2));
+        }
+      }
+#pragma unroll
+      for (int ix = 0; ix < 3; ++ix) {
+#pragma unroll
+        for (int iz = 0; iz < 3; ++iz) {
+          const float gm = G[ix][0][iz], g0 = G[ix][1][iz], gp = G[ix][2][iz];
+          const float m0 = gm + g0 + gp;
+          const float s1 = gp - gm;
+          const float s2 = gp + gm;
+          G[ix][0][iz] = m0;
+          G[ix][1][iz] = fmaf(-uyn, m0, s1);
+          G[ix][2][iz] = fmaf(uy2, m0, fmaf(-2.0f * uyn, s1, s2));
+        }
+      }
+#pragma unroll
+      for (int ix = 0; ix < 3; ++ix) {
+#pragma unroll
+        for (int iy = 0; iy < 3; ++iy) {
+          const float gm = G[ix][iy][0], g0 = G[ix][iy][1], gp = G[ix][iy][2];
+          const float m0 = gm + g0 + gp;
+          const float s1 = gp - gm;
+          const float s2 = gp + gm;
+          G[ix][iy][0] = m0;
+          G[ix][iy][1] = fmaf(-uzn, m0, s1);
+          G[ix][iy][2] = fmaf(uz2, m0, fmaf(-2.0f * uzn, s1, s2));
+        }
+      }
+      // G now holds non-equilibrium central moments K^{neq} = K(f) - K^{eq}.
+      // Compute post-collision decrement dK so f_post = f - K^{-1}(dK).
+      G[0][0][0] = 0.0f;
+#ifdef VOLUME_FORCE
+      G[1][0][0] = -fxn;
+      G[0][1][0] = -fyn;
+      G[0][0][1] = -fzn;
+#else
+      G[1][0][0] = 0.0f;
+      G[0][1][0] = 0.0f;
+      G[0][0][1] = 0.0f;
+#endif
+      // 2nd-order central moments (already carry exact +0.5*(u_a F_b + u_b F_a)).
+      const float dxx_pre = G[2][0][0], dyy_pre = G[0][2][0], dzz_pre = G[0][0][2];
+      const float dxy_pre = G[1][1][0], dyz_pre = G[0][1][1], dxz_pre = G[1][0][1];
+      {
+        const float mean2 = (dxx_pre + dyy_pre + dzz_pre) * (1.0f / 3.0f);
+        const float bulk_corr = (kcfg::mrt_s_e - w) * mean2;
+        G[2][0][0] = fmaf(w, dxx_pre, bulk_corr);
+        G[0][2][0] = fmaf(w, dyy_pre, bulk_corr);
+        G[0][0][2] = fmaf(w, dzz_pre, bulk_corr);
+      }
+      G[1][1][0] = w * dxy_pre;
+      G[0][1][1] = w * dyz_pre;
+      G[1][0][1] = w * dxz_pre;
+      // 3rd-order central moments (energy flux s_q with exact forcing, ghost s_m).
+      {
+#ifdef VOLUME_FORCE
+        const float fq_scale = (1.0f - 0.5f * kcfg::mrt_s_q) * (1.0f / 3.0f);
+        const float sx = 0.5f * kcfg::mrt_s_q * (G[1][2][0] + G[1][0][2]) - fq_scale * fxn;
+        const float dx = 0.5f * kcfg::mrt_s_m * (G[1][2][0] - G[1][0][2]);
+        G[1][2][0] = sx + dx;
+        G[1][0][2] = sx - dx;
+        const float sy = 0.5f * kcfg::mrt_s_q * (G[2][1][0] + G[0][1][2]) - fq_scale * fyn;
+        const float dy = 0.5f * kcfg::mrt_s_m * (G[2][1][0] - G[0][1][2]);
+        G[2][1][0] = sy + dy;
+        G[0][1][2] = sy - dy;
+        const float sz = 0.5f * kcfg::mrt_s_q * (G[2][0][1] + G[0][2][1]) - fq_scale * fzn;
+        const float dz = 0.5f * kcfg::mrt_s_m * (G[2][0][1] - G[0][2][1]);
+        G[2][0][1] = sz + dz;
+        G[0][2][1] = sz - dz;
+#else
+        const float sx = 0.5f * kcfg::mrt_s_q * (G[1][2][0] + G[1][0][2]);
+        const float dx = 0.5f * kcfg::mrt_s_m * (G[1][2][0] - G[1][0][2]);
+        G[1][2][0] = sx + dx;
+        G[1][0][2] = sx - dx;
+        const float sy = 0.5f * kcfg::mrt_s_q * (G[2][1][0] + G[0][1][2]);
+        const float dy = 0.5f * kcfg::mrt_s_m * (G[2][1][0] - G[0][1][2]);
+        G[2][1][0] = sy + dy;
+        G[0][1][2] = sy - dy;
+        const float sz = 0.5f * kcfg::mrt_s_q * (G[2][0][1] + G[0][2][1]);
+        const float dz = 0.5f * kcfg::mrt_s_m * (G[2][0][1] - G[0][2][1]);
+        G[2][0][1] = sz + dz;
+        G[0][2][1] = sz - dz;
+#endif
+      }
+      G[1][1][1] *= kcfg::mrt_s_m;
+      {
+        const float c220 = G[2][2][0] - (1.0f / 3.0f) * (dxx_pre + dyy_pre);
+        const float c202 = G[2][0][2] - (1.0f / 3.0f) * (dxx_pre + dzz_pre);
+        const float c022 = G[0][2][2] - (1.0f / 3.0f) * (dyy_pre + dzz_pre);
+        const float mean4 = (c220 + c202 + c022) * (1.0f / 3.0f);
+        const float eps_corr = (kcfg::mrt_s_eps - kcfg::mrt_s_pi) * mean4;
+        G[2][2][0] = (1.0f / 3.0f) * (G[2][0][0] + G[0][2][0]) + fmaf(kcfg::mrt_s_pi, c220, eps_corr);
+        G[2][0][2] = (1.0f / 3.0f) * (G[2][0][0] + G[0][0][2]) + fmaf(kcfg::mrt_s_pi, c202, eps_corr);
+        G[0][2][2] = (1.0f / 3.0f) * (G[0][2][0] + G[0][0][2]) + fmaf(kcfg::mrt_s_pi, c022, eps_corr);
+      }
+      G[2][1][1] = (1.0f / 3.0f) * G[0][1][1] + kcfg::mrt_s_pi * (G[2][1][1] - (1.0f / 3.0f) * dyz_pre);
+      G[1][2][1] = (1.0f / 3.0f) * G[1][0][1] + kcfg::mrt_s_pi * (G[1][2][1] - (1.0f / 3.0f) * dxz_pre);
+      G[1][1][2] = (1.0f / 3.0f) * G[1][1][0] + kcfg::mrt_s_pi * (G[1][1][2] - (1.0f / 3.0f) * dxy_pre);
+#ifdef VOLUME_FORCE
+      {
+        const float f5_scale = (1.0f - 0.5f * kcfg::mrt_s_m) * (1.0f / 9.0f);
+        G[1][2][2] = fmaf(kcfg::mrt_s_m, G[1][2][2], -f5_scale * fxn);
+        G[2][1][2] = fmaf(kcfg::mrt_s_m, G[2][1][2], -f5_scale * fyn);
+        G[2][2][1] = fmaf(kcfg::mrt_s_m, G[2][2][1], -f5_scale * fzn);
+      }
+#else
+      G[1][2][2] *= kcfg::mrt_s_m;
+      G[2][1][2] *= kcfg::mrt_s_m;
+      G[2][2][1] *= kcfg::mrt_s_m;
+#endif
+      G[2][2][2] = (1.0f / 9.0f) * (G[2][0][0] + G[0][2][0] + G[0][0][2]) +
+                   kcfg::mrt_s_eps * (G[2][2][2] - (1.0f / 9.0f) * (dxx_pre + dyy_pre + dzz_pre));
+      // Inverse 3D separable central-moment transform: (m0, m1, m2) -> (gm, g0, gp).
+#pragma unroll
+      for (int ix = 0; ix < 3; ++ix) {
+#pragma unroll
+        for (int iy = 0; iy < 3; ++iy) {
+          const float m0 = G[ix][iy][0], m1 = G[ix][iy][1], m2 = G[ix][iy][2];
+          const float s1 = fmaf(uzn, m0, m1);
+          const float s2 = fmaf(uz2, m0, fmaf(2.0f * uzn, m1, m2));
+          G[ix][iy][0] = 0.5f * (s2 - s1);
+          G[ix][iy][1] = m0 - s2;
+          G[ix][iy][2] = 0.5f * (s2 + s1);
+        }
+      }
+#pragma unroll
+      for (int ix = 0; ix < 3; ++ix) {
+#pragma unroll
+        for (int iz = 0; iz < 3; ++iz) {
+          const float m0 = G[ix][0][iz], m1 = G[ix][1][iz], m2 = G[ix][2][iz];
+          const float s1 = fmaf(uyn, m0, m1);
+          const float s2 = fmaf(uy2, m0, fmaf(2.0f * uyn, m1, m2));
+          G[ix][0][iz] = 0.5f * (s2 - s1);
+          G[ix][1][iz] = m0 - s2;
+          G[ix][2][iz] = 0.5f * (s2 + s1);
+        }
+      }
+#pragma unroll
+      for (int iy = 0; iy < 3; ++iy) {
+#pragma unroll
+        for (int iz = 0; iz < 3; ++iz) {
+          const float m0 = G[0][iy][iz], m1 = G[1][iy][iz], m2 = G[2][iy][iz];
+          const float s1 = fmaf(uxn, m0, m1);
+          const float s2 = fmaf(ux2, m0, fmaf(2.0f * uxn, m1, m2));
+          G[0][iy][iz] = 0.5f * (s2 - s1);
+          G[1][iy][iz] = m0 - s2;
+          G[2][iy][iz] = 0.5f * (s2 + s1);
+        }
+      }
+      ddf_store(fi, ddf_slot(n, 0u), fhn[0] - G[1][1][1]);
+#pragma unroll
+      for (uint q = 1u; q < 27u; q += 2u) {
+        const int px = vel_cx(q) + 1;
+        const int py = vel_cy(q) + 1;
+        const int pz = vel_cz(q) + 1;
+        const float out_p = fhn[q] - G[px][py][pz];
+        const float out_m = fhn[q + 1u] - G[2 - px][2 - py][2 - pz];
+        const uint slot_self = odd_step ? q : (q + 1u);
+        const uint slot_nb = odd_step ? (q + 1u) : q;
+        ddf_store(fi, ddf_slot(neighbor_cell(o, q), slot_nb), out_p);
+        ddf_store(fi, ddf_slot(n, slot_self), out_m);
+      }
     }
 #else
     // D3Q19 exact 19-moment Central-Moment MRT (De Rosis 2017, Phys. Rev. E 95, 013310).
@@ -1514,20 +1663,6 @@ extern "C" __global__ void stream_collide(
     const float K_xz = P_xz - uxn * P_z - uzn * P_x + uxz * P_0;
     const float K_yz = P_yz - uyn * P_z - uzn * P_y + uyz * P_0;
 
-    const float K_xyy = P_xyy - 2.0f * uyn * P_xy - uxn * P_yy + 2.0f * uxy * P_y + uy2 * P_x - uxn * uy2 * P_0;
-    const float K_xzz = P_xzz - 2.0f * uzn * P_xz - uxn * P_zz + 2.0f * uxz * P_z + uz2 * P_x - uxn * uz2 * P_0;
-    const float K_xxy = P_xxy - 2.0f * uxn * P_xy - uyn * P_xx + 2.0f * uxy * P_x + ux2 * P_y - ux2 * uyn * P_0;
-    const float K_yzz = P_yzz - 2.0f * uzn * P_yz - uyn * P_zz + 2.0f * uyz * P_z + uz2 * P_y - uyn * uz2 * P_0;
-    const float K_xxz = P_xxz - 2.0f * uxn * P_xz - uzn * P_xx + 2.0f * uxz * P_x + ux2 * P_z - ux2 * uzn * P_0;
-    const float K_yyz = P_yyz - 2.0f * uyn * P_yz - uzn * P_yy + 2.0f * uyz * P_y + uy2 * P_z - uy2 * uzn * P_0;
-
-    const float K_xxyy = P_xxyy - 2.0f * uxn * P_xyy - 2.0f * uyn * P_xxy + ux2 * P_yy + uy2 * P_xx +
-                         4.0f * uxy * P_xy - 2.0f * uxn * uy2 * P_x - 2.0f * ux2 * uyn * P_y + ux2 * uy2 * P_0;
-    const float K_xxzz = P_xxzz - 2.0f * uxn * P_xzz - 2.0f * uzn * P_xxz + ux2 * P_zz + uz2 * P_xx +
-                         4.0f * uxz * P_xz - 2.0f * uxn * uz2 * P_x - 2.0f * ux2 * uzn * P_z + ux2 * uz2 * P_0;
-    const float K_yyzz = P_yyzz - 2.0f * uyn * P_yzz - 2.0f * uzn * P_yyz + uy2 * P_zz + uz2 * P_yy +
-                         4.0f * uyz * P_yz - 2.0f * uyn * uz2 * P_y - 2.0f * uy2 * uzn * P_z + uy2 * uz2 * P_0;
-
     // Central-moment collision (exact Maxwellian equilibria: K_2=rho/3, K_3=0).
     const float rho_third = rhon * (1.0f / 3.0f);
     const float om_w = 1.0f - w;
@@ -1553,64 +1688,102 @@ extern "C" __global__ void stream_collide(
     const float Kp_yz = om_w * K_yz;
 
     // 3rd-order: energy-flux sum relaxes at s_q (with exact forcing), ghost diff at s_m.
-    const float om_sq = 1.0f - kcfg::mrt_s_q;
-    const float om_sm = 1.0f - kcfg::mrt_s_m;
+    // When s_q == 1 && s_m == 1, pre-collision K_3 cancels identically.
+    float Kp_xyy, Kp_xzz, Kp_xxy, Kp_yzz, Kp_xxz, Kp_yyz;
+    if constexpr (kcfg::mrt_s_q == 1.0f && kcfg::mrt_s_m == 1.0f) {
 #ifdef VOLUME_FORCE
-    const float fq_c = (1.0f - 0.5f * kcfg::mrt_s_q) * (1.0f / 3.0f);
-    const float qx_p = fmaf(0.5f * om_sq, K_xyy + K_xzz, fq_c * fxn);
-    const float mx_p = 0.5f * om_sm * (K_xyy - K_xzz);
-    const float qy_p = fmaf(0.5f * om_sq, K_xxy + K_yzz, fq_c * fyn);
-    const float my_p = 0.5f * om_sm * (K_xxy - K_yzz);
-    const float qz_p = fmaf(0.5f * om_sq, K_xxz + K_yyz, fq_c * fzn);
-    const float mz_p = 0.5f * om_sm * (K_xxz - K_yyz);
+      const float fq_c = (1.0f / 6.0f);
+      Kp_xyy = fq_c * fxn;
+      Kp_xzz = fq_c * fxn;
+      Kp_xxy = fq_c * fyn;
+      Kp_yzz = fq_c * fyn;
+      Kp_xxz = fq_c * fzn;
+      Kp_yyz = fq_c * fzn;
 #else
-    const float qx_p = 0.5f * om_sq * (K_xyy + K_xzz);
-    const float mx_p = 0.5f * om_sm * (K_xyy - K_xzz);
-    const float qy_p = 0.5f * om_sq * (K_xxy + K_yzz);
-    const float my_p = 0.5f * om_sm * (K_xxy - K_yzz);
-    const float qz_p = 0.5f * om_sq * (K_xxz + K_yyz);
-    const float mz_p = 0.5f * om_sm * (K_xxz - K_yyz);
+      Kp_xyy = 0.0f;
+      Kp_xzz = 0.0f;
+      Kp_xxy = 0.0f;
+      Kp_yzz = 0.0f;
+      Kp_xxz = 0.0f;
+      Kp_yyz = 0.0f;
 #endif
-    const float Kp_xyy = qx_p + mx_p;
-    const float Kp_xzz = qx_p - mx_p;
-    const float Kp_xxy = qy_p + my_p;
-    const float Kp_yzz = qy_p - my_p;
-    const float Kp_xxz = qz_p + mz_p;
-    const float Kp_yyz = qz_p - mz_p;
+    } else {
+      const float K_xyy = P_xyy - 2.0f * uyn * P_xy - uxn * P_yy + 2.0f * uxy * P_y + uy2 * P_x - uxn * uy2 * P_0;
+      const float K_xzz = P_xzz - 2.0f * uzn * P_xz - uxn * P_zz + 2.0f * uxz * P_z + uz2 * P_x - uxn * uz2 * P_0;
+      const float K_xxy = P_xxy - 2.0f * uxn * P_xy - uyn * P_xx + 2.0f * uxy * P_x + ux2 * P_y - ux2 * uyn * P_0;
+      const float K_yzz = P_yzz - 2.0f * uzn * P_yz - uyn * P_zz + 2.0f * uyz * P_z + uz2 * P_y - uyn * uz2 * P_0;
+      const float K_xxz = P_xxz - 2.0f * uxn * P_xz - uzn * P_xx + 2.0f * uxz * P_x + ux2 * P_z - ux2 * uzn * P_0;
+      const float K_yyz = P_yyz - 2.0f * uyn * P_yz - uzn * P_yy + 2.0f * uyz * P_y + uy2 * P_z - uy2 * uzn * P_0;
+      const float om_sq = 1.0f - kcfg::mrt_s_q;
+      const float om_sm = 1.0f - kcfg::mrt_s_m;
+#ifdef VOLUME_FORCE
+      const float fq_c = (1.0f - 0.5f * kcfg::mrt_s_q) * (1.0f / 3.0f);
+      const float qx_p = fmaf(0.5f * om_sq, K_xyy + K_xzz, fq_c * fxn);
+      const float mx_p = 0.5f * om_sm * (K_xyy - K_xzz);
+      const float qy_p = fmaf(0.5f * om_sq, K_xxy + K_yzz, fq_c * fyn);
+      const float my_p = 0.5f * om_sm * (K_xxy - K_yzz);
+      const float qz_p = fmaf(0.5f * om_sq, K_xxz + K_yyz, fq_c * fzn);
+      const float mz_p = 0.5f * om_sm * (K_xxz - K_yyz);
+#else
+      const float qx_p = 0.5f * om_sq * (K_xyy + K_xzz);
+      const float mx_p = 0.5f * om_sm * (K_xyy - K_xzz);
+      const float qy_p = 0.5f * om_sq * (K_xxy + K_yzz);
+      const float my_p = 0.5f * om_sm * (K_xxy - K_yzz);
+      const float qz_p = 0.5f * om_sq * (K_xxz + K_yyz);
+      const float mz_p = 0.5f * om_sm * (K_xxz - K_yyz);
+#endif
+      Kp_xyy = qx_p + mx_p;
+      Kp_xzz = qx_p - mx_p;
+      Kp_xxy = qy_p + my_p;
+      Kp_yzz = qy_p - my_p;
+      Kp_xxz = qz_p + mz_p;
+      Kp_yyz = qz_p - mz_p;
+    }
 
-    // 4th-order: exact D3Q19 3rd-order Hermite / cumulant separation coupling
-    // 2nd-order non-equilibrium stress into K_xxyy/K_xxzz/K_yyzz. Relaxes the
-    // 4th-order cumulant residual C4 = K4 - K4_target(K2) at s_pi/s_eps, so
-    // s=w matches SRT/TRT and s=1.0 projects cleanly onto the H^(3) manifold.
-    const float om_spi = 1.0f - kcfg::mrt_s_pi;
-    const float dxx_pre = K_xx - rho_third;
-    const float dyy_pre = K_yy - rho_third;
-    const float dzz_pre = K_zz - rho_third;
+    // 4th-order: exact D3Q19 3rd-order Hermite / cumulant separation.
+    // When s_pi == 1 && s_eps == 1, pre-collision K_4 cancels identically.
     const float dxx_post = Kp_xx - rho_third;
     const float dyy_post = Kp_yy - rho_third;
     const float dzz_post = Kp_zz - rho_third;
     const float K_xxyy_eq0 = rhon * (1.0f / 9.0f - (1.0f / 6.0f) * uz2 - ux2 * uy2);
     const float K_xxzz_eq0 = rhon * (1.0f / 9.0f - (1.0f / 6.0f) * uy2 - ux2 * uz2);
     const float K_yyzz_eq0 = rhon * (1.0f / 9.0f - (1.0f / 6.0f) * ux2 - uy2 * uz2);
-    const float K_xxyy_pre = K_xxyy_eq0 + (1.0f / 3.0f) * (dxx_pre + dyy_pre) - (1.0f / 6.0f) * dzz_pre -
-                             (ux2 * dyy_pre + uy2 * dxx_pre + 4.0f * uxy * K_xy);
-    const float K_xxzz_pre = K_xxzz_eq0 + (1.0f / 3.0f) * (dxx_pre + dzz_pre) - (1.0f / 6.0f) * dyy_pre -
-                             (ux2 * dzz_pre + uz2 * dxx_pre + 4.0f * uxz * K_xz);
-    const float K_yyzz_pre = K_yyzz_eq0 + (1.0f / 3.0f) * (dyy_pre + dzz_pre) - (1.0f / 6.0f) * dxx_pre -
-                             (uy2 * dzz_pre + uz2 * dyy_pre + 4.0f * uyz * K_yz);
     const float K_xxyy_post = K_xxyy_eq0 + (1.0f / 3.0f) * (dxx_post + dyy_post) - (1.0f / 6.0f) * dzz_post -
                               (ux2 * dyy_post + uy2 * dxx_post + 4.0f * uxy * Kp_xy);
     const float K_xxzz_post = K_xxzz_eq0 + (1.0f / 3.0f) * (dxx_post + dzz_post) - (1.0f / 6.0f) * dyy_post -
                               (ux2 * dzz_post + uz2 * dxx_post + 4.0f * uxz * Kp_xz);
     const float K_yyzz_post = K_yyzz_eq0 + (1.0f / 3.0f) * (dyy_post + dzz_post) - (1.0f / 6.0f) * dxx_post -
                               (uy2 * dzz_post + uz2 * dyy_post + 4.0f * uyz * Kp_yz);
-    const float d4_xy = K_xxyy - K_xxyy_pre;
-    const float d4_xz = K_xxzz - K_xxzz_pre;
-    const float d4_yz = K_yyzz - K_yyzz_pre;
-    const float eps_shift = (kcfg::mrt_s_pi - kcfg::mrt_s_eps) * (1.0f / 3.0f) * (d4_xy + d4_xz + d4_yz);
-    const float Kp_xxyy = K_xxyy_post + fmaf(om_spi, d4_xy, eps_shift);
-    const float Kp_xxzz = K_xxzz_post + fmaf(om_spi, d4_xz, eps_shift);
-    const float Kp_yyzz = K_yyzz_post + fmaf(om_spi, d4_yz, eps_shift);
+    float Kp_xxyy, Kp_xxzz, Kp_yyzz;
+    if constexpr (kcfg::mrt_s_pi == 1.0f && kcfg::mrt_s_eps == 1.0f) {
+      Kp_xxyy = K_xxyy_post;
+      Kp_xxzz = K_xxzz_post;
+      Kp_yyzz = K_yyzz_post;
+    } else {
+      const float K_xxyy = P_xxyy - 2.0f * uxn * P_xyy - 2.0f * uyn * P_xxy + ux2 * P_yy + uy2 * P_xx +
+                           4.0f * uxy * P_xy - 2.0f * uxn * uy2 * P_x - 2.0f * ux2 * uyn * P_y + ux2 * uy2 * P_0;
+      const float K_xxzz = P_xxzz - 2.0f * uxn * P_xzz - 2.0f * uzn * P_xxz + ux2 * P_zz + uz2 * P_xx +
+                           4.0f * uxz * P_xz - 2.0f * uxn * uz2 * P_x - 2.0f * ux2 * uzn * P_z + ux2 * uz2 * P_0;
+      const float K_yyzz = P_yyzz - 2.0f * uyn * P_yzz - 2.0f * uzn * P_yyz + uy2 * P_zz + uz2 * P_yy +
+                           4.0f * uyz * P_yz - 2.0f * uyn * uz2 * P_y - 2.0f * uy2 * uzn * P_z + uy2 * uz2 * P_0;
+      const float om_spi = 1.0f - kcfg::mrt_s_pi;
+      const float dxx_pre = K_xx - rho_third;
+      const float dyy_pre = K_yy - rho_third;
+      const float dzz_pre = K_zz - rho_third;
+      const float K_xxyy_pre = K_xxyy_eq0 + (1.0f / 3.0f) * (dxx_pre + dyy_pre) - (1.0f / 6.0f) * dzz_pre -
+                               (ux2 * dyy_pre + uy2 * dxx_pre + 4.0f * uxy * K_xy);
+      const float K_xxzz_pre = K_xxzz_eq0 + (1.0f / 3.0f) * (dxx_pre + dzz_pre) - (1.0f / 6.0f) * dyy_pre -
+                               (ux2 * dzz_pre + uz2 * dxx_pre + 4.0f * uxz * K_xz);
+      const float K_yyzz_pre = K_yyzz_eq0 + (1.0f / 3.0f) * (dyy_pre + dzz_pre) - (1.0f / 6.0f) * dxx_pre -
+                               (uy2 * dzz_pre + uz2 * dyy_pre + 4.0f * uyz * K_yz);
+      const float d4_xy = K_xxyy - K_xxyy_pre;
+      const float d4_xz = K_xxzz - K_xxzz_pre;
+      const float d4_yz = K_yyzz - K_yyzz_pre;
+      const float eps_shift = (kcfg::mrt_s_pi - kcfg::mrt_s_eps) * (1.0f / 3.0f) * (d4_xy + d4_xz + d4_yz);
+      Kp_xxyy = K_xxyy_post + fmaf(om_spi, d4_xy, eps_shift);
+      Kp_xxzz = K_xxzz_post + fmaf(om_spi, d4_xz, eps_shift);
+      Kp_yyzz = K_yyzz_post + fmaf(om_spi, d4_yz, eps_shift);
+    }
 
     // Exact inverse binomial shift (u -> -u): post-collision central moments -> raw moments.
     const float Pp_x = Kp_x + uxn * Kp_0;
@@ -1750,11 +1923,10 @@ extern "C" __global__ void update_fields(const ddf_elem_t *fi, float *rho, float
 #endif
       const uchar flagsn = flags[n];
       const uchar flagsn_bo = flagsn & CELL_BOUNDARY_MASK;
-      const uchar flagsn_phase = flagsn & CELL_PHASE_MASK;
 #ifdef SUBGRID
-      if (flagsn_bo != CELL_SOLID && flagsn_phase != CELL_GAS) {
+      if (flagsn_bo != CELL_SOLID && (flagsn & CELL_GAS) == 0u) {
 #else
-  if (flagsn_bo == CELL_SOLID || flagsn_phase == CELL_GAS)
+  if (flagsn_bo == CELL_SOLID || (flagsn & CELL_GAS) != 0u)
     return;
 #endif
         const AxisOffsets o = make_axis_offsets(xyz);
@@ -1784,12 +1956,14 @@ extern "C" __global__ void update_fields(const ddf_elem_t *fi, float *rho, float
         {
           reconstruct_moments(fhn, &rhon, &uxn, &uyn, &uzn);
 #ifdef WALL_MODEL
+          if ((flagsn & CELL_RT_WALL_ADJ) != 0u) {
 #ifdef WALL_MODEL_IBM
-          const uint ibm_face_mask = (uint)wall_model_ibm_mask[n] >> 1u;
+            const uint ibm_face_mask = (flagsn & CELL_RT_IBM) != 0u ? ((uint)wall_model_ibm_mask[n] >> 1u) : 0u;
 #else
-          const uint ibm_face_mask = 0u;
+            const uint ibm_face_mask = 0u;
 #endif
-          apply_wall_model_core(fhn, o, flags, ibm_face_mask, rhon, &uxn, &uyn, &uzn);
+            apply_wall_model_core(fhn, o, flags, ibm_face_mask, rhon, &uxn, &uyn, &uzn);
+          }
 #endif
         }
 
@@ -1830,9 +2004,11 @@ extern "C" __global__ void update_fields(const ddf_elem_t *fi, float *rho, float
 #endif
 
 #ifdef SURFACE_IBM
-        fxn += F_ibm[n];
-        fyn += F_ibm[kcfg::cells + (ulong)n];
-        fzn += F_ibm[2ull * kcfg::cells + (ulong)n];
+        if ((flagsn & CELL_RT_IBM) != 0u) {
+          fxn += F_ibm[n];
+          fyn += F_ibm[kcfg::cells + (ulong)n];
+          fzn += F_ibm[2ull * kcfg::cells + (ulong)n];
+        }
 #endif
 
 #ifdef TEMPERATURE
@@ -1898,7 +2074,8 @@ extern "C" __global__ void update_fields(const ddf_elem_t *fi, float *rho, float
 #ifdef SUBGRID
         if (collect_subgrid_statistics != 0u && !is_eq) {
 #ifdef WALL_MODEL_SGS
-          const float sgs_pref = subgrid_prefactor_at(xyz, wall_model_surface);
+          const float sgs_pref =
+              (flagsn & CELL_RT_WALL_SGS) != 0u ? subgrid_prefactor_at(xyz, wall_model_surface) : kcfg::sgs_prefactor;
 #else
           const float sgs_pref = kcfg::sgs_prefactor;
 #endif
@@ -1934,12 +2111,41 @@ extern "C" __global__ void update_fields(const ddf_elem_t *fi, float *rho, float
       max_rho_nu_t = fmaxf(max_rho_nu_t, __shfl_down_sync(0xFFFFFFFFu, max_rho_nu_t, offset));
       count += __shfl_down_sync(0xFFFFFFFFu, count, offset);
     }
-    if ((threadIdx.x & 31u) == 0u) {
-      atomicAdd(&subgrid_sum[0], sum_nu_t);
-      atomicAdd(&subgrid_sum[1], sum_rho_nu_t);
-      atomicMax((uint *)&subgrid_max[0], __float_as_uint(max_nu_t));
-      atomicMax((uint *)&subgrid_max[1], __float_as_uint(max_rho_nu_t));
-      atomicAdd((unsigned long long *)subgrid_count, (unsigned long long)count);
+    const uint lane = threadIdx.x & 31u;
+    const uint warp = threadIdx.x >> 5u;
+    const uint num_warps = (blockDim.x + 31u) >> 5u;
+    __shared__ double s_sum0[32], s_sum1[32];
+    __shared__ float s_max0[32], s_max1[32];
+    __shared__ ulong s_cnt[32];
+    if (lane == 0u) {
+      s_sum0[warp] = sum_nu_t;
+      s_sum1[warp] = sum_rho_nu_t;
+      s_max0[warp] = max_nu_t;
+      s_max1[warp] = max_rho_nu_t;
+      s_cnt[warp] = count;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+      sum_nu_t = lane < num_warps ? s_sum0[lane] : 0.0;
+      sum_rho_nu_t = lane < num_warps ? s_sum1[lane] : 0.0;
+      max_nu_t = lane < num_warps ? s_max0[lane] : 0.0f;
+      max_rho_nu_t = lane < num_warps ? s_max1[lane] : 0.0f;
+      count = lane < num_warps ? s_cnt[lane] : 0ull;
+#pragma unroll
+      for (uint offset = 16u; offset > 0u; offset >>= 1u) {
+        sum_nu_t += __shfl_down_sync(0xFFFFFFFFu, sum_nu_t, offset);
+        sum_rho_nu_t += __shfl_down_sync(0xFFFFFFFFu, sum_rho_nu_t, offset);
+        max_nu_t = fmaxf(max_nu_t, __shfl_down_sync(0xFFFFFFFFu, max_nu_t, offset));
+        max_rho_nu_t = fmaxf(max_rho_nu_t, __shfl_down_sync(0xFFFFFFFFu, max_rho_nu_t, offset));
+        count += __shfl_down_sync(0xFFFFFFFFu, count, offset);
+      }
+      if (lane == 0u && count > 0ull) {
+        atomicAdd(&subgrid_sum[0], sum_nu_t);
+        atomicAdd(&subgrid_sum[1], sum_rho_nu_t);
+        atomicMax((uint *)&subgrid_max[0], __float_as_uint(max_nu_t));
+        atomicMax((uint *)&subgrid_max[1], __float_as_uint(max_rho_nu_t));
+        atomicAdd((unsigned long long *)subgrid_count, (unsigned long long)count);
+      }
     }
   }
 #endif
@@ -2111,6 +2317,42 @@ extern "C" __global__ void coollbm_halo_unpack_flags(const uint axis, const ulon
   const uint hi = (axis == 0u ? kcfg::nx : (axis == 1u ? kcfg::ny : kcfg::nz)) - 1u;
   flags[cell_linear(face_coord(flat, axis, hi))] = buf_p[flat];
   flags[cell_linear(face_coord(flat, axis, 0u))] = buf_m[flat];
+}
+
+extern "C" __global__ void coollbm_halo_pack_u(const uint axis, const ulong t, float *buf_p, float *buf_m,
+                                               const float *u) {
+  (void)t;
+  const uint flat = (uint)cuda_global_thread_id(0);
+  const uint area = face_area_of(axis);
+  if (flat >= area)
+    return;
+  const uint hi = (axis == 0u ? kcfg::nx : (axis == 1u ? kcfg::ny : kcfg::nz)) - 2u;
+  const cell_idx_t cp = cell_linear(face_coord(flat, axis, hi));
+  const cell_idx_t cm = cell_linear(face_coord(flat, axis, 1u));
+  buf_p[flat] = u[cp];
+  buf_p[area + flat] = u[kcfg::cells + (ulong)cp];
+  buf_p[2u * area + flat] = u[2ull * kcfg::cells + (ulong)cp];
+  buf_m[flat] = u[cm];
+  buf_m[area + flat] = u[kcfg::cells + (ulong)cm];
+  buf_m[2u * area + flat] = u[2ull * kcfg::cells + (ulong)cm];
+}
+
+extern "C" __global__ void coollbm_halo_unpack_u(const uint axis, const ulong t, const float *buf_p,
+                                                 const float *buf_m, float *u) {
+  (void)t;
+  const uint flat = (uint)cuda_global_thread_id(0);
+  const uint area = face_area_of(axis);
+  if (flat >= area)
+    return;
+  const uint hi = (axis == 0u ? kcfg::nx : (axis == 1u ? kcfg::ny : kcfg::nz)) - 1u;
+  const cell_idx_t cp = cell_linear(face_coord(flat, axis, hi));
+  const cell_idx_t cm = cell_linear(face_coord(flat, axis, 0u));
+  u[cp] = buf_p[flat];
+  u[kcfg::cells + (ulong)cp] = buf_p[area + flat];
+  u[2ull * kcfg::cells + (ulong)cp] = buf_p[2u * area + flat];
+  u[cm] = buf_m[flat];
+  u[kcfg::cells + (ulong)cm] = buf_m[area + flat];
+  u[2ull * kcfg::cells + (ulong)cm] = buf_m[2u * area + flat];
 }
 
 #ifdef TEMPERATURE
@@ -2361,18 +2603,24 @@ __device__ __forceinline__ void voxelize_apply_ray(const uint direction, const u
     const uint3 c_cur =
         make_uint3(direction == 0u ? h : xyz.x, direction == 1u ? h : xyz.y, direction == 2u ? h : xyz.z);
     const cell_idx_t cell = cell_linear(c_cur);
-    uchar fl = flags[cell];
-    const float3 p = cell_center_pos(c_cur) + domain_offset;
-    const float3 u_set = make_float3(ux, uy, uz) + cross(make_float3(cx, cy, cz) - p, make_float3(rx, ry, rz));
+    const uchar orig_fl = flags[cell];
+    uchar fl = orig_fl;
     if (inside) {
       fl = (uchar)((fl & ~CELL_BOUNDARY_MASK) | flag);
       if (set_u && flag == CELL_SOLID) {
+        const float3 p = cell_center_pos(c_cur) + domain_offset;
+        const float3 u_set = make_float3(ux, uy, uz) + cross(make_float3(cx, cy, cz) - p, make_float3(rx, ry, rz));
         u[cell] = u_set.x;
         u[kcfg::cells + (ulong)cell] = u_set.y;
         u[2ull * kcfg::cells + (ulong)cell] = u_set.z;
       }
     } else if ((fl & CELL_BOUNDARY_MASK) == CELL_SOLID) {
       const float3 un = make_float3(u[cell], u[kcfg::cells + (ulong)cell], u[2ull * kcfg::cells + (ulong)cell]);
+      float3 u_set = make_float3(0.0f, 0.0f, 0.0f);
+      if (set_u) {
+        const float3 p = cell_center_pos(c_cur) + domain_offset;
+        u_set = make_float3(ux, uy, uz) + cross(make_float3(cx, cy, cz) - p, make_float3(rx, ry, rz));
+      }
       if (un.x == u_set.x && un.y == u_set.y && un.z == u_set.z) {
         if (set_u) {
           const AxisOffsets cell_o = make_axis_offsets(c_cur);
@@ -2384,7 +2632,8 @@ __device__ __forceinline__ void voxelize_apply_ray(const uint direction, const u
                                                                : (uchar)(fl & ~flag);
       }
     }
-    flags[cell] = fl;
+    if (fl != orig_fl)
+      flags[cell] = fl;
   }
 }
 
@@ -2511,68 +2760,159 @@ extern "C" __global__ void finalize_voxelize_and(uchar *flags, float x0, float y
 // Synthetic von Karman turbulence inlet
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ void vk_inlet_apply(const uint use_interp, const float t0, const float t1, const float alpha,
-                                          const ulong point_count, const ulong mode_count, const ulong mode_stride,
-                                          const ulong *point_cell, const uchar *point_face, const float *point_data,
-                                          const float *mode_data, float *u) {
-  const ulong i = cuda_global_thread_id(0);
-  if (i >= point_count)
+// Pre-rotates and (when use_interp != 0) pre-blends time-dependent mode
+// amplitudes once per step into compact 9-float AoS records:
+//   [kx, ky, kz, cx_eff, sx_eff, cy_eff, sy_eff, cz_eff, sz_eff]
+// Using exact angle-addition identities, two-pass stride interpolation
+// collapses into a single __sincosf(spatial) pass per face cell.
+extern "C" __global__ void vk_inlet_prepare_modes(const uint use_interp, const float t0, const float t1,
+                                                  const float alpha, const ulong mode_stride,
+                                                  const float *__restrict__ mode_data,
+                                                  float *__restrict__ active_modes) {
+  const ulong idx = cuda_global_thread_id(0);
+  if (idx >= mode_stride)
     return;
-  const ulong n = point_cell[i];
+  const ulong V = mode_stride;
+  const float kx = mode_data[idx];
+  const float ky = mode_data[V + idx];
+  const float kz = mode_data[2ull * V + idx];
+  const float omega = mode_data[3ull * V + idx];
+  const float cx = mode_data[4ull * V + idx];
+  const float sx = mode_data[5ull * V + idx];
+  const float cy = mode_data[6ull * V + idx];
+  const float sy = mode_data[7ull * V + idx];
+  const float cz = mode_data[8ull * V + idx];
+  const float sz = mode_data[9ull * V + idx];
+
+  float st0, ct0;
+  __sincosf(omega * t0, &st0, &ct0);
+  float cx_eff = fmaf(cx, ct0, sx * st0);
+  float sx_eff = fmaf(sx, ct0, -cx * st0);
+  float cy_eff = fmaf(cy, ct0, sy * st0);
+  float sy_eff = fmaf(sy, ct0, -cy * st0);
+  float cz_eff = fmaf(cz, ct0, sz * st0);
+  float sz_eff = fmaf(sz, ct0, -cz * st0);
+
+  if (use_interp != 0u) {
+    float st1, ct1;
+    __sincosf(omega * t1, &st1, &ct1);
+    const float cx1 = fmaf(cx, ct1, sx * st1);
+    const float sx1 = fmaf(sx, ct1, -cx * st1);
+    const float cy1 = fmaf(cy, ct1, sy * st1);
+    const float sy1 = fmaf(sy, ct1, -cy * st1);
+    const float cz1 = fmaf(cz, ct1, sz * st1);
+    const float sz1 = fmaf(sz, ct1, -cz * st1);
+    cx_eff = fmaf(alpha, cx1 - cx_eff, cx_eff);
+    sx_eff = fmaf(alpha, sx1 - sx_eff, sx_eff);
+    cy_eff = fmaf(alpha, cy1 - cy_eff, cy_eff);
+    sy_eff = fmaf(alpha, sy1 - sy_eff, sy_eff);
+    cz_eff = fmaf(alpha, cz1 - cz_eff, cz_eff);
+    sz_eff = fmaf(alpha, sz1 - sz_eff, sz_eff);
+  }
+
+  float *dst = active_modes + 9ull * idx;
+  dst[0] = kx;
+  dst[1] = ky;
+  dst[2] = kz;
+  dst[3] = cx_eff;
+  dst[4] = sx_eff;
+  dst[5] = cy_eff;
+  dst[6] = sy_eff;
+  dst[7] = cz_eff;
+  dst[8] = sz_eff;
+}
+
+extern "C" __global__ void vk_inlet_apply(const ulong point_count, const ulong mode_count, const ulong mode_stride,
+                                          const ulong *__restrict__ point_cell, const uchar *__restrict__ point_face,
+                                          const float *__restrict__ point_data, const float *__restrict__ active_modes,
+                                          float *__restrict__ u) {
+  const ulong i = cuda_global_thread_id(0);
   const ulong N = point_count;
   const ulong M = mode_count;
-  const ulong V = mode_stride;
-  const ulong fid = (ulong)(point_face[i] & (uchar)0x07u);
-  const float px = point_data[i];
-  const float py = point_data[N + i];
-  const float pz = point_data[2ull * N + i];
-  const float ubx = point_data[3ull * N + i];
-  const float uby = point_data[4ull * N + i];
-  const float ubz = point_data[5ull * N + i];
-  const float sigma = point_data[6ull * N + i];
-  if (fid >= 5ull || !(sigma > 0.0f)) {
-    u[n] = ubx;
-    u[kcfg::cells + n] = uby;
-    u[2ull * kcfg::cells + n] = ubz;
-    return;
+  const bool valid_thread = i < N;
+
+  ulong n = 0ull;
+  ulong fid = 5ull;
+  float px = 0.0f, py = 0.0f, pz = 0.0f;
+  float ubx = 0.0f, uby = 0.0f, ubz = 0.0f, sigma = 0.0f;
+  if (valid_thread) {
+    n = point_cell[i];
+    fid = (ulong)(point_face[i] & (uchar)0x07u);
+    px = point_data[i];
+    py = point_data[N + i];
+    pz = point_data[2ull * N + i];
+    ubx = point_data[3ull * N + i];
+    uby = point_data[4ull * N + i];
+    ubz = point_data[5ull * N + i];
+    sigma = point_data[6ull * N + i];
   }
-  const ulong fbase = fid * M;
+  const bool active = valid_thread && (fid * M < mode_stride) && (sigma > 0.0f);
+
+  // Check if all active threads in this block share the same face realization
+  // (always true when same_realization_all_faces=true and for interior blocks
+  // on any face): enables cooperative shared-memory mode tiling.
+  __shared__ float s_modes[64][9];
+  __shared__ uint s_first_fid;
+  __shared__ uint s_uniform_face;
+  if (threadIdx.x == 0u) {
+    s_first_fid = 0xFFFFFFFFu;
+    s_uniform_face = 1u;
+  }
+  __syncthreads();
+  if (active) {
+    atomicCAS(&s_first_fid, 0xFFFFFFFFu, (uint)fid);
+  }
+  __syncthreads();
+  if (active && (uint)fid != s_first_fid) {
+    s_uniform_face = 0u;
+  }
+  __syncthreads();
+
   float qx = 0.0f, qy = 0.0f, qz = 0.0f;
-  for (ulong m = 0ull; m < M; ++m) {
-    const ulong idx = fbase + m;
-    const float kx = __ldg(&mode_data[idx]);
-    const float ky = __ldg(&mode_data[V + idx]);
-    const float kz = __ldg(&mode_data[2ull * V + idx]);
-    const float omega = __ldg(&mode_data[3ull * V + idx]);
-    const float cx = __ldg(&mode_data[4ull * V + idx]);
-    const float sx = __ldg(&mode_data[5ull * V + idx]);
-    const float cy = __ldg(&mode_data[6ull * V + idx]);
-    const float sy = __ldg(&mode_data[7ull * V + idx]);
-    const float cz = __ldg(&mode_data[8ull * V + idx]);
-    const float sz = __ldg(&mode_data[9ull * V + idx]);
-    const float spatial = fmaf(kx, px, fmaf(ky, py, kz * pz));
-    const float phase0 = fmaf(omega, t0, spatial);
-    float s0, c0;
-    __sincosf(phase0, &s0, &c0);
-    float vx = fmaf(cx, c0, sx * s0);
-    float vy = fmaf(cy, c0, sy * s0);
-    float vz = fmaf(cz, c0, sz * s0);
-    if (use_interp != 0u) {
-      const float phase1 = fmaf(omega, t1, spatial);
-      float s1, c1;
-      __sincosf(phase1, &s1, &c1);
-      const float vx1 = fmaf(cx, c1, sx * s1);
-      const float vy1 = fmaf(cy, c1, sy * s1);
-      const float vz1 = fmaf(cz, c1, sz * s1);
-      vx = fmaf(alpha, vx1 - vx, vx);
-      vy = fmaf(alpha, vy1 - vy, vy);
-      vz = fmaf(alpha, vz1 - vz, vz);
+  if (s_uniform_face != 0u && s_first_fid != 0xFFFFFFFFu) {
+    const ulong fbase = (ulong)s_first_fid * M;
+    for (ulong m0 = 0ull; m0 < M; m0 += 64ull) {
+      const uint tile = (uint)cuda_min((ulong)64ull, M - m0);
+      if (threadIdx.x < tile) {
+        const float *src = active_modes + 9ull * (fbase + m0 + (ulong)threadIdx.x);
+#pragma unroll
+        for (uint k = 0u; k < 9u; ++k) s_modes[threadIdx.x][k] = src[k];
+      }
+      __syncthreads();
+      if (active) {
+        for (uint k = 0u; k < tile; ++k) {
+          const float spatial = fmaf(s_modes[k][0], px, fmaf(s_modes[k][1], py, s_modes[k][2] * pz));
+          float s0, c0;
+          __sincosf(spatial, &s0, &c0);
+          qx += fmaf(s_modes[k][3], c0, s_modes[k][4] * s0);
+          qy += fmaf(s_modes[k][5], c0, s_modes[k][6] * s0);
+          qz += fmaf(s_modes[k][7], c0, s_modes[k][8] * s0);
+        }
+      }
+      __syncthreads();
     }
-    qx += vx;
-    qy += vy;
-    qz += vz;
+  } else if (active) {
+    const ulong fbase = fid * M;
+    for (ulong m = 0ull; m < M; ++m) {
+      const float *src = active_modes + 9ull * (fbase + m);
+      const float spatial = fmaf(__ldg(&src[0]), px, fmaf(__ldg(&src[1]), py, __ldg(&src[2]) * pz));
+      float s0, c0;
+      __sincosf(spatial, &s0, &c0);
+      qx += fmaf(__ldg(&src[3]), c0, __ldg(&src[4]) * s0);
+      qy += fmaf(__ldg(&src[5]), c0, __ldg(&src[6]) * s0);
+      qz += fmaf(__ldg(&src[7]), c0, __ldg(&src[8]) * s0);
+    }
   }
-  u[n] = fmaf(sigma, qx, ubx);
-  u[kcfg::cells + n] = fmaf(sigma, qy, uby);
-  u[2ull * kcfg::cells + n] = fmaf(sigma, qz, ubz);
+
+  if (valid_thread) {
+    if (active) {
+      u[n] = fmaf(sigma, qx, ubx);
+      u[kcfg::cells + n] = fmaf(sigma, qy, uby);
+      u[2ull * kcfg::cells + n] = fmaf(sigma, qz, ubz);
+    } else {
+      u[n] = ubx;
+      u[kcfg::cells + n] = uby;
+      u[2ull * kcfg::cells + n] = ubz;
+    }
+  }
 }

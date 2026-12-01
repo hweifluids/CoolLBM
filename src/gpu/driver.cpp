@@ -28,8 +28,20 @@ void check(const nvrtcResult result, const char* const what) {
 	fatal_error(std::string(what)+" failed: "+nvrtcGetErrorString(result)+".");
 }
 
+namespace {
+
+thread_local CUcontext cached_current_context = nullptr;
+
+} // namespace
+
 void make_current(const CUcontext context) {
+	if(context!=nullptr && context==cached_current_context) return;
 	check(cuCtxSetCurrent(context), "cuCtxSetCurrent");
+	cached_current_context = context;
+}
+
+void invalidate_current_context(const CUcontext context) {
+	if(context==nullptr || cached_current_context==context) cached_current_context = nullptr;
 }
 
 void ensure_driver() {

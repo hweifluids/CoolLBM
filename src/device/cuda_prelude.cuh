@@ -17,7 +17,11 @@ enum CellFlag : uchar {
   CELL_AUX_X         = 0x40u,
   CELL_AUX_Y         = 0x80u,
   CELL_BOUNDARY_MASK = 0x03u,
-  CELL_PHASE_MASK    = 0x38u
+  CELL_PHASE_MASK    = 0x38u,
+  CELL_RT_WALL_SGS   = 0x08u,
+  CELL_RT_IBM        = 0x10u,
+  CELL_RT_WALL_ADJ   = 0x80u,
+  CELL_RT_HINT_MASK  = 0x98u
 };
 
 #define cuda_threads_per_block 64u

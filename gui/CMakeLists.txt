@@ -106,20 +106,37 @@ set(COOLLBM_GUI_CORE_SOURCES
     src/model/ResultCatalog.hpp
     src/runner/SolverController.cpp
     src/runner/SolverController.hpp
+    src/runner/InSituSyncWorker.cpp
+    src/runner/InSituSyncWorker.hpp
     src/runner/PluginEcosystem.cpp
     src/runner/PluginEcosystem.hpp
     src/runner/UpdateManager.cpp
     src/runner/UpdateManager.hpp
     src/runner/HpcExporter.cpp
     src/runner/HpcExporter.hpp
+    src/runner/ReportAndMacro.cpp
+    src/runner/ReportAndMacro.hpp
+    src/viz/LegendOptions.hpp
     src/viz/ColorMapCatalog.cpp
     src/viz/ColorMapCatalog.hpp
+    src/viz/ColorLegendSystem.cpp
+    src/viz/ColorLegendSystem.hpp
+    src/viz/FieldFunctionEngine.cpp
+    src/viz/FieldFunctionEngine.hpp
+    src/viz/ReportEvaluator.cpp
+    src/viz/ReportEvaluator.hpp
+    src/viz/FieldExporter.cpp
+    src/viz/FieldExporter.hpp
     src/viz/VtkSceneWidget.cpp
     src/viz/VtkSceneWidget.hpp
     src/viz/PlotWidget.cpp
     src/viz/PlotWidget.hpp
+    src/viz/SpectralAnalyzer.cpp
+    src/viz/SpectralAnalyzer.hpp
     src/viz/SpreadsheetWidget.cpp
     src/viz/SpreadsheetWidget.hpp
+    src/ui/DesignManagerWidget.cpp
+    src/ui/DesignManagerWidget.hpp
     src/ui/FramelessWindowChrome.cpp
     src/ui/FramelessWindowChrome.hpp
     src/ui/SimulationTreeWidget.cpp

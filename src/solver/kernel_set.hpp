@@ -41,6 +41,7 @@ public:
 		const BodyForces& forces, int outlet_face, ulong t);
 
 	void init_damping_tables();
+	void bake_flag_hints();
 	void initialize(const BodyForces& forces, uint read_force_field);
 	void stream_collide(ulong t, const BodyForces& forces, uint write_macros, uint read_force_field);
 	// Recompute rho, u and T from the DDFs on every cell.
@@ -50,15 +51,15 @@ public:
 	// Accumulate the subgrid diagnostics instead of writing rho, u and T.
 	void sample_subgrid(ulong t, const BodyForces& forces, uint read_force_field);
 	void temperature_outlet(ulong t, int face, ulong face_cells);
-	void free_slip(uint face_mask);
+	void free_slip(uint face_mask, const Placement& placement, const Decomposition& grid);
 
 private:
 	// update_fields with its optional SGS control and SurfaceIBM support slots.
 	void prepare_macros(ulong t, const BodyForces& forces, uint read_force_field, uint write_macros, uint sample_sgs);
 
-	gpu::Launch damping_init_, initialize_, stream_collide_, update_fields_, outlet_, free_slip_;
+	gpu::Launch damping_init_, bake_flag_hints_, initialize_, stream_collide_, update_fields_, outlet_, free_slip_;
 	ulong cells_ = 0u;
-	bool temperature_ = true, subgrid_ = false, surface_ibm_ = false, has_damping_tables_ = false;
+	bool temperature_ = true, subgrid_ = false, surface_ibm_ = false, has_damping_tables_ = false, has_flag_hints_ = false;
 	uint init_force_flag_slot_ = 0u;
 	uint stream_write_flag_slot_ = 0u;
 	uint stream_force_flag_slot_ = 0u;

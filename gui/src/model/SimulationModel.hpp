@@ -1,6 +1,7 @@
 #pragma once
 
 #include "generic/deck.hpp"
+#include "viz/LegendOptions.hpp"
 
 #include <QColor>
 #include <QJsonObject>
@@ -45,6 +46,7 @@ struct DerivedPartSpec {
     // BoxThreshold
     std::array<double, 3> boxMin = {0.0, 0.0, 0.0};
     std::array<double, 3> boxMax = {1.0, 1.0, 1.0};
+    bool interactiveBox = false;
 
     // Isosurface
     QString isoField = QStringLiteral("velocity");
@@ -59,6 +61,7 @@ struct DerivedPartSpec {
     int seedCount = 24;
     int integrationDirection = 0; // 0=Both, 1=Forward, 2=Backward
     double maxPropagation = 0.0;  // 0 = auto domain diagonal
+    bool interactiveLine = false;
 
     QJsonObject toJson() const;
     static DerivedPartSpec fromJson(const QJsonObject& obj);
@@ -107,11 +110,12 @@ struct DisplayerSpec {
     bool solidColorMode = false;
     QColor solidColor = QColor("#8ea4b4");
     bool showColorBar = true;
+    LegendOptions legend;
 
     // Geometry displayer specifics
     bool colorByBoundaryType = true;
     bool showNestingPlanes = true;
-    bool showProbes = true;
+    bool showProbes = false;
 
     // Vector / Streamline / LIC / Volume / Particle specifics
     double glyphScale = 1.0;
@@ -144,6 +148,7 @@ struct SceneVisualSettings {
     QColor backgroundBottom = QColor("#f5f7fa");
     bool useGradientBackground = true;
     bool showOrientationAxes = true;
+    bool showCoordinateGrid = false;
     QString lightingMode = QStringLiteral("Headlight"); // Headlight, SceneLight, Directional
     double pbrMetallic = 0.06;
     double pbrRoughness = 0.48;
@@ -177,6 +182,8 @@ struct SceneSpec {
 
 enum class PlotKind {
     Residuals,
+    Forces,
+    Energy,
     Performance,
     ProbeMonitor,
     XYProfile
@@ -187,12 +194,58 @@ struct PlotSpec {
     QString name;
     PlotKind kind = PlotKind::Residuals;
     bool logScaleY = false;
+    bool forceCoefficientMode = false; // For Forces plot: true = Cd/Cl/Cs, false = Fx/Fy/Fz
     QString xAxisTitle;
     QString yAxisTitle;
-    QString sourceProbeName; // for XYProfile / ProbeMonitor
+    QString sourceProbeName; // for ProbeMonitor / XYProfile
+
+    // Spatial XY Profile settings (PlotKind::XYProfile)
+    QString xyFieldFunction = QStringLiteral("velocity");
+    int xyComponent = -1; // -1 = Magnitude, 0=X, 1=Y, 2=Z
+    int xyAxisMode = 0;   // 0=Arc Length, 1=X, 2=Y, 3=Z
+    std::array<double, 3> xyStart = {0.0, 0.5, 0.5};
+    std::array<double, 3> xyEnd = {1.0, 0.5, 0.5};
+    int xySamples = 64;
 
     QJsonObject toJson() const;
     static PlotSpec fromJson(const QJsonObject& obj);
+};
+
+struct UserFieldFunctionSpec {
+    QString id;
+    QString name;
+    QString expression;
+    QString unit;
+
+    QJsonObject toJson() const;
+    static UserFieldFunctionSpec fromJson(const QJsonObject& obj);
+};
+
+enum class ReportKind {
+    SurfaceAverage,
+    SurfaceIntegral,
+    MassFlowRate,
+    VolumeAverage,
+    VolumeMinMax,
+    ForceCoefficients
+};
+
+struct ReportSpec {
+    QString id;
+    QString name;
+    ReportKind kind = ReportKind::VolumeAverage;
+    QString partRef = QStringLiteral("domain_volume");
+    QString fieldFunction = QStringLiteral("velocity");
+    int component = -1; // -1 = Magnitude, 0=X, 1=Y, 2=Z
+    bool hasEvaluated = false;
+    double lastValue = 0.0;
+    double lastMin = 0.0;
+    double lastMax = 0.0;
+    QString lastUnit;
+    QString lastDetail;
+
+    QJsonObject toJson() const;
+    static ReportSpec fromJson(const QJsonObject& obj);
 };
 
 struct ParametricRunItem {
@@ -203,6 +256,13 @@ struct ParametricRunItem {
     QString parameterValue;
     QString status = QStringLiteral("Pending");
     QString resultDir;
+    bool hasMetrics = false;
+    std::uint64_t finalStep = 0u;
+    double finalResidualU = 0.0;
+    double finalMaxU = 0.0;
+    double finalCd = 0.0;
+    double finalCl = 0.0;
+    double finalKineticEnergy = 0.0;
 
     QJsonObject toJson() const;
     static ParametricRunItem fromJson(const QJsonObject& obj);
@@ -244,6 +304,8 @@ struct SimulationModel {
     QVector<DerivedPartSpec> derivedParts;
     QVector<SceneSpec> scenes;
     QVector<PlotSpec> plots;
+    QVector<UserFieldFunctionSpec> fieldFunctions;
+    QVector<ReportSpec> reports;
     QVector<CameraPreset> cameraPresets;
     QVector<ParametricRunItem> batchCases;
     QVector<PluginJobSpec> pluginJobs;
@@ -260,6 +322,10 @@ struct SimulationModel {
     const DerivedPartSpec* findDerivedPart(const QString& partId) const;
     PlotSpec* findPlot(const QString& plotId);
     const PlotSpec* findPlot(const QString& plotId) const;
+    UserFieldFunctionSpec* findFieldFunction(const QString& fnId);
+    const UserFieldFunctionSpec* findFieldFunction(const QString& fnId) const;
+    ReportSpec* findReport(const QString& reportId);
+    const ReportSpec* findReport(const QString& reportId) const;
 
     QJsonObject toJson() const;
     static bool fromJson(const QJsonObject& obj, SimulationModel& out, QString& error);
@@ -273,5 +339,7 @@ QString representationName(SurfaceRepresentation rep);
 SurfaceRepresentation representationFromName(const QString& name);
 QString plotKindName(PlotKind kind);
 PlotKind plotKindFromName(const QString& name);
+QString reportKindName(ReportKind kind);
+ReportKind reportKindFromName(const QString& name);
 
 } // namespace coollbm::gui

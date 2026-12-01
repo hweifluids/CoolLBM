@@ -1,6 +1,7 @@
 #include "app/CrashAndLog.hpp"
 #include "app/Preferences.hpp"
 #include "app/ThemeManager.hpp"
+#include "runner/ReportAndMacro.hpp"
 #include "ui/MainWindow.hpp"
 #include "ui/StartupSplash.hpp"
 
@@ -9,16 +10,18 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QSurfaceFormat>
+#include <QTextStream>
 #include <QTimer>
 
 #include <QVTKOpenGLNativeWidget.h>
 #include <vtkOutputWindow.h>
 
 int main(int argc, char* argv[]) {
-    bool isOffscreen = false;
+    bool isOffscreen = qEnvironmentVariable("QT_QPA_PLATFORM").contains(QStringLiteral("offscreen"), Qt::CaseInsensitive);
     bool selfTest = false;
     QString dumpUiPath;
     QString exportPreviewDir;
+    QString runMacroPath;
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
         if (arg == QStringLiteral("--self-test")) selfTest = true;
@@ -27,6 +30,9 @@ int main(int argc, char* argv[]) {
         }
         if (arg == QStringLiteral("--export-preview") && i + 1 < argc) {
             exportPreviewDir = QString::fromLocal8Bit(argv[++i]);
+        }
+        if (arg == QStringLiteral("--run-macro") && i + 1 < argc) {
+            runMacroPath = QString::fromLocal8Bit(argv[++i]);
         }
         if (arg.contains(QStringLiteral("offscreen"), Qt::CaseInsensitive)) isOffscreen = true;
     }
@@ -56,15 +62,18 @@ int main(int argc, char* argv[]) {
     coollbm::gui::ThemeManager::apply(app, prefs.themeMode, prefs.fontDensity);
 
     coollbm::gui::StartupSplash* splash = nullptr;
-    if (!isOffscreen && !selfTest && exportPreviewDir.isEmpty()) {
+    if (!isOffscreen && !selfTest && exportPreviewDir.isEmpty() && runMacroPath.isEmpty()) {
         splash = new coollbm::gui::StartupSplash(prefs.themeMode);
         splash->show();
         splash->setStatus(QStringLiteral("Loading CoolLBM Simulation Workbench..."), 35);
     }
 
     coollbm::gui::MainWindow window(prefs);
+    if (isOffscreen || selfTest || !exportPreviewDir.isEmpty() || !runMacroPath.isEmpty()) {
+        window.setHeadlessMode(true);
+    }
     if (splash) {
-        splash->setStatus(QStringLiteral("Initializing VTK 9.3 & Ecosystem Services..."), 85);
+        splash->setStatus(QStringLiteral("Loading workspace..."), 85);
     }
 
     if (selfTest) {
@@ -73,10 +82,23 @@ int main(int argc, char* argv[]) {
         return rc;
     }
 
+    if (!runMacroPath.isEmpty()) {
+        QStringList logs;
+        QString macroErr;
+        const bool ok = coollbm::gui::WorkflowMacroRunner::runMacroFile(window, runMacroPath, logs, macroErr);
+        QTextStream out(ok ? stdout : stderr);
+        for (const QString& line : logs) out << line << '\n';
+        if (!ok) out << "ERROR: " << macroErr << '\n';
+        coollbm::gui::CrashAndLog::shutdown();
+        return ok ? 0 : 1;
+    }
+
     // Open optional .clbm / .coollbm argument
     const QStringList args = app.arguments();
     for (int i = 1; i < args.size(); ++i) {
-        if (args[i] == QStringLiteral("--dump-ui") || args[i] == QStringLiteral("--export-preview")) {
+        if (args[i] == QStringLiteral("--dump-ui") ||
+            args[i] == QStringLiteral("--export-preview") ||
+            args[i] == QStringLiteral("--run-macro")) {
             ++i;
             continue;
         }

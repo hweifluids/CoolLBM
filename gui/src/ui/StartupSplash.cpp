@@ -26,7 +26,7 @@ StartupSplash::StartupSplash(ThemeMode mode, QWidget* parent)
     layout->addWidget(banner);
 
     auto* caps = new QLabel(
-        QStringLiteral("Commercial GPU Lattice Boltzmann CFD Suite  |  CUDA / MPI / SurfaceIBM / Vertical Nesting / VTK + OSPRay"),
+        QStringLiteral("GPU Lattice Boltzmann Computational Fluid Dynamics Workbench"),
         this);
     caps->setWordWrap(true);
     caps->setStyleSheet(QStringLiteral("font-size: 11px; color: %1;").arg(spec.muted.name()));

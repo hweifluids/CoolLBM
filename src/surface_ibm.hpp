@@ -63,6 +63,7 @@ public:
     Runtime& operator=(const Runtime&) = delete;
 
     void prepare_step() override;
+    void flush_async() override;
     Statistics statistics() const;
 
 private:

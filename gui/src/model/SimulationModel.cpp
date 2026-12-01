@@ -109,6 +109,8 @@ SurfaceRepresentation representationFromName(const QString& name) {
 QString plotKindName(const PlotKind kind) {
     switch (kind) {
     case PlotKind::Residuals:    return QStringLiteral("Residuals");
+    case PlotKind::Forces:       return QStringLiteral("Aerodynamic Forces");
+    case PlotKind::Energy:       return QStringLiteral("Energy & Mass");
     case PlotKind::Performance:  return QStringLiteral("Performance");
     case PlotKind::ProbeMonitor: return QStringLiteral("Monitor Plot");
     case PlotKind::XYProfile:    return QStringLiteral("XY Plot");
@@ -119,9 +121,33 @@ QString plotKindName(const PlotKind kind) {
 PlotKind plotKindFromName(const QString& name) {
     const QString k = name.trimmed().toLower();
     if (k == "residuals") return PlotKind::Residuals;
+    if (k == "forces" || k == "aerodynamic forces" || k == "force") return PlotKind::Forces;
+    if (k == "energy" || k == "energy & mass" || k == "energy and mass") return PlotKind::Energy;
     if (k == "performance") return PlotKind::Performance;
     if (k == "xy plot" || k == "xyprofile") return PlotKind::XYProfile;
     return PlotKind::ProbeMonitor;
+}
+
+QString reportKindName(const ReportKind kind) {
+    switch (kind) {
+    case ReportKind::SurfaceAverage:    return QStringLiteral("Surface Average");
+    case ReportKind::SurfaceIntegral:   return QStringLiteral("Surface Integral");
+    case ReportKind::MassFlowRate:      return QStringLiteral("Mass Flow Rate");
+    case ReportKind::VolumeAverage:     return QStringLiteral("Volume Average");
+    case ReportKind::VolumeMinMax:      return QStringLiteral("Volume Min/Max");
+    case ReportKind::ForceCoefficients: return QStringLiteral("Force Coefficients");
+    }
+    return QStringLiteral("Volume Average");
+}
+
+ReportKind reportKindFromName(const QString& name) {
+    const QString k = name.trimmed().toLower();
+    if (k == "surface average" || k == "surfaceaverage") return ReportKind::SurfaceAverage;
+    if (k == "surface integral" || k == "surfaceintegral") return ReportKind::SurfaceIntegral;
+    if (k == "mass flow rate" || k == "massflowrate" || k == "mass flow") return ReportKind::MassFlowRate;
+    if (k == "volume min/max" || k == "volumeminmax") return ReportKind::VolumeMinMax;
+    if (k == "force coefficients" || k == "forcecoefficients" || k == "aerodynamics") return ReportKind::ForceCoefficients;
+    return ReportKind::VolumeAverage;
 }
 
 QJsonObject DerivedPartSpec::toJson() const {
@@ -135,6 +161,7 @@ QJsonObject DerivedPartSpec::toJson() const {
     o["interactivePlane"] = interactivePlane;
     o["boxMin"] = vec3ToJson(boxMin);
     o["boxMax"] = vec3ToJson(boxMax);
+    o["interactiveBox"] = interactiveBox;
     o["isoField"] = isoField;
     o["isoComponent"] = isoComponent;
     QJsonArray isos;
@@ -147,6 +174,7 @@ QJsonObject DerivedPartSpec::toJson() const {
     o["seedCount"] = seedCount;
     o["integrationDirection"] = integrationDirection;
     o["maxPropagation"] = maxPropagation;
+    o["interactiveLine"] = interactiveLine;
     return o;
 }
 
@@ -161,6 +189,7 @@ DerivedPartSpec DerivedPartSpec::fromJson(const QJsonObject& o) {
     d.interactivePlane = o["interactivePlane"].toBool(false);
     d.boxMin = vec3FromJson(o["boxMin"], d.boxMin);
     d.boxMax = vec3FromJson(o["boxMax"], d.boxMax);
+    d.interactiveBox = o["interactiveBox"].toBool(false);
     d.isoField = o["isoField"].toString(QStringLiteral("velocity"));
     d.isoComponent = o["isoComponent"].toInt(-1);
     for (const QJsonValue& iv : o["isoValues"].toArray()) d.isoValues.push_back(iv.toDouble());
@@ -171,6 +200,7 @@ DerivedPartSpec DerivedPartSpec::fromJson(const QJsonObject& o) {
     d.seedCount = std::clamp(o["seedCount"].toInt(24), 2, 512);
     d.integrationDirection = std::clamp(o["integrationDirection"].toInt(0), 0, 2);
     d.maxPropagation = o["maxPropagation"].toDouble(0.0);
+    d.interactiveLine = o["interactiveLine"].toBool(false);
     return d;
 }
 
@@ -195,6 +225,7 @@ QJsonObject DisplayerSpec::toJson() const {
     o["solidColorMode"] = solidColorMode;
     o["solidColor"] = solidColor.name(QColor::HexArgb);
     o["showColorBar"] = showColorBar;
+    o["legend"] = legend.toJson();
     o["colorByBoundaryType"] = colorByBoundaryType;
     o["showNestingPlanes"] = showNestingPlanes;
     o["showProbes"] = showProbes;
@@ -229,9 +260,12 @@ DisplayerSpec DisplayerSpec::fromJson(const QJsonObject& o) {
     d.solidColorMode = o["solidColorMode"].toBool(false);
     d.solidColor = QColor(o["solidColor"].toString(QStringLiteral("#8ea4b4")));
     d.showColorBar = o["showColorBar"].toBool(true);
+    if (o["legend"].isObject()) {
+        d.legend = LegendOptions::fromJson(o["legend"].toObject(), d.legend);
+    }
     d.colorByBoundaryType = o["colorByBoundaryType"].toBool(true);
     d.showNestingPlanes = o["showNestingPlanes"].toBool(true);
-    d.showProbes = o["showProbes"].toBool(true);
+    d.showProbes = o["showProbes"].toBool(false);
     d.glyphScale = o["glyphScale"].toDouble(1.0);
     d.glyphStride = std::clamp(o["glyphStride"].toInt(6), 1, 256);
     d.tubeRadius = o["tubeRadius"].toDouble(0.0);
@@ -272,6 +306,7 @@ QJsonObject SceneVisualSettings::toJson() const {
     o["backgroundBottom"] = backgroundBottom.name(QColor::HexRgb);
     o["useGradientBackground"] = useGradientBackground;
     o["showOrientationAxes"] = showOrientationAxes;
+    o["showCoordinateGrid"] = showCoordinateGrid;
     o["lightingMode"] = lightingMode;
     o["pbrMetallic"] = pbrMetallic;
     o["pbrRoughness"] = pbrRoughness;
@@ -287,6 +322,7 @@ SceneVisualSettings SceneVisualSettings::fromJson(const QJsonObject& o) {
     v.backgroundBottom = QColor(o["backgroundBottom"].toString(QStringLiteral("#f5f7fa")));
     v.useGradientBackground = o["useGradientBackground"].toBool(true);
     v.showOrientationAxes = o["showOrientationAxes"].toBool(true);
+    v.showCoordinateGrid = o["showCoordinateGrid"].toBool(false);
     v.lightingMode = o["lightingMode"].toString(QStringLiteral("Headlight"));
     v.pbrMetallic = o["pbrMetallic"].toDouble(0.06);
     v.pbrRoughness = o["pbrRoughness"].toDouble(0.48);
@@ -312,10 +348,10 @@ SceneSpec SceneSpec::createGeometryScene(const QString& name) {
     geom.id = newId();
     geom.name = QStringLiteral("Geometry 1");
     geom.kind = DisplayerKind::Geometry;
-    geom.partRefs = {QStringLiteral("boundaries"), QStringLiteral("geometries"), QStringLiteral("probes")};
+    geom.partRefs = {QStringLiteral("boundaries"), QStringLiteral("geometries")};
     geom.colorByBoundaryType = true;
     geom.showNestingPlanes = true;
-    geom.showProbes = true;
+    geom.showProbes = false;
     geom.opacity = 1.0;
     s.displayers.append(geom);
     return s;
@@ -408,9 +444,16 @@ QJsonObject PlotSpec::toJson() const {
     o["name"] = name;
     o["kind"] = plotKindName(kind);
     o["logScaleY"] = logScaleY;
+    o["forceCoefficientMode"] = forceCoefficientMode;
     o["xAxisTitle"] = xAxisTitle;
     o["yAxisTitle"] = yAxisTitle;
     o["sourceProbeName"] = sourceProbeName;
+    o["xyFieldFunction"] = xyFieldFunction;
+    o["xyComponent"] = xyComponent;
+    o["xyAxisMode"] = xyAxisMode;
+    o["xyStart"] = vec3ToJson(xyStart);
+    o["xyEnd"] = vec3ToJson(xyEnd);
+    o["xySamples"] = xySamples;
     return o;
 }
 
@@ -420,10 +463,69 @@ PlotSpec PlotSpec::fromJson(const QJsonObject& o) {
     p.name = o["name"].toString(QStringLiteral("Plot"));
     p.kind = plotKindFromName(o["kind"].toString());
     p.logScaleY = o["logScaleY"].toBool(false);
+    p.forceCoefficientMode = o["forceCoefficientMode"].toBool(false);
     p.xAxisTitle = o["xAxisTitle"].toString();
     p.yAxisTitle = o["yAxisTitle"].toString();
     p.sourceProbeName = o["sourceProbeName"].toString();
+    p.xyFieldFunction = o["xyFieldFunction"].toString(QStringLiteral("velocity"));
+    p.xyComponent = o["xyComponent"].toInt(-1);
+    p.xyAxisMode = std::clamp(o["xyAxisMode"].toInt(0), 0, 3);
+    p.xyStart = vec3FromJson(o["xyStart"], p.xyStart);
+    p.xyEnd = vec3FromJson(o["xyEnd"], p.xyEnd);
+    p.xySamples = std::clamp(o["xySamples"].toInt(64), 4, 2048);
     return p;
+}
+
+QJsonObject UserFieldFunctionSpec::toJson() const {
+    QJsonObject o;
+    o["id"] = id.isEmpty() ? newId() : id;
+    o["name"] = name;
+    o["expression"] = expression;
+    o["unit"] = unit;
+    return o;
+}
+
+UserFieldFunctionSpec UserFieldFunctionSpec::fromJson(const QJsonObject& o) {
+    UserFieldFunctionSpec f;
+    f.id = o["id"].toString(newId());
+    f.name = o["name"].toString(QStringLiteral("Custom Field"));
+    f.expression = o["expression"].toString(QStringLiteral("u_mag"));
+    f.unit = o["unit"].toString();
+    return f;
+}
+
+QJsonObject ReportSpec::toJson() const {
+    QJsonObject o;
+    o["id"] = id.isEmpty() ? newId() : id;
+    o["name"] = name;
+    o["kind"] = reportKindName(kind);
+    o["partRef"] = partRef;
+    o["fieldFunction"] = fieldFunction;
+    o["component"] = component;
+    o["hasEvaluated"] = hasEvaluated;
+    o["lastValue"] = lastValue;
+    o["lastMin"] = lastMin;
+    o["lastMax"] = lastMax;
+    o["lastUnit"] = lastUnit;
+    o["lastDetail"] = lastDetail;
+    return o;
+}
+
+ReportSpec ReportSpec::fromJson(const QJsonObject& o) {
+    ReportSpec r;
+    r.id = o["id"].toString(newId());
+    r.name = o["name"].toString(QStringLiteral("Report"));
+    r.kind = reportKindFromName(o["kind"].toString());
+    r.partRef = o["partRef"].toString(QStringLiteral("domain_volume"));
+    r.fieldFunction = o["fieldFunction"].toString(QStringLiteral("velocity"));
+    r.component = o["component"].toInt(-1);
+    r.hasEvaluated = o["hasEvaluated"].toBool(false);
+    r.lastValue = o["lastValue"].toDouble(0.0);
+    r.lastMin = o["lastMin"].toDouble(0.0);
+    r.lastMax = o["lastMax"].toDouble(0.0);
+    r.lastUnit = o["lastUnit"].toString();
+    r.lastDetail = o["lastDetail"].toString();
+    return r;
 }
 
 QJsonObject ParametricRunItem::toJson() const {
@@ -435,6 +537,13 @@ QJsonObject ParametricRunItem::toJson() const {
     o["parameterValue"] = parameterValue;
     o["status"] = status;
     o["resultDir"] = resultDir;
+    o["hasMetrics"] = hasMetrics;
+    o["finalStep"] = static_cast<qint64>(finalStep);
+    o["finalResidualU"] = finalResidualU;
+    o["finalMaxU"] = finalMaxU;
+    o["finalCd"] = finalCd;
+    o["finalCl"] = finalCl;
+    o["finalKineticEnergy"] = finalKineticEnergy;
     return o;
 }
 
@@ -447,6 +556,13 @@ ParametricRunItem ParametricRunItem::fromJson(const QJsonObject& o) {
     r.parameterValue = o["parameterValue"].toString();
     r.status = o["status"].toString(QStringLiteral("Pending"));
     r.resultDir = o["resultDir"].toString();
+    r.hasMetrics = o["hasMetrics"].toBool(false);
+    r.finalStep = static_cast<std::uint64_t>(o["finalStep"].toDouble(0.0));
+    r.finalResidualU = o["finalResidualU"].toDouble(0.0);
+    r.finalMaxU = o["finalMaxU"].toDouble(0.0);
+    r.finalCd = o["finalCd"].toDouble(0.0);
+    r.finalCl = o["finalCl"].toDouble(0.0);
+    r.finalKineticEnergy = o["finalKineticEnergy"].toDouble(0.0);
     return r;
 }
 
@@ -479,7 +595,7 @@ void SimulationModel::ensureDefaultScenesAndPlots() {
         // STAR-CCM+ starts with Geometry Scene 1 only — zero forced slices or post-processing assumptions!
         scenes.append(SceneSpec::createGeometryScene(QStringLiteral("Geometry Scene 1")));
     }
-    if (plots.isEmpty()) {
+    if (!findPlot(QStringLiteral("plot_residuals"))) {
         PlotSpec res;
         res.id = QStringLiteral("plot_residuals");
         res.name = QStringLiteral("Residuals");
@@ -488,7 +604,28 @@ void SimulationModel::ensureDefaultScenesAndPlots() {
         res.xAxisTitle = QStringLiteral("Iteration (Step)");
         res.yAxisTitle = QStringLiteral("Residual");
         plots.append(res);
-
+    }
+    if (!findPlot(QStringLiteral("plot_forces"))) {
+        PlotSpec forces;
+        forces.id = QStringLiteral("plot_forces");
+        forces.name = QStringLiteral("Aerodynamic Forces");
+        forces.kind = PlotKind::Forces;
+        forces.logScaleY = false;
+        forces.xAxisTitle = QStringLiteral("Iteration (Step)");
+        forces.yAxisTitle = QStringLiteral("Force (N)");
+        plots.append(forces);
+    }
+    if (!findPlot(QStringLiteral("plot_energy"))) {
+        PlotSpec energy;
+        energy.id = QStringLiteral("plot_energy");
+        energy.name = QStringLiteral("Energy & Mass");
+        energy.kind = PlotKind::Energy;
+        energy.logScaleY = false;
+        energy.xAxisTitle = QStringLiteral("Iteration (Step)");
+        energy.yAxisTitle = QStringLiteral("Energy (J) / Mass (kg)");
+        plots.append(energy);
+    }
+    if (!findPlot(QStringLiteral("plot_performance"))) {
         PlotSpec perf;
         perf.id = QStringLiteral("plot_performance");
         perf.name = QStringLiteral("Solver Performance");
@@ -497,7 +634,8 @@ void SimulationModel::ensureDefaultScenesAndPlots() {
         perf.xAxisTitle = QStringLiteral("Iteration (Step)");
         perf.yAxisTitle = QStringLiteral("MLUPS / GB/s");
         plots.append(perf);
-
+    }
+    if (!findPlot(QStringLiteral("plot_probes"))) {
         PlotSpec prb;
         prb.id = QStringLiteral("plot_probes");
         prb.name = QStringLiteral("Probe Monitors");
@@ -547,6 +685,34 @@ PlotSpec* SimulationModel::findPlot(const QString& plotId) {
 const PlotSpec* SimulationModel::findPlot(const QString& plotId) const {
     for (const auto& p : plots) {
         if (p.id == plotId) return &p;
+    }
+    return nullptr;
+}
+
+UserFieldFunctionSpec* SimulationModel::findFieldFunction(const QString& fnId) {
+    for (auto& f : fieldFunctions) {
+        if (f.id == fnId) return &f;
+    }
+    return nullptr;
+}
+
+const UserFieldFunctionSpec* SimulationModel::findFieldFunction(const QString& fnId) const {
+    for (const auto& f : fieldFunctions) {
+        if (f.id == fnId) return &f;
+    }
+    return nullptr;
+}
+
+ReportSpec* SimulationModel::findReport(const QString& reportId) {
+    for (auto& r : reports) {
+        if (r.id == reportId) return &r;
+    }
+    return nullptr;
+}
+
+const ReportSpec* SimulationModel::findReport(const QString& reportId) const {
+    for (const auto& r : reports) {
+        if (r.id == reportId) return &r;
     }
     return nullptr;
 }
@@ -896,6 +1062,14 @@ QJsonObject SimulationModel::toJson() const {
     for (const auto& p : plots) pl.append(p.toJson());
     o["plots"] = pl;
 
+    QJsonArray fns;
+    for (const auto& f : fieldFunctions) fns.append(f.toJson());
+    o["fieldFunctions"] = fns;
+
+    QJsonArray rpts;
+    for (const auto& r : reports) rpts.append(r.toJson());
+    o["reports"] = rpts;
+
     QJsonArray cams;
     for (const auto& c : cameraPresets) cams.append(c.toJson());
     o["cameraPresets"] = cams;
@@ -932,6 +1106,12 @@ bool SimulationModel::fromJson(const QJsonObject& o, SimulationModel& out, QStri
     }
     for (const QJsonValue& plv : o["plots"].toArray()) {
         out.plots.push_back(PlotSpec::fromJson(plv.toObject()));
+    }
+    for (const QJsonValue& fv : o["fieldFunctions"].toArray()) {
+        out.fieldFunctions.push_back(UserFieldFunctionSpec::fromJson(fv.toObject()));
+    }
+    for (const QJsonValue& rv : o["reports"].toArray()) {
+        out.reports.push_back(ReportSpec::fromJson(rv.toObject()));
     }
     for (const QJsonValue& cv : o["cameraPresets"].toArray()) {
         out.cameraPresets.push_back(CameraPreset::fromJson(cv.toObject()));

@@ -148,6 +148,7 @@ public:
     void set_interface_hook(NestedInterfaceHook hook);
 
     void initialize();
+    void restore_clock(std::uint64_t coarse_step);
     void advance_one_coarse_step();
     void finish();
 
@@ -159,7 +160,7 @@ public:
 
 private:
     void validate_or_fail() const;
-    void advance_recursive(std::size_t level_index);
+    void advance_recursive(std::size_t level_index, bool final_common_time);
     void call_interface(std::size_t upper_index, NestedExchangePhase phase);
 
     std::vector<NestedLbmLevel> levels_;

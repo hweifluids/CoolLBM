@@ -338,10 +338,9 @@ bool make_common_finest_masks(
     coollbm::solver::Solver raster(raster_nx, raster_ny, raster_nz, domains_x, domains_y, domains_z,
         coollbm::solver::CaseCoefficients().viscosity(fine_nu).thermal(fine_alpha, physics.beta));
     raster.voxelize(*layout.mesh.get(), CELL_SOLID);
-    // voxelize_mesh_on_device() fetches flags when the lattice is not yet
-    // initialized. Make the read explicit nevertheless so this contract stays
-    // correct if its implementation changes.
-    raster.flags().download();
+    // raster.voxelize(..., CELL_SOLID) already synchronized flags to host.
+    std::vector<unsigned char> flat_flags(static_cast<std::size_t>(raster.grid().cells()));
+    raster.flags().copy_contiguous_component(0u, flat_flags.data(), 0u, raster_nz);
 
     const bool remove_compact_base = std::isfinite(compact_base_top_coarse_lbm);
     const float compact_base_top_common_finest = remove_compact_base
@@ -350,41 +349,58 @@ bool make_common_finest_masks(
         : std::numeric_limits<float>::quiet_NaN();
     uint64_t compact_base_removed_count = 0u;
     if (remove_compact_base) {
-        for (uint32_t z = 0u; z < raster_nz; ++z) {
-            if (static_cast<float>(z) >= compact_base_top_common_finest) continue;
-            for (uint32_t y = 0u; y < raster_ny; ++y) {
-                for (uint32_t x = 0u; x < raster_nx; ++x) {
-                    const uint64_t n = index_3d(x, y, z, raster_nx, raster_ny);
-                    if ((raster.flags()[n] & CELL_SOLID) == 0u) continue;
-                    raster.flags()[n] = static_cast<unsigned char>(
-                        raster.flags()[n] & ~CELL_SOLID);
-                    ++compact_base_removed_count;
-                }
+        std::vector<uint64_t> z_removed(raster_nz, 0u);
+        parallel_for((ulong)raster_nz, [&](const ulong z_idx) {
+            const uint32_t z = (uint32_t)z_idx;
+            if (static_cast<float>(z) >= compact_base_top_common_finest) return;
+            const uint64_t plane = static_cast<uint64_t>(raster_nx) * raster_ny;
+            const uint64_t base = static_cast<uint64_t>(z) * plane;
+            uint64_t cnt = 0u;
+            for (uint64_t i = 0u; i < plane; ++i) {
+                unsigned char& fl = flat_flags[static_cast<std::size_t>(base + i)];
+                if ((fl & CELL_SOLID) == 0u) continue;
+                fl = static_cast<unsigned char>(fl & ~CELL_SOLID);
+                ++cnt;
             }
-        }
+            z_removed[z] = cnt;
+        });
+        for (const uint64_t c : z_removed) compact_base_removed_count += c;
     }
 
     uint64_t terrain_solid_count = 0u;
     if (terrain) {
-        for (uint32_t z = 0u; z < raster_nz; ++z) {
-            for (uint32_t y = 0u; y < raster_ny; ++y) {
-                for (uint32_t x = 0u; x < raster_nx; ++x) {
-                    const uint64_t column = index_3d(x, y, 0u, raster_nx, raster_ny);
-                    const uint64_t n = index_3d(x, y, z, raster_nx, raster_ny);
-                    if (static_cast<float>(z) < terrain->solid_below_z[
-                            static_cast<std::size_t>(column)]) {
-                        if ((raster.flags()[n] & CELL_SOLID) == 0u) ++terrain_solid_count;
-                        raster.flags()[n] = static_cast<unsigned char>(
-                            (raster.flags()[n] & ~CELL_EQUILIBRIUM) | CELL_SOLID);
-                    }
+        std::vector<uint64_t> z_terrain(raster_nz, 0u);
+        parallel_for((ulong)raster_nz, [&](const ulong z_idx) {
+            const uint32_t z = (uint32_t)z_idx;
+            const float zf = static_cast<float>(z);
+            const uint64_t plane = static_cast<uint64_t>(raster_nx) * raster_ny;
+            const uint64_t base = static_cast<uint64_t>(z) * plane;
+            uint64_t cnt = 0u;
+            for (uint64_t col = 0u; col < plane; ++col) {
+                if (zf < terrain->solid_below_z[static_cast<std::size_t>(col)]) {
+                    unsigned char& fl = flat_flags[static_cast<std::size_t>(base + col)];
+                    if ((fl & CELL_SOLID) == 0u) ++cnt;
+                    fl = static_cast<unsigned char>((fl & ~CELL_EQUILIBRIUM) | CELL_SOLID);
                 }
             }
-        }
+            z_terrain[z] = cnt;
+        });
+        for (const uint64_t c : z_terrain) terrain_solid_count += c;
     }
 
     uint64_t finest_solid_count = 0u;
-    for (uint64_t n = 0u; n < raster.grid().cells(); ++n) {
-        if ((raster.flags()[n] & CELL_SOLID) != 0u) ++finest_solid_count;
+    {
+        std::vector<uint64_t> z_solid_all(raster_nz, 0u);
+        const uint64_t plane = static_cast<uint64_t>(raster_nx) * raster_ny;
+        parallel_for((ulong)raster_nz, [&](const ulong z_idx) {
+            const uint64_t base = static_cast<uint64_t>(z_idx) * plane;
+            uint64_t cnt = 0u;
+            for (uint64_t i = 0u; i < plane; ++i) {
+                if ((flat_flags[static_cast<std::size_t>(base + i)] & CELL_SOLID) != 0u) ++cnt;
+            }
+            z_solid_all[static_cast<std::size_t>(z_idx)] = cnt;
+        });
+        for (const uint64_t c : z_solid_all) finest_solid_count += c;
     }
 
     masks.clear();
@@ -422,6 +438,7 @@ bool make_common_finest_masks(
         const uint64_t votes_per_cell = static_cast<uint64_t>(q) * q * q;
 
         std::vector<uint64_t> z_solid(level.physical_nz, 0u);
+        const unsigned char* const ff = flat_flags.data();
         parallel_for((ulong)level.physical_nz, [&](const ulong z_idx) {
             const uint32_t z = (uint32_t)z_idx;
             uint64_t row_solid = 0u;
@@ -434,11 +451,9 @@ bool make_common_finest_masks(
                         if (fz >= raster_nz) continue; // above STL top: logical fluid
                         for (uint32_t qy = 0u; qy < q; ++qy) {
                             const uint32_t fy = y * q + qy;
+                            const uint64_t frow = index_3d(x * q, fy, static_cast<uint32_t>(fz), raster_nx, raster_ny);
                             for (uint32_t qx = 0u; qx < q; ++qx) {
-                                const uint32_t fx = x * q + qx;
-                                const uint64_t fine_index = index_3d(
-                                    fx, fy, static_cast<uint32_t>(fz), raster_nx, raster_ny);
-                                if ((raster.flags()[fine_index] & CELL_SOLID) != 0u) ++solid_votes;
+                                if ((ff[frow + qx] & CELL_SOLID) != 0u) ++solid_votes;
                             }
                         }
                     }
@@ -545,21 +560,6 @@ SeedSolidTemperatureColumns inspect_seed_solid_temperature_columns(
     return result;
 }
 
-void copy_seed_cell(const NestedSeedState& seed, const uint64_t source,
-                    coollbm::solver::Solver& target, const uint64_t destination) {
-    target.density()[destination] = seed.rho[static_cast<std::size_t>(source)];
-    target.velocity().x[destination] = seed.ux[static_cast<std::size_t>(source)];
-    target.velocity().y[destination] = seed.uy[static_cast<std::size_t>(source)];
-    target.velocity().z[destination] = seed.uz[static_cast<std::size_t>(source)];
-#ifdef TEMPERATURE
-    if (target.features().temperature_enabled) {
-        target.temperature()[destination] = seed.temperature.empty()
-            ? 1.0f : seed.temperature[static_cast<std::size_t>(source)];
-    }
-#endif
-    target.flags()[destination] = seed.flags[static_cast<std::size_t>(source)];
-}
-
 void populate_level_from_seed(const NestedSeedState& seed,
                               const VerticalNestingPlan& complete_plan,
                               const VerticalNestingLevelPlan& level_plan,
@@ -578,7 +578,20 @@ void populate_level_from_seed(const NestedSeedState& seed,
     const bool east_equilibrium = seed_equilibrium_faces.east;
     const bool south_equilibrium = seed_equilibrium_faces.south;
     const bool north_equilibrium = seed_equilibrium_faces.north;
-    for (uint32_t z = 0u; z < nz; ++z) {
+    const bool single = (target.grid().count() == 1u);
+    const bool has_temp = target.features().temperature_enabled;
+    float* const s_rho = single ? target.local(0u).fields().density.data() : nullptr;
+    float* const s_ux = single ? target.local(0u).fields().velocity.component(0u) : nullptr;
+    float* const s_uy = single ? target.local(0u).fields().velocity.component(1u) : nullptr;
+    float* const s_uz = single ? target.local(0u).fields().velocity.component(2u) : nullptr;
+    unsigned char* const s_flags = single ? target.local(0u).fields().flags.data() : nullptr;
+#ifdef TEMPERATURE
+    float* const s_temp = (single && has_temp) ? target.local(0u).fields().temperature.data() : nullptr;
+#else
+    (void)has_temp;
+#endif
+    parallel_for((ulong)nz, [&](const ulong z_idx) {
+        const uint32_t z = (uint32_t)z_idx;
         const bool physical = z >= level_plan.physical_first_z() &&
             z < level_plan.physical_end_z();
         const uint32_t physical_z = physical ? z - level_plan.physical_first_z() : 0u;
@@ -602,110 +615,112 @@ void populate_level_from_seed(const NestedSeedState& seed,
             source_z = std::min(seed.nz - 1u, 1u);
         }
 
+        const bool internal_ghost = !physical && is_internal_nested_ghost_row(
+            z, level_plan.lower_ghost_z(), level_plan.upper_ghost_z(),
+            is_finest_ground_level, is_coarsest_sky_level);
+
         for (uint32_t y = 0u; y < ny; ++y) {
             const uint32_t source_y = nearest_seed_xy(y, ratio, seed.ny);
+            const uint64_t row_dst = index_3d(0u, y, z, nx, ny);
+            const uint64_t row_src = index_3d(0u, source_y, source_z, seed.nx, seed.ny);
+            const uint64_t row_mask = physical ? index_3d(0u, y, physical_z, nx, ny) : 0ull;
             for (uint32_t x = 0u; x < nx; ++x) {
                 const uint32_t source_x = nearest_seed_xy(x, ratio, seed.nx);
-                const uint64_t source = index_3d(source_x, source_y, source_z,
-                                                 seed.nx, seed.ny);
-                const uint64_t destination = index_3d(x, y, z, nx, ny);
-                copy_seed_cell(seed, source, target, destination);
+                const std::size_t src = static_cast<std::size_t>(row_src + source_x);
+                const uint64_t destination = row_dst + x;
 
-                if (physical) {
-                    const uint64_t mask_index = index_3d(
-                        x, y, physical_z, nx, ny);
-                    unsigned char& flag = target.flags()[destination];
-                    if (physical_mask[static_cast<std::size_t>(mask_index)] != 0u) {
+                float rho_v = seed.rho[src];
+                float ux_v = seed.ux[src];
+                float uy_v = seed.uy[src];
+                float uz_v = seed.uz[src];
+                unsigned char flag = seed.flags[src];
 #ifdef TEMPERATURE
-                        // The common-finest geometry is authoritative.  Clear
-                        // coarse-cell thermal classification first, then
-                        // restore a prescribed solid temperature only from an
-                        // actual prescribed solid in this seed column.
+                float temp_v = seed.temperature.empty() ? 1.0f : seed.temperature[src];
+#endif
+                if (physical) {
+                    if (physical_mask[static_cast<std::size_t>(row_mask + x)] != 0u) {
+#ifdef TEMPERATURE
                         flag = static_cast<unsigned char>(flag & ~CELL_THERMAL);
                         const std::size_t column =
                             static_cast<std::size_t>(source_x) +
                             static_cast<std::size_t>(source_y) *
                                 static_cast<std::size_t>(seed.nx);
-                        const unsigned char source_flag =
-                            seed.flags[static_cast<std::size_t>(source)];
+                        const unsigned char source_flag = seed.flags[src];
                         const bool source_is_prescribed_solid =
                             (source_flag &
                              static_cast<unsigned char>(CELL_SOLID | CELL_THERMAL)) ==
                                 static_cast<unsigned char>(CELL_SOLID | CELL_THERMAL) &&
                             !seed.temperature.empty() &&
-                            std::isfinite(seed.temperature[
-                                static_cast<std::size_t>(source)]);
+                            std::isfinite(seed.temperature[src]);
                         if (source_is_prescribed_solid) {
                             flag = static_cast<unsigned char>(flag | CELL_THERMAL);
                         }
                         else if (
-                            target.features().temperature_enabled &&
+                            has_temp &&
                             column < seed_solid_temperature_columns.prescribed.size() &&
                             seed_solid_temperature_columns.prescribed[column] != 0u) {
-                            target.temperature()[destination] =
-                                seed_solid_temperature_columns.temperature[column];
+                            temp_v = seed_solid_temperature_columns.temperature[column];
                             flag = static_cast<unsigned char>(flag | CELL_THERMAL);
                         }
 #endif
                         set_solid_flag(flag);
-                        target.velocity().x[destination] = 0.0f;
-                        target.velocity().y[destination] = 0.0f;
-                        target.velocity().z[destination] = 0.0f;
+                        ux_v = 0.0f;
+                        uy_v = 0.0f;
+                        uz_v = 0.0f;
                     }
                     else {
-                        // Do not recursively preserve the old uniform mesh
-                        // classification. The direct common-finest vote is
-                        // authoritative for STL-derived geometry.
                         set_fluid_flag(flag);
 #ifdef TEMPERATURE
-                        // A coarse prescribed solid may contain finer air
-                        // children.  Never turn those children into internal
-                        // fixed-temperature points merely by copying CELL_THERMAL.
-                        const unsigned char source_flag =
-                            seed.flags[static_cast<std::size_t>(source)];
+                        const unsigned char source_flag = seed.flags[src];
                         flag = static_cast<unsigned char>(flag & ~(CELL_EQUILIBRIUM | CELL_THERMAL));
 #else
                         flag = static_cast<unsigned char>(flag & ~CELL_EQUILIBRIUM);
 #endif
-                        // A coarse terrain cell can have hidden a valid
-                        // side-boundary child. Restore its equilibrium type
-                        // whenever that outer face exists in the seed case;
-                        // the direct common-finest mask above remains the
-                        // sole authority for whether this child is solid.
                         if ((x == 0u && west_equilibrium) ||
                             (x + 1u == nx && east_equilibrium) ||
                             (y == 0u && south_equilibrium) ||
                             (y + 1u == ny && north_equilibrium)) {
                             flag = static_cast<unsigned char>(flag | CELL_EQUILIBRIUM);
 #ifdef TEMPERATURE
-                            // Reuse a seed temperature only when it came from
-                            // an actual fluid boundary, never from a coarse
-                            // solid that the finer geometry resolved as air.
                             if ((source_flag & CELL_SOLID) == 0u &&
                                 (source_flag & CELL_THERMAL) != 0u &&
                                 !seed.temperature.empty() &&
-                                std::isfinite(seed.temperature[
-                                    static_cast<std::size_t>(source)])) {
+                                std::isfinite(seed.temperature[src])) {
                                 flag = static_cast<unsigned char>(flag | CELL_THERMAL);
                             }
 #endif
                         }
                     }
                 }
-                else if (is_internal_nested_ghost_row(
-                             z,
-                             level_plan.lower_ghost_z(),
-                             level_plan.upper_ghost_z(),
-                             is_finest_ground_level,
-                             is_coarsest_sky_level)) {
-                    set_solid_flag(target.flags()[destination]);
-                    target.velocity().x[destination] = 0.0f;
-                    target.velocity().y[destination] = 0.0f;
-                    target.velocity().z[destination] = 0.0f;
+                else if (internal_ghost) {
+                    set_solid_flag(flag);
+                    ux_v = 0.0f;
+                    uy_v = 0.0f;
+                    uz_v = 0.0f;
+                }
+
+                if (single) {
+                    s_rho[destination] = rho_v;
+                    s_ux[destination] = ux_v;
+                    s_uy[destination] = uy_v;
+                    s_uz[destination] = uz_v;
+                    s_flags[destination] = flag;
+#ifdef TEMPERATURE
+                    if (s_temp != nullptr) s_temp[destination] = temp_v;
+#endif
+                } else {
+                    target.density()[destination] = rho_v;
+                    target.velocity().x[destination] = ux_v;
+                    target.velocity().y[destination] = uy_v;
+                    target.velocity().z[destination] = uz_v;
+                    target.flags()[destination] = flag;
+#ifdef TEMPERATURE
+                    if (has_temp) target.temperature()[destination] = temp_v;
+#endif
                 }
             }
         }
-    }
+    });
 
     if (is_finest_ground_level) {
         // The compact base has exactly one sealed solid boundary row at every
@@ -713,10 +728,17 @@ void populate_level_from_seed(const NestedSeedState& seed,
         for (uint32_t y = 0u; y < ny; ++y) {
             for (uint32_t x = 0u; x < nx; ++x) {
                 const uint64_t n = index_3d(x, y, level_plan.lower_ghost_z(), nx, ny);
-                set_solid_flag(target.flags()[n]);
-                target.velocity().x[n] = 0.0f;
-                target.velocity().y[n] = 0.0f;
-                target.velocity().z[n] = 0.0f;
+                if (single) {
+                    set_solid_flag(s_flags[n]);
+                    s_ux[n] = 0.0f;
+                    s_uy[n] = 0.0f;
+                    s_uz[n] = 0.0f;
+                } else {
+                    set_solid_flag(target.flags()[n]);
+                    target.velocity().x[n] = 0.0f;
+                    target.velocity().y[n] = 0.0f;
+                    target.velocity().z[n] = 0.0f;
+                }
             }
         }
     }
@@ -827,19 +849,19 @@ NestedSeedState capture_nested_seed_state(coollbm::solver::Solver& solver) {
     result.uz.resize(static_cast<std::size_t>(count));
     result.flags.resize(static_cast<std::size_t>(count));
     const bool has_temp = solver.features().temperature_enabled;
+    solver.density().copy_contiguous_component(0u, result.rho.data(), 0u, result.nz);
+    solver.velocity().copy_contiguous_component(0u, result.ux.data(), 0u, result.nz);
+    solver.velocity().copy_contiguous_component(1u, result.uy.data(), 0u, result.nz);
+    solver.velocity().copy_contiguous_component(2u, result.uz.data(), 0u, result.nz);
+    solver.flags().copy_contiguous_component(0u, result.flags.data(), 0u, result.nz);
 #ifdef TEMPERATURE
-    if (has_temp) result.temperature.resize(static_cast<std::size_t>(count));
+    if (has_temp) {
+        result.temperature.resize(static_cast<std::size_t>(count));
+        solver.temperature().copy_contiguous_component(0u, result.temperature.data(), 0u, result.nz);
+    }
+#else
+    (void)has_temp;
 #endif
-    parallel_for(count, [&](const ulong n) {
-        result.rho[static_cast<std::size_t>(n)] = solver.density()[n];
-        result.ux[static_cast<std::size_t>(n)] = solver.velocity().x[n];
-        result.uy[static_cast<std::size_t>(n)] = solver.velocity().y[n];
-        result.uz[static_cast<std::size_t>(n)] = solver.velocity().z[n];
-        result.flags[static_cast<std::size_t>(n)] = solver.flags()[n];
-#ifdef TEMPERATURE
-        if (has_temp) result.temperature[static_cast<std::size_t>(n)] = solver.temperature()[n];
-#endif
-    });
     return result;
 }
 
@@ -1170,12 +1192,16 @@ bool stitch_nested_physical_fields(NestedVerticalLbm& nested,
     out.dx_si = static_cast<float>(nested.plan.coarse_dx_si / finest_ratio);
     out.origin_z_above_ground_si = 0.5f * out.dx_si;
     const bool has_temp = nested.levels.front().solver->features().temperature_enabled;
-    out.rho.assign(static_cast<std::size_t>(cell_count), 1.0f);
-    out.u.assign(static_cast<std::size_t>(3u * cell_count), 0.0f);
-    out.flags.assign(static_cast<std::size_t>(cell_count), CELL_SOLID);
+    out.rho.resize(static_cast<std::size_t>(cell_count));
+    out.u.resize(static_cast<std::size_t>(3u * cell_count));
+    out.flags.resize(static_cast<std::size_t>(cell_count));
 #ifdef TEMPERATURE
-    if (has_temp) out.temperature.assign(static_cast<std::size_t>(cell_count), 1.0f);
+    if (has_temp) out.temperature.resize(static_cast<std::size_t>(cell_count));
+    else out.temperature.clear();
 #endif
+
+    std::vector<float> slice_rho, slice_ux, slice_uy, slice_uz, slice_t;
+    std::vector<unsigned char> slice_fl;
 
     for (NestedOwnedLbmLevel& owned : nested.levels) {
         coollbm::solver::Solver& source = *owned.solver;
@@ -1195,19 +1221,86 @@ bool stitch_nested_physical_fields(NestedVerticalLbm& nested,
         const uint64_t begin_fine = static_cast<uint64_t>(std::llround(begin_fine_real));
         const uint32_t src_nx = source.grid().size(0u);
         const uint32_t src_ny = source.grid().size(1u);
-        parallel_for((ulong)level.physical_nz, [&](const ulong z_idx) {
-            const uint32_t z = (uint32_t)z_idx;
-            const uint32_t source_z = level.physical_first_z() + z;
-            for (uint32_t y = 0u; y < level.ny; ++y) {
-                for (uint32_t x = 0u; x < level.nx; ++x) {
-                    const uint64_t source_index = index_3d(x, y, source_z, src_nx, src_ny);
-                    const float r_val = source.density()[source_index];
-                    const float ux_val = source.velocity().x[source_index];
-                    const float uy_val = source.velocity().y[source_index];
-                    const float uz_val = source.velocity().z[source_index];
-                    const unsigned char fl_val = source.flags()[source_index];
+        const uint32_t z0_src = level.physical_first_z();
+        const uint32_t nz_src = level.physical_nz;
+        const std::size_t slice_cells = static_cast<std::size_t>(src_nx) * src_ny * nz_src;
+
+        const float* p_rho = nullptr;
+        const float* p_ux = nullptr;
+        const float* p_uy = nullptr;
+        const float* p_uz = nullptr;
+        const float* p_t = nullptr;
+        const unsigned char* p_fl = nullptr;
+        if (!source.distributed() && source.local_count() == 1u) {
+            const auto& fields = source.local(0u).fields();
+            const std::size_t z_off = static_cast<std::size_t>(z0_src) * src_nx * src_ny;
+            const std::size_t stride = static_cast<std::size_t>(source.local(0u).cells());
+            p_rho = fields.density.data() + z_off;
+            p_ux = fields.velocity.data() + z_off;
+            p_uy = fields.velocity.data() + stride + z_off;
+            p_uz = fields.velocity.data() + 2u * stride + z_off;
+            p_fl = fields.flags.data() + z_off;
 #ifdef TEMPERATURE
-                    const float t_val = has_temp ? source.temperature()[source_index] : 1.0f;
+            if (has_temp) p_t = fields.temperature.data() + z_off;
+#endif
+        } else {
+            slice_rho.resize(slice_cells);
+            slice_ux.resize(slice_cells);
+            slice_uy.resize(slice_cells);
+            slice_uz.resize(slice_cells);
+            slice_fl.resize(slice_cells);
+            source.density().copy_contiguous_component(0u, slice_rho.data(), z0_src, nz_src);
+            source.velocity().copy_contiguous_component(0u, slice_ux.data(), z0_src, nz_src);
+            source.velocity().copy_contiguous_component(1u, slice_uy.data(), z0_src, nz_src);
+            source.velocity().copy_contiguous_component(2u, slice_uz.data(), z0_src, nz_src);
+            source.flags().copy_contiguous_component(0u, slice_fl.data(), z0_src, nz_src);
+            p_rho = slice_rho.data();
+            p_ux = slice_ux.data();
+            p_uy = slice_uy.data();
+            p_uz = slice_uz.data();
+            p_fl = slice_fl.data();
+#ifdef TEMPERATURE
+            if (has_temp) {
+                slice_t.resize(slice_cells);
+                source.temperature().copy_contiguous_component(0u, slice_t.data(), z0_src, nz_src);
+                p_t = slice_t.data();
+            }
+#endif
+        }
+
+        parallel_for((ulong)nz_src, [&](const ulong z_idx) {
+            const uint32_t z = (uint32_t)z_idx;
+            const uint64_t src_z_base = static_cast<uint64_t>(z) * src_ny * src_nx;
+            if (q == 1u) {
+                const uint64_t dst_z_base = (begin_fine + z) * out.ny * out.nx;
+                const std::size_t plane_n = static_cast<std::size_t>(level.ny) * level.nx;
+                std::memcpy(out.rho.data() + dst_z_base, p_rho + src_z_base, plane_n * sizeof(float));
+                std::memcpy(out.flags.data() + dst_z_base, p_fl + src_z_base, plane_n);
+#ifdef TEMPERATURE
+                if (has_temp) std::memcpy(out.temperature.data() + dst_z_base, p_t + src_z_base, plane_n * sizeof(float));
+#endif
+                float* const dst_u = out.u.data() + 3u * dst_z_base;
+                const float* const sx = p_ux + src_z_base;
+                const float* const sy = p_uy + src_z_base;
+                const float* const sz = p_uz + src_z_base;
+                for (std::size_t i = 0u; i < plane_n; ++i) {
+                    dst_u[3u * i] = sx[i];
+                    dst_u[3u * i + 1u] = sy[i];
+                    dst_u[3u * i + 2u] = sz[i];
+                }
+                return;
+            }
+            for (uint32_t y = 0u; y < level.ny; ++y) {
+                const uint64_t src_row = src_z_base + static_cast<uint64_t>(y) * src_nx;
+                for (uint32_t x = 0u; x < level.nx; ++x) {
+                    const uint64_t s = src_row + x;
+                    const float r_val = p_rho[s];
+                    const float ux_val = p_ux[s];
+                    const float uy_val = p_uy[s];
+                    const float uz_val = p_uz[s];
+                    const unsigned char fl_val = p_fl[s];
+#ifdef TEMPERATURE
+                    const float t_val = has_temp ? p_t[s] : 1.0f;
 #endif
                     for (uint32_t qz = 0u; qz < q; ++qz) {
                         const uint64_t oz = begin_fine + static_cast<uint64_t>(z) * q + qz;

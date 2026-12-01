@@ -7,7 +7,7 @@ namespace coollbm::solver {
 
 Subdomain::Subdomain(const Decomposition& grid, const unsigned id, const gpu::DeviceProperties& gpu,
 	const FeatureSet& features, const Physics& physics)
-	: placement_(grid.place(id)), features_(features), physics_(physics) {
+	: grid_(grid), placement_(grid.place(id)), features_(features), physics_(physics) {
 	device_ = gpu::Device(gpu, kernel_source(placement_, grid, features_, physics_.transport));
 	const string ordinal = to_string(gpu.ordinal);
 	log_info("Allocating the lattice fields on GPU "+ordinal+".");
@@ -37,6 +37,15 @@ void Subdomain::rewind_clock() {
 #endif
 }
 
+void Subdomain::set_clock(const ulong step) {
+	t_.store(step, std::memory_order_release);
+	macros_time_ = step;
+}
+
+void Subdomain::bake_flag_hints() {
+	kernels_.bake_flag_hints();
+}
+
 void Subdomain::initialize_fields() {
 	kernels_.initialize(physics_.forces, fields_.force.has_host() ? 1u : 0u);
 }
@@ -59,13 +68,17 @@ void Subdomain::temperature_outlet() {
 	if(!features_.temperature_enabled) return;
 	const int face = physics_.temperature_outlet_face;
 	if(face==0) return;
+	if(face==(int)Temperature_Outlet_Face::West && placement_.cell[0]!=0u) return;
+	if(face==(int)Temperature_Outlet_Face::East && placement_.cell[0]+1u!=grid_.split(0u)) return;
+	if(face==(int)Temperature_Outlet_Face::South && placement_.cell[1]!=0u) return;
+	if(face==(int)Temperature_Outlet_Face::North && placement_.cell[1]+1u!=grid_.split(1u)) return;
 	const bool x_normal = face<=(int)Temperature_Outlet_Face::East;
 	const index_t face_cells = x_normal ? (index_t)extent(1u)*extent(2u) : (index_t)extent(2u)*extent(0u);
 	kernels_.temperature_outlet(time(), face, face_cells);
 }
 
 void Subdomain::free_slip(const uint face_mask) {
-	if(face_mask!=0u) kernels_.free_slip(face_mask);
+	if(face_mask!=0u) kernels_.free_slip(face_mask, placement_, grid_);
 }
 
 void Subdomain::ibm_base_predictor(gpu::MirroredBuffer<ulong>& support, const ulong count) {
@@ -106,12 +119,87 @@ Subgrid_Statistics Subdomain::finish_subgrid_sample() {
 	return s;
 }
 
-bool Subdomain::enable_statistics(const bool include_temperature, const uint later_mib) {
+namespace {
+
+int host_float_to_ordered_int(const float v) {
+	int bits = 0;
+	std::memcpy(&bits, &v, sizeof(bits));
+	return bits >= 0 ? bits : (bits ^ 0x7FFFFFFF);
+}
+
+float host_ordered_int_to_float(const int ordered) {
+	const int bits = ordered >= 0 ? ordered : (ordered ^ 0x7FFFFFFF);
+	float v = 0.0f;
+	std::memcpy(&v, &bits, sizeof(v));
+	return v;
+}
+
+} // namespace
+
+void Subdomain::start_live_metrics_sample() {
+	refresh_macros();
+	LiveMetricsSampler& lm = live_metrics_;
+	if(!lm.initialized) {
+		lm.sums = gpu::MirroredBuffer<double>(device_, 7u, 1u, gpu::HostMemory::pinned, 0.0);
+		lm.max_u2 = gpu::MirroredBuffer<uint>(device_, 1u, 1u, gpu::HostMemory::pinned, 0u);
+		lm.temp_ext = gpu::MirroredBuffer<int>(device_, 2u, 1u, gpu::HostMemory::pinned, 0);
+		lm.count = gpu::MirroredBuffer<ulong>(device_, 1u, 1u, gpu::HostMemory::pinned, 0ull);
+		lm.reduce = gpu::Launch(device_, "coollbm_reduce_live_metrics", (ulong)cells());
+		lm.reduce.push(fields_.density, fields_.velocity, fields_.flags);
+		if(features_.temperature_enabled) lm.reduce.push(fields_.temperature);
+		lm.reduce.push(lm.sums, lm.max_u2, lm.temp_ext, lm.count);
+		lm.initialized = true;
+	}
+	for(uint i=0u; i<7u; ++i) lm.sums[i] = 0.0;
+	lm.max_u2[0] = 0u;
+	lm.temp_ext[0] = host_float_to_ordered_int(3.4028234e38f);
+	lm.temp_ext[1] = host_float_to_ordered_int(-3.4028234e38f);
+	lm.count[0] = 0ull;
+	lm.sums.upload_async();
+	lm.max_u2.upload_async();
+	lm.temp_ext.upload_async();
+	lm.count.upload_async();
+	lm.reduce.submit();
+	lm.sums.download_async();
+	lm.max_u2.download_async();
+	lm.temp_ext.download_async();
+	lm.count.download_async();
+}
+
+LiveFieldMetrics Subdomain::finish_live_metrics_sample() {
+	LiveFieldMetrics m;
+	LiveMetricsSampler& lm = live_metrics_;
+	if(!lm.initialized) return m;
+	device_.synchronize();
+	m.fluid_cells = (std::uint64_t)lm.count[0];
+	m.valid = m.fluid_cells>0u;
+	if(!m.valid) return m;
+	m.sum_rho = lm.sums[0];
+	m.sum_u_mag = lm.sums[1];
+	m.sum_u_sq = lm.sums[2];
+	m.sum_ke = lm.sums[3];
+	m.sum_rho_dev_sq = lm.sums[4];
+	float max_u2 = 0.0f;
+	const uint bits = lm.max_u2[0];
+	std::memcpy(&max_u2, &bits, sizeof(max_u2));
+	m.max_u = max_u2>0.0f ? std::sqrt((double)max_u2) : 0.0;
+	if(features_.temperature_enabled) {
+		m.has_temperature = true;
+		m.sum_T = lm.sums[5];
+		m.sum_rho_T = lm.sums[6];
+		m.min_T = (double)host_ordered_int_to_float(lm.temp_ext[0]);
+		m.max_T = (double)host_ordered_int_to_float(lm.temp_ext[1]);
+	}
+	return m;
+}
+
+bool Subdomain::enable_statistics(const bool include_temperature, const uint later_mib, const bool include_m2) {
 	disable_statistics();
 	const bool with_temperature = include_temperature && features_.temperature_enabled;
 	const index_t n = cells();
 	gpu::AllocationTally needed;
-	needed.add(n, 3u*sizeof(float)).add(n, sizeof(float)).add(n, 3u*sizeof(float)); // mean u, mean rho, M2 u
+	needed.add(n, 3u*sizeof(float)).add(n, sizeof(float)); // mean u, mean rho
+	if(include_m2) needed.add(n, 3u*sizeof(float)); // M2 u
 	if(with_temperature) needed.add(n, sizeof(float)); // mean T
 	// Optional: use the free VRAM the driver reports now, keeping the runtime
 	// reserve and memory promised to later required features (particles).
@@ -119,23 +207,26 @@ bool Subdomain::enable_statistics(const bool include_temperature, const uint lat
 	DeviceStatistics& s = statistics_;
 	s.mean_u = gpu::MirroredBuffer<float>(device_, n, 3u, gpu::HostOnDemand{});
 	s.mean_rho = gpu::MirroredBuffer<float>(device_, n, 1u, gpu::HostOnDemand{});
-	s.m2_u = gpu::MirroredBuffer<float>(device_, n, 3u, gpu::HostOnDemand{});
+	if(include_m2) s.m2_u = gpu::MirroredBuffer<float>(device_, n, 3u, gpu::HostOnDemand{});
 	s.accumulate = gpu::Launch(device_, "coollbm_accumulate_statistics", n);
 	s.temperature = with_temperature;
+	s.m2 = include_m2;
 	FieldSet& f = fields_;
+	s.accumulate.push(f.density, f.velocity, f.flags);
+	if(features_.temperature_enabled) s.accumulate.push(f.temperature);
+	s.accumulate.push(s.mean_u, s.mean_rho);
+	if(include_m2) s.accumulate.push(s.m2_u);
+	else s.accumulate.push(static_cast<float*>(nullptr));
 	if(features_.temperature_enabled) {
 		if(with_temperature) {
 			s.mean_T = gpu::MirroredBuffer<float>(device_, n, 1u, gpu::HostOnDemand{});
-			s.accumulate.push(f.density, f.velocity, f.temperature, s.mean_u, s.mean_rho, s.m2_u, s.mean_T, 0.0f);
+			s.accumulate.push(s.mean_T);
 		} else {
-			s.accumulate.push(f.density, f.velocity, f.temperature, s.mean_u, s.mean_rho, s.m2_u,
-				static_cast<float*>(nullptr), 0.0f);
+			s.accumulate.push(static_cast<float*>(nullptr));
 		}
-		s.inverse_slot = 7u;
-	} else {
-		s.accumulate.push(f.density, f.velocity, s.mean_u, s.mean_rho, s.m2_u, 0.0f);
-		s.inverse_slot = 5u;
 	}
+	s.inverse_slot = s.accumulate.slot_count();
+	s.accumulate.push(0.0f);
 	s.active = true;
 	return true;
 }
@@ -144,6 +235,7 @@ void Subdomain::disable_statistics() {
 	DeviceStatistics& s = statistics_;
 	s.active = false;
 	s.temperature = false;
+	s.m2 = true;
 	s.accumulate = gpu::Launch();
 	s.mean_u = gpu::MirroredBuffer<float>();
 	s.mean_rho = gpu::MirroredBuffer<float>();
@@ -156,7 +248,7 @@ void Subdomain::reset_statistics() {
 	if(!s.active) return;
 	s.mean_u.zero_device_async();
 	s.mean_rho.zero_device_async();
-	s.m2_u.zero_device_async();
+	if(s.m2) s.m2_u.zero_device_async();
 	if(s.temperature) s.mean_T.zero_device_async();
 }
 
@@ -246,7 +338,7 @@ void Subdomain::voxelize(const Mesh& mesh, const uint axis, const uchar flag, co
 		// tests by orders of magnitude on dense meshes while preserving exact
 		// ascending triangle order and bit-identical voxelized flags.
 		bool launched_binned = false;
-		if(triangles>=2048u) {
+		if(triangles>=128u) {
 			const uint axis_u = axis==0u ? 1u : 0u;
 			const uint axis_v = axis==2u ? 1u : 2u;
 			const uint ext_u = extent(axis_u);
@@ -333,10 +425,21 @@ void Subdomain::voxelize(const Mesh& mesh, const uint axis, const uchar flag, co
 	// Report the solid and fluid cells of this subdomain, halo layers included.
 	gpu::MirroredBuffer<uchar>& flags = fields_.flags;
 	flags.download();
+	const uchar* const fdata = flags.data();
+	const ulong total = flags.count();
+	const ulong ez = (ulong)placement_.extent[2];
+	const ulong plane = (ulong)placement_.extent[0] * (ulong)placement_.extent[1];
+	std::vector<ulong> z_counts((std::size_t)ez, 0u);
+	parallel_for(ez, [&](const ulong z) {
+		ulong cnt = 0u;
+		const ulong base = z * plane;
+		for(ulong i = 0u; i < plane; ++i) cnt += (fdata[base + i] & CELL_SOLID) ? 1u : 0u;
+		z_counts[(std::size_t)z] = cnt;
+	});
 	ulong solid = 0u;
-	for(ulong n=0u; n<flags.count(); ++n) solid += (flags[n]&CELL_SOLID) ? 1u : 0u;
+	for(const ulong c : z_counts) solid += c;
 	log_info("Voxelized cells (single-GPU local domain, includes halos, device "+to_string(device_.ordinal())+
-		"): solid = "+to_string(solid)+", fluid = "+to_string(flags.count()-solid)+", total = "+to_string(flags.count())+".");
+		"): solid = "+to_string(solid)+", fluid = "+to_string(total-solid)+", total = "+to_string(total)+".");
 }
 
 } // namespace coollbm::solver

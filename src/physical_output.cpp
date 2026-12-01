@@ -20,6 +20,9 @@
 
 #if COOLLBM_HAS_VTKHDF
 #include <hdf5.h>
+#if defined(COOLLBM_HAS_ZLIB) && COOLLBM_HAS_ZLIB
+#include <zlib.h>
+#endif
 #endif
 
 namespace coollbm {
@@ -87,10 +90,16 @@ inline std::uint64_t double_to_be64(const double d) noexcept {
 }
 
 template<typename Fn>
-void parallel_range(const std::uint64_t count, Fn&& fn) {
+void parallel_range(const std::uint64_t count, Fn&& fn, const std::uint64_t work_per_item = 1ull) {
     if (count == 0ull) return;
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    const unsigned threads = count >= 65536ull ? std::min(hw, 16u) : 1u;
+    const std::uint64_t total_work = (work_per_item > 0ull && count <= std::numeric_limits<std::uint64_t>::max() / work_per_item)
+        ? (count * work_per_item)
+        : std::numeric_limits<std::uint64_t>::max();
+    const unsigned max_threads = std::min<unsigned>(hw, 16u);
+    const unsigned threads = (count > 1ull && total_work >= 65536ull)
+        ? static_cast<unsigned>(std::min<std::uint64_t>(max_threads, count))
+        : 1u;
     if (threads <= 1u) {
         fn(0ull, count);
         return;
@@ -310,7 +319,7 @@ AglPointIndex build_agl_index(const PhysicalGridView& grid, const PhysicalAglSur
             }
             plane_counts[static_cast<std::size_t>(oz)] = kept;
         }
-    });
+    }, xy_count);
     std::vector<std::uint64_t> offsets(nz + 1u, 0ull);
     for (std::uint32_t oz = 0u; oz < nz; ++oz) offsets[oz + 1u] = offsets[oz] + plane_counts[oz];
     const std::uint64_t total = offsets[nz];
@@ -339,7 +348,7 @@ AglPointIndex build_agl_index(const PhysicalGridView& grid, const PhysicalAglSur
                 }
             }
         }
-    });
+    }, xy_count);
     return idx;
 }
 
@@ -780,8 +789,10 @@ std::vector<NcVariable> make_agl_netcdf_variables(const PhysicalGridView& grid,
 
 #if COOLLBM_HAS_VTKHDF
 
-constexpr unsigned k_vtkhdf_deflate_level = 4u;
-constexpr hsize_t k_vtkhdf_chunk_edge = 128u;
+constexpr unsigned k_vtkhdf_deflate_level = 1u;
+constexpr hsize_t k_vtkhdf_chunk_xy = 128u;
+constexpr hsize_t k_vtkhdf_chunk_max_z = 64u;
+constexpr std::uint64_t k_vtkhdf_chunk_target_bytes = 1536ull * 1024ull;
 
 class Hdf5Handle {
 public:
@@ -810,11 +821,18 @@ public:
 
     bool valid() const noexcept { return value_ != H5I_INVALID_HID; }
     hid_t get() const noexcept { return value_; }
-    void reset() noexcept {
-        if (valid() && close_) close_(value_);
+    herr_t close() noexcept {
+        if (!valid() || !close_) {
+            value_ = H5I_INVALID_HID;
+            close_ = nullptr;
+            return 0;
+        }
+        const herr_t status = close_(value_);
         value_ = H5I_INVALID_HID;
         close_ = nullptr;
+        return status;
     }
+    void reset() noexcept { (void)close(); }
 
 private:
     hid_t value_ = H5I_INVALID_HID;
@@ -867,11 +885,29 @@ bool hdf5_deflate_encoder_available() {
         (capabilities & H5Z_FILTER_CONFIG_ENCODE_ENABLED) != 0u;
 }
 
+std::array<hsize_t, 4u> compute_vtkhdf_chunks(const hsize_t* dimensions,
+                                              const int rank,
+                                              const std::size_t elem_bytes) {
+    std::array<hsize_t, 4u> chunks = { 1u, 1u, 1u, 1u };
+    chunks[1] = std::min(dimensions[1], k_vtkhdf_chunk_xy);
+    chunks[2] = std::min(dimensions[2], k_vtkhdf_chunk_xy);
+    const hsize_t comps = (rank == 4) ? dimensions[3] : 1u;
+    const std::uint64_t slice_bytes = static_cast<std::uint64_t>(chunks[1]) *
+        static_cast<std::uint64_t>(chunks[2]) * static_cast<std::uint64_t>(comps) *
+        static_cast<std::uint64_t>(elem_bytes);
+    const hsize_t target_z = static_cast<hsize_t>(std::max<std::uint64_t>(
+        1ull, std::min<std::uint64_t>(k_vtkhdf_chunk_max_z, k_vtkhdf_chunk_target_bytes / std::max<std::uint64_t>(1ull, slice_bytes))));
+    chunks[0] = std::min(dimensions[0], target_z);
+    if (rank == 4) chunks[3] = dimensions[3];
+    return chunks;
+}
+
 Hdf5Handle create_hdf5_point_dataset(const hid_t group,
                                      const char* name,
                                      const hid_t storage_type,
                                      const hsize_t* dimensions,
                                      const int rank,
+                                     const std::array<hsize_t, 4u>& chunks,
                                      const bool use_deflate,
                                      std::string& error) {
     Hdf5Handle dataspace(H5Screate_simple(rank, dimensions, nullptr), H5Sclose);
@@ -880,12 +916,9 @@ Hdf5Handle create_hdf5_point_dataset(const hid_t group,
         set_error(error, "could not allocate HDF5 storage for point array '" + std::string(name) + "'");
         return {};
     }
-    std::array<hsize_t, 4u> chunks = { 1u, 1u, 1u, 1u };
-    chunks[0] = 1u;
-    chunks[1] = std::min(dimensions[1], k_vtkhdf_chunk_edge);
-    chunks[2] = std::min(dimensions[2], k_vtkhdf_chunk_edge);
-    if (rank == 4) chunks[3] = dimensions[3];
-    if (H5Pset_chunk(creation.get(), rank, chunks.data()) < 0) {
+    if (H5Pset_chunk(creation.get(), rank, chunks.data()) < 0 ||
+        H5Pset_fill_time(creation.get(), H5D_FILL_TIME_NEVER) < 0 ||
+        H5Pset_alloc_time(creation.get(), H5D_ALLOC_TIME_INCR) < 0) {
         set_error(error, "could not configure chunking for VTKHDF point array '" + std::string(name) + "'");
         return {};
     }
@@ -903,7 +936,208 @@ Hdf5Handle create_hdf5_point_dataset(const hid_t group,
     return dataset;
 }
 
-template<typename Value, typename Sampler>
+void pack_tile_velocity(const PhysicalGridView& grid,
+                        const std::uint32_t output_z0, const std::uint32_t tile_z,
+                        const std::uint32_t y0, const std::uint32_t tile_y,
+                        const std::uint32_t x0, const std::uint32_t tile_x,
+                        const std::uint32_t stride_y, const std::uint32_t stride_x,
+                        float* dst) {
+    const double scale = grid.velocity_scale;
+    const bool unit_scale = (scale == 1.0);
+    const std::uint64_t nx = grid.nx;
+    const std::uint64_t xy_stride = static_cast<std::uint64_t>(grid.nx) * static_cast<std::uint64_t>(grid.ny);
+    if (grid.velocity_x != nullptr) {
+        const float* const vx = grid.velocity_x;
+        const float* const vy = grid.velocity_y;
+        const float* const vz = grid.velocity_z;
+        for (std::uint32_t lz = 0u; lz < tile_z; ++lz) {
+            const std::uint64_t z_off = static_cast<std::uint64_t>(grid.z_begin + output_z0 + lz) * xy_stride;
+            for (std::uint32_t ly = 0u; ly < tile_y; ++ly) {
+                const std::uint64_t src_row = z_off + static_cast<std::uint64_t>(y0 + ly) * nx + x0;
+                float* out = dst + (static_cast<std::size_t>(lz) * stride_y + ly) * stride_x * 3u;
+                if (unit_scale) {
+                    for (std::uint32_t lx = 0u; lx < tile_x; ++lx) {
+                        const std::uint64_t idx = src_row + lx;
+                        out[3u * lx] = vx[idx];
+                        out[3u * lx + 1u] = vy[idx];
+                        out[3u * lx + 2u] = vz[idx];
+                    }
+                } else {
+                    for (std::uint32_t lx = 0u; lx < tile_x; ++lx) {
+                        const std::uint64_t idx = src_row + lx;
+                        out[3u * lx] = static_cast<float>(static_cast<double>(vx[idx]) * scale);
+                        out[3u * lx + 1u] = static_cast<float>(static_cast<double>(vy[idx]) * scale);
+                        out[3u * lx + 2u] = static_cast<float>(static_cast<double>(vz[idx]) * scale);
+                    }
+                }
+            }
+        }
+    } else if (grid.velocity_xyz != nullptr) {
+        const float* const vxyz = grid.velocity_xyz;
+        for (std::uint32_t lz = 0u; lz < tile_z; ++lz) {
+            const std::uint64_t z_off = static_cast<std::uint64_t>(grid.z_begin + output_z0 + lz) * xy_stride;
+            for (std::uint32_t ly = 0u; ly < tile_y; ++ly) {
+                const std::uint64_t src_row = z_off + static_cast<std::uint64_t>(y0 + ly) * nx + x0;
+                float* out = dst + (static_cast<std::size_t>(lz) * stride_y + ly) * stride_x * 3u;
+                const float* const in = vxyz + 3ull * src_row;
+                const std::size_t count3 = static_cast<std::size_t>(tile_x) * 3u;
+                if (unit_scale) {
+                    std::memcpy(out, in, count3 * sizeof(float));
+                } else {
+                    for (std::size_t k = 0u; k < count3; ++k) {
+                        out[k] = static_cast<float>(static_cast<double>(in[k]) * scale);
+                    }
+                }
+            }
+        }
+    } else {
+        for (std::uint32_t lz = 0u; lz < tile_z; ++lz) {
+            const std::uint64_t z_off = static_cast<std::uint64_t>(grid.z_begin + output_z0 + lz) * xy_stride;
+            for (std::uint32_t ly = 0u; ly < tile_y; ++ly) {
+                const std::uint64_t src_row = z_off + static_cast<std::uint64_t>(y0 + ly) * nx + x0;
+                float* out = dst + (static_cast<std::size_t>(lz) * stride_y + ly) * stride_x * 3u;
+                for (std::uint32_t lx = 0u; lx < tile_x; ++lx) {
+                    const std::uint64_t idx = src_row + lx;
+                    out[3u * lx] = static_cast<float>(static_cast<double>(grid.velocity_at(idx, 0u)) * scale);
+                    out[3u * lx + 1u] = static_cast<float>(static_cast<double>(grid.velocity_at(idx, 1u)) * scale);
+                    out[3u * lx + 2u] = static_cast<float>(static_cast<double>(grid.velocity_at(idx, 2u)) * scale);
+                }
+            }
+        }
+    }
+}
+
+void pack_tile_density(const PhysicalGridView& grid,
+                       const std::uint32_t output_z0, const std::uint32_t tile_z,
+                       const std::uint32_t y0, const std::uint32_t tile_y,
+                       const std::uint32_t x0, const std::uint32_t tile_x,
+                       const std::uint32_t stride_y, const std::uint32_t stride_x,
+                       float* dst) {
+    const double scale = grid.density_scale;
+    const bool unit_scale = (scale == 1.0);
+    const std::uint64_t nx = grid.nx;
+    const std::uint64_t xy_stride = static_cast<std::uint64_t>(grid.nx) * static_cast<std::uint64_t>(grid.ny);
+    if (grid.density != nullptr) {
+        const float* const rho = grid.density;
+        for (std::uint32_t lz = 0u; lz < tile_z; ++lz) {
+            const std::uint64_t z_off = static_cast<std::uint64_t>(grid.z_begin + output_z0 + lz) * xy_stride;
+            for (std::uint32_t ly = 0u; ly < tile_y; ++ly) {
+                const float* const in = rho + z_off + static_cast<std::uint64_t>(y0 + ly) * nx + x0;
+                float* out = dst + (static_cast<std::size_t>(lz) * stride_y + ly) * stride_x;
+                if (unit_scale) {
+                    std::memcpy(out, in, static_cast<std::size_t>(tile_x) * sizeof(float));
+                } else {
+                    for (std::uint32_t lx = 0u; lx < tile_x; ++lx) {
+                        out[lx] = static_cast<float>(static_cast<double>(in[lx]) * scale);
+                    }
+                }
+            }
+        }
+    } else {
+        for (std::uint32_t lz = 0u; lz < tile_z; ++lz) {
+            const std::uint64_t z_off = static_cast<std::uint64_t>(grid.z_begin + output_z0 + lz) * xy_stride;
+            for (std::uint32_t ly = 0u; ly < tile_y; ++ly) {
+                const std::uint64_t src_row = z_off + static_cast<std::uint64_t>(y0 + ly) * nx + x0;
+                float* out = dst + (static_cast<std::size_t>(lz) * stride_y + ly) * stride_x;
+                for (std::uint32_t lx = 0u; lx < tile_x; ++lx) {
+                    out[lx] = static_cast<float>(static_cast<double>(grid.density_at(src_row + lx)) * scale);
+                }
+            }
+        }
+    }
+}
+
+void pack_tile_flags(const PhysicalGridView& grid,
+                     const std::uint32_t output_z0, const std::uint32_t tile_z,
+                     const std::uint32_t y0, const std::uint32_t tile_y,
+                     const std::uint32_t x0, const std::uint32_t tile_x,
+                     const std::uint32_t stride_y, const std::uint32_t stride_x,
+                     std::uint8_t* dst) {
+    const std::uint64_t nx = grid.nx;
+    const std::uint64_t xy_stride = static_cast<std::uint64_t>(grid.nx) * static_cast<std::uint64_t>(grid.ny);
+    if (grid.flags != nullptr) {
+        const std::uint8_t* const fl = grid.flags;
+        for (std::uint32_t lz = 0u; lz < tile_z; ++lz) {
+            const std::uint64_t z_off = static_cast<std::uint64_t>(grid.z_begin + output_z0 + lz) * xy_stride;
+            for (std::uint32_t ly = 0u; ly < tile_y; ++ly) {
+                const std::uint8_t* const in = fl + z_off + static_cast<std::uint64_t>(y0 + ly) * nx + x0;
+                std::uint8_t* out = dst + (static_cast<std::size_t>(lz) * stride_y + ly) * stride_x;
+                std::memcpy(out, in, static_cast<std::size_t>(tile_x));
+            }
+        }
+    } else {
+        for (std::uint32_t lz = 0u; lz < tile_z; ++lz) {
+            const std::uint64_t z_off = static_cast<std::uint64_t>(grid.z_begin + output_z0 + lz) * xy_stride;
+            for (std::uint32_t ly = 0u; ly < tile_y; ++ly) {
+                const std::uint64_t src_row = z_off + static_cast<std::uint64_t>(y0 + ly) * nx + x0;
+                std::uint8_t* out = dst + (static_cast<std::size_t>(lz) * stride_y + ly) * stride_x;
+                for (std::uint32_t lx = 0u; lx < tile_x; ++lx) {
+                    out[lx] = grid.flags_at(src_row + lx);
+                }
+            }
+        }
+    }
+}
+
+void pack_tile_temperature(const PhysicalGridView& grid,
+                           const std::uint32_t output_z0, const std::uint32_t tile_z,
+                           const std::uint32_t y0, const std::uint32_t tile_y,
+                           const std::uint32_t x0, const std::uint32_t tile_x,
+                           const std::uint32_t stride_y, const std::uint32_t stride_x,
+                           float* dst) {
+    const double scale = grid.temperature_scale;
+    const double offset = grid.temperature_offset;
+    const bool identity = (scale == 1.0 && offset == 0.0);
+    const std::uint64_t nx = grid.nx;
+    const std::uint64_t xy_stride = static_cast<std::uint64_t>(grid.nx) * static_cast<std::uint64_t>(grid.ny);
+    if (grid.temperature != nullptr) {
+        const float* const temp = grid.temperature;
+        for (std::uint32_t lz = 0u; lz < tile_z; ++lz) {
+            const std::uint64_t z_off = static_cast<std::uint64_t>(grid.z_begin + output_z0 + lz) * xy_stride;
+            for (std::uint32_t ly = 0u; ly < tile_y; ++ly) {
+                const float* const in = temp + z_off + static_cast<std::uint64_t>(y0 + ly) * nx + x0;
+                float* out = dst + (static_cast<std::size_t>(lz) * stride_y + ly) * stride_x;
+                if (identity) {
+                    std::memcpy(out, in, static_cast<std::size_t>(tile_x) * sizeof(float));
+                } else {
+                    for (std::uint32_t lx = 0u; lx < tile_x; ++lx) {
+                        out[lx] = static_cast<float>(static_cast<double>(in[lx]) * scale + offset);
+                    }
+                }
+            }
+        }
+    } else {
+        for (std::uint32_t lz = 0u; lz < tile_z; ++lz) {
+            const std::uint64_t z_off = static_cast<std::uint64_t>(grid.z_begin + output_z0 + lz) * xy_stride;
+            for (std::uint32_t ly = 0u; ly < tile_y; ++ly) {
+                const std::uint64_t src_row = z_off + static_cast<std::uint64_t>(y0 + ly) * nx + x0;
+                float* out = dst + (static_cast<std::size_t>(lz) * stride_y + ly) * stride_x;
+                for (std::uint32_t lx = 0u; lx < tile_x; ++lx) {
+                    out[lx] = static_cast<float>(static_cast<double>(grid.temperature_at(src_row + lx)) * scale + offset);
+                }
+            }
+        }
+    }
+}
+
+#if defined(COOLLBM_HAS_ZLIB) && COOLLBM_HAS_ZLIB
+void hdf5_byte_shuffle_4(const void* src_void, std::uint8_t* dst, const std::size_t num_elems) noexcept {
+    const auto* src = static_cast<const std::uint8_t*>(src_void);
+    std::uint8_t* d0 = dst;
+    std::uint8_t* d1 = dst + num_elems;
+    std::uint8_t* d2 = dst + 2u * num_elems;
+    std::uint8_t* d3 = dst + 3u * num_elems;
+    for (std::size_t i = 0u; i < num_elems; ++i) {
+        const std::size_t s = 4u * i;
+        d0[i] = src[s];
+        d1[i] = src[s + 1u];
+        d2[i] = src[s + 2u];
+        d3[i] = src[s + 3u];
+    }
+}
+#endif
+
+template<typename Value, typename TilePacker>
 bool write_hdf5_point_data_array(const hid_t point_group,
                                  const char* name,
                                  const hid_t storage_type,
@@ -912,7 +1146,7 @@ bool write_hdf5_point_data_array(const hid_t point_group,
                                  const std::uint32_t components,
                                  const bool use_deflate,
                                  const char* vtk_attribute,
-                                 Sampler&& sampler,
+                                 TilePacker&& pack_tile,
                                  std::string& error) {
     const std::uint32_t output_nz = grid.output_nz();
     const int rank = components == 1u ? 3 : 4;
@@ -920,48 +1154,146 @@ bool write_hdf5_point_data_array(const hid_t point_group,
         static_cast<hsize_t>(output_nz), static_cast<hsize_t>(grid.ny), static_cast<hsize_t>(grid.nx),
         static_cast<hsize_t>(components)
     };
+    const std::array<hsize_t, 4u> chunks = compute_vtkhdf_chunks(dimensions.data(), rank, sizeof(Value));
     Hdf5Handle dataset = create_hdf5_point_dataset(
-        point_group, name, storage_type, dimensions.data(), rank, use_deflate, error);
+        point_group, name, storage_type, dimensions.data(), rank, chunks, use_deflate, error);
     if (!dataset.valid()) return false;
     if (vtk_attribute && !write_hdf5_string_attribute(dataset.get(), "Attribute", vtk_attribute, error)) return false;
 
+    const std::uint32_t cz = static_cast<std::uint32_t>(chunks[0]);
+    const std::uint32_t cy = static_cast<std::uint32_t>(chunks[1]);
+    const std::uint32_t cx = static_cast<std::uint32_t>(chunks[2]);
+    const std::size_t full_chunk_elems = static_cast<std::size_t>(cz) * static_cast<std::size_t>(cy) *
+        static_cast<std::size_t>(cx) * static_cast<std::size_t>(components);
+
+#if defined(COOLLBM_HAS_ZLIB) && COOLLBM_HAS_ZLIB
+    if (use_deflate && native_is_little_endian() &&
+        full_chunk_elems * sizeof(Value) <= static_cast<std::size_t>(std::numeric_limits<uLong>::max() / 2u)) {
+        struct ChunkCoord {
+            std::uint32_t z0, y0, x0;
+        };
+        std::vector<ChunkCoord> coords;
+        const std::size_t ncz = (output_nz + cz - 1u) / cz;
+        const std::size_t ncy = (grid.ny + cy - 1u) / cy;
+        const std::size_t ncx = (grid.nx + cx - 1u) / cx;
+        coords.reserve(ncz * ncy * ncx);
+        for (std::uint32_t z0 = 0u; z0 < output_nz; z0 += cz) {
+            for (std::uint32_t y0 = 0u; y0 < grid.ny; y0 += cy) {
+                for (std::uint32_t x0 = 0u; x0 < grid.nx; x0 += cx) {
+                    coords.push_back(ChunkCoord{ z0, y0, x0 });
+                }
+            }
+        }
+        const std::size_t raw_bytes = full_chunk_elems * sizeof(Value);
+        const uLongf max_comp_bytes = compressBound(static_cast<uLong>(raw_bytes));
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const std::size_t batch_cap = std::min<std::size_t>(coords.size(), std::max<std::size_t>(1u, std::min(hw, 16u) * 2u));
+
+        struct CompressedChunk {
+            std::vector<Value> raw;
+            std::vector<std::uint8_t> shuffled;
+            std::vector<std::uint8_t> compressed;
+            std::size_t compressed_size = 0u;
+            bool ok = false;
+        };
+        std::vector<CompressedChunk> batch(batch_cap);
+        for (auto& slot : batch) {
+            slot.raw.resize(full_chunk_elems);
+            if constexpr (sizeof(Value) > 1u) slot.shuffled.resize(raw_bytes);
+            slot.compressed.resize(static_cast<std::size_t>(max_comp_bytes));
+        }
+
+        for (std::size_t b0 = 0u; b0 < coords.size(); b0 += batch_cap) {
+            const std::size_t batch_n = std::min(batch_cap, coords.size() - b0);
+            parallel_range(static_cast<std::uint64_t>(batch_n),
+                [&](const std::uint64_t i0, const std::uint64_t i1) {
+                    for (std::uint64_t i = i0; i < i1; ++i) {
+                        const std::size_t bi = static_cast<std::size_t>(i);
+                        const ChunkCoord& c = coords[b0 + bi];
+                        CompressedChunk& slot = batch[bi];
+                        const std::uint32_t tz = std::min(cz, output_nz - c.z0);
+                        const std::uint32_t ty = std::min(cy, grid.ny - c.y0);
+                        const std::uint32_t tx = std::min(cx, grid.nx - c.x0);
+                        const bool partial = (tz != cz || ty != cy || tx != cx);
+                        if (partial) {
+                            std::memset(slot.raw.data(), 0, raw_bytes);
+                        }
+                        pack_tile(grid, c.z0, tz, c.y0, ty, c.x0, tx, cy, cx, slot.raw.data());
+                        const Bytef* deflate_src = nullptr;
+                        if constexpr (sizeof(Value) == 4u) {
+                            hdf5_byte_shuffle_4(slot.raw.data(), slot.shuffled.data(), full_chunk_elems);
+                            deflate_src = reinterpret_cast<const Bytef*>(slot.shuffled.data());
+                        } else if constexpr (sizeof(Value) == 1u) {
+                            deflate_src = reinterpret_cast<const Bytef*>(slot.raw.data());
+                        } else {
+                            const auto* src_b = reinterpret_cast<const std::uint8_t*>(slot.raw.data());
+                            for (std::size_t elem = 0u; elem < full_chunk_elems; ++elem) {
+                                for (std::size_t b = 0u; b < sizeof(Value); ++b) {
+                                    slot.shuffled[b * full_chunk_elems + elem] = src_b[elem * sizeof(Value) + b];
+                                }
+                            }
+                            deflate_src = reinterpret_cast<const Bytef*>(slot.shuffled.data());
+                        }
+                        uLongf out_len = max_comp_bytes;
+                        const int zrc = compress2(
+                            reinterpret_cast<Bytef*>(slot.compressed.data()), &out_len,
+                            deflate_src, static_cast<uLong>(raw_bytes), static_cast<int>(k_vtkhdf_deflate_level));
+                        slot.compressed_size = static_cast<std::size_t>(out_len);
+                        slot.ok = (zrc == Z_OK);
+                    }
+                },
+                static_cast<std::uint64_t>(raw_bytes));
+
+            for (std::size_t bi = 0u; bi < batch_n; ++bi) {
+                const ChunkCoord& c = coords[b0 + bi];
+                const CompressedChunk& slot = batch[bi];
+                if (!slot.ok) {
+                    return set_error(error, "could not compress VTKHDF point array '" + std::string(name) + "'");
+                }
+                const std::array<hsize_t, 4u> offsets = {
+                    static_cast<hsize_t>(c.z0), static_cast<hsize_t>(c.y0), static_cast<hsize_t>(c.x0), 0u
+                };
+                if (H5Dwrite_chunk(dataset.get(), H5P_DEFAULT, 0u, offsets.data(),
+                                   slot.compressed_size, slot.compressed.data()) < 0) {
+                    return set_error(error, "could not write VTKHDF point array '" + std::string(name) + "'");
+                }
+            }
+        }
+        return true;
+    }
+#endif
+
     Hdf5Handle file_space(H5Dget_space(dataset.get()), H5Sclose);
     if (!file_space.valid()) return set_error(error, "could not obtain HDF5 dataspace for point array '" + std::string(name) + "'");
+    Hdf5Handle full_mem_space(H5Screate_simple(rank, chunks.data(), nullptr), H5Sclose);
+    if (!full_mem_space.valid()) return set_error(error, "could not allocate HDF5 memory dataspace for point array '" + std::string(name) + "'");
 
-    const std::uint32_t tile_y_max = std::min(
-        grid.ny, static_cast<std::uint32_t>(k_vtkhdf_chunk_edge));
-    const std::uint32_t tile_x_max = std::min(
-        grid.nx, static_cast<std::uint32_t>(k_vtkhdf_chunk_edge));
-    std::vector<Value> values;
-    for (std::uint32_t output_z = 0u; output_z < output_nz; ++output_z) {
-        const std::uint32_t source_z = grid.z_begin + output_z;
-        for (std::uint32_t y0 = 0u; y0 < grid.ny; y0 += tile_y_max) {
-            const std::uint32_t tile_y = std::min(tile_y_max, grid.ny - y0);
-            for (std::uint32_t x0 = 0u; x0 < grid.nx; x0 += tile_x_max) {
-                const std::uint32_t tile_x = std::min(tile_x_max, grid.nx - x0);
-                const std::size_t values_count = static_cast<std::size_t>(tile_y) *
-                    static_cast<std::size_t>(tile_x) * static_cast<std::size_t>(components);
-                values.resize(values_count);
-                std::size_t destination = 0u;
-                for (std::uint32_t y = y0; y < y0 + tile_y; ++y) {
-                    for (std::uint32_t x = x0; x < x0 + tile_x; ++x) {
-                        const std::uint64_t index = source_index(grid, x, y, source_z);
-                        for (std::uint32_t component = 0u; component < components; ++component) {
-                            values[destination++] = sampler(index, component);
-                        }
-                    }
-                }
+    std::vector<Value> values(full_chunk_elems);
+    for (std::uint32_t output_z = 0u; output_z < output_nz; output_z += cz) {
+        const std::uint32_t tile_z = std::min(cz, output_nz - output_z);
+        for (std::uint32_t y0 = 0u; y0 < grid.ny; y0 += cy) {
+            const std::uint32_t tile_y = std::min(cy, grid.ny - y0);
+            for (std::uint32_t x0 = 0u; x0 < grid.nx; x0 += cx) {
+                const std::uint32_t tile_x = std::min(cx, grid.nx - x0);
+                pack_tile(grid, output_z, tile_z, y0, tile_y, x0, tile_x, tile_y, tile_x, values.data());
 
                 std::array<hsize_t, 4u> offsets = {
                     static_cast<hsize_t>(output_z), static_cast<hsize_t>(y0), static_cast<hsize_t>(x0), 0u
                 };
                 std::array<hsize_t, 4u> counts = {
-                    1u, static_cast<hsize_t>(tile_y), static_cast<hsize_t>(tile_x), static_cast<hsize_t>(components)
+                    static_cast<hsize_t>(tile_z), static_cast<hsize_t>(tile_y), static_cast<hsize_t>(tile_x),
+                    static_cast<hsize_t>(components)
                 };
-                Hdf5Handle memory_space(H5Screate_simple(rank, counts.data(), nullptr), H5Sclose);
-                if (!memory_space.valid() ||
+                const bool is_full = (tile_z == cz && tile_y == cy && tile_x == cx);
+                Hdf5Handle partial_mem_space;
+                hid_t mem_id = full_mem_space.get();
+                if (!is_full) {
+                    partial_mem_space = Hdf5Handle(H5Screate_simple(rank, counts.data(), nullptr), H5Sclose);
+                    mem_id = partial_mem_space.get();
+                }
+                if (mem_id == H5I_INVALID_HID ||
                     H5Sselect_hyperslab(file_space.get(), H5S_SELECT_SET, offsets.data(), nullptr, counts.data(), nullptr) < 0 ||
-                    H5Dwrite(dataset.get(), memory_type, memory_space.get(), file_space.get(), H5P_DEFAULT, values.data()) < 0) {
+                    H5Dwrite(dataset.get(), memory_type, mem_id, file_space.get(), H5P_DEFAULT, values.data()) < 0) {
                     return set_error(error, "could not write VTKHDF point array '" + std::string(name) + "'");
                 }
             }
@@ -1009,6 +1341,134 @@ bool PhysicalGridView::valid(std::string* error) const {
     return true;
 }
 
+bool extract_physical_grid_roi(const PhysicalGridView& source,
+                               const PhysicalGridCrop& crop,
+                               OwnedPhysicalGrid& out,
+                               std::string& error) {
+    if (!source.valid(&error)) return false;
+    const std::uint32_t stride = std::max<std::uint32_t>(1u, crop.stride);
+    const std::uint32_t src_nz = source.output_nz();
+    const double src_z0 = z_coordinate(source, source.z_begin);
+
+    std::uint32_t ix0 = 0u, ix1 = source.nx - 1u;
+    std::uint32_t iy0 = 0u, iy1 = source.ny - 1u;
+    std::uint32_t iz0 = 0u, iz1 = src_nz - 1u;
+
+    if (crop.enabled) {
+        auto axis_range = [&](const double lo_phys, const double hi_phys,
+                              const double orig, const double sp, const std::uint32_t n,
+                              std::uint32_t& i0_out, std::uint32_t& i1_out, const char* axis_name) -> bool {
+            if (!(std::isfinite(lo_phys) && std::isfinite(hi_phys)) || hi_phys < lo_phys) {
+                return set_error(error, std::string("invalid 3D ROI bounds on ") + axis_name + " axis");
+            }
+            const double eps = std::max(1.0e-12, std::fabs(sp) * 1.0e-6);
+            const double f0 = (lo_phys - orig) / sp;
+            const double f1 = (hi_phys - orig) / sp;
+            const long long c0 = static_cast<long long>(std::ceil(f0 - eps));
+            const long long c1 = static_cast<long long>(std::floor(f1 + eps));
+            const long long clamped0 = std::max<long long>(0ll, c0);
+            const long long clamped1 = std::min<long long>(static_cast<long long>(n) - 1ll, c1);
+            if (clamped0 > clamped1) {
+                return set_error(error, std::string("3D ROI bounding box does not intersect domain on ") + axis_name + " axis");
+            }
+            i0_out = static_cast<std::uint32_t>(clamped0);
+            i1_out = static_cast<std::uint32_t>(clamped1);
+            return true;
+        };
+        if (!axis_range(crop.min_corner[0], crop.max_corner[0], source.origin_x, source.spacing_x, source.nx, ix0, ix1, "X") ||
+            !axis_range(crop.min_corner[1], crop.max_corner[1], source.origin_y, source.spacing_y, source.ny, iy0, iy1, "Y") ||
+            !axis_range(crop.min_corner[2], crop.max_corner[2], src_z0, source.spacing_z, src_nz, iz0, iz1, "Z")) {
+            return false;
+        }
+    }
+
+    const std::uint32_t out_nx = (ix1 - ix0) / stride + 1u;
+    const std::uint32_t out_ny = (iy1 - iy0) / stride + 1u;
+    const std::uint32_t out_nz = (iz1 - iz0) / stride + 1u;
+    const std::uint64_t total = static_cast<std::uint64_t>(out_nx) *
+                                static_cast<std::uint64_t>(out_ny) *
+                                static_cast<std::uint64_t>(out_nz);
+    if (total == 0ull) return set_error(error, "cropped 3D ROI contains zero grid points");
+
+    const bool has_t = has_temperature(source);
+    out.ux.resize(static_cast<std::size_t>(total));
+    out.uy.resize(static_cast<std::size_t>(total));
+    out.uz.resize(static_cast<std::size_t>(total));
+    out.rho.resize(static_cast<std::size_t>(total));
+    out.flags.resize(static_cast<std::size_t>(total));
+    if (has_t) out.temp.resize(static_cast<std::size_t>(total));
+    else out.temp.clear();
+
+    const std::uint64_t src_nx = source.nx;
+    const std::uint64_t src_ny = source.ny;
+    const std::uint64_t src_plane = src_nx * src_ny;
+    const std::uint64_t out_plane = static_cast<std::uint64_t>(out_nx) * static_cast<std::uint64_t>(out_ny);
+
+    parallel_range(out_nz, [&](const std::uint64_t oz0, const std::uint64_t oz1) {
+        for (std::uint64_t oz = oz0; oz < oz1; ++oz) {
+            const std::uint64_t sz = static_cast<std::uint64_t>(source.z_begin) +
+                                     static_cast<std::uint64_t>(iz0) + oz * stride;
+            const std::uint64_t src_z_off = sz * src_plane;
+            const std::uint64_t dst_z_off = oz * out_plane;
+            for (std::uint32_t oy = 0u; oy < out_ny; ++oy) {
+                const std::uint64_t sy = static_cast<std::uint64_t>(iy0) + static_cast<std::uint64_t>(oy) * stride;
+                const std::uint64_t src_row = src_z_off + sy * src_nx;
+                const std::uint64_t dst_row = dst_z_off + static_cast<std::uint64_t>(oy) * out_nx;
+                for (std::uint32_t ox = 0u; ox < out_nx; ++ox) {
+                    const std::uint64_t sx = static_cast<std::uint64_t>(ix0) + static_cast<std::uint64_t>(ox) * stride;
+                    const std::uint64_t sidx = src_row + sx;
+                    const std::size_t didx = static_cast<std::size_t>(dst_row + ox);
+                    if (source.velocity_x != nullptr && source.velocity_y != nullptr && source.velocity_z != nullptr) {
+                        out.ux[didx] = source.velocity_x[sidx];
+                        out.uy[didx] = source.velocity_y[sidx];
+                        out.uz[didx] = source.velocity_z[sidx];
+                    } else if (source.velocity_xyz != nullptr) {
+                        out.ux[didx] = source.velocity_xyz[3ull * sidx + 0ull];
+                        out.uy[didx] = source.velocity_xyz[3ull * sidx + 1ull];
+                        out.uz[didx] = source.velocity_xyz[3ull * sidx + 2ull];
+                    } else {
+                        out.ux[didx] = source.velocity_at(sidx, 0u);
+                        out.uy[didx] = source.velocity_at(sidx, 1u);
+                        out.uz[didx] = source.velocity_at(sidx, 2u);
+                    }
+                    out.rho[didx] = source.density != nullptr ? source.density[sidx] : source.density_at(sidx);
+                    out.flags[didx] = source.flags != nullptr ? source.flags[sidx] : source.flags_at(sidx);
+                    if (has_t) {
+                        out.temp[didx] = source.temperature != nullptr
+                            ? source.temperature[sidx]
+                            : source.temperature_at(sidx);
+                    }
+                }
+            }
+        }
+    }, out_plane);
+
+    PhysicalGridView v;
+    v.nx = out_nx;
+    v.ny = out_ny;
+    v.nz = out_nz;
+    v.z_begin = 0u;
+    v.z_count = out_nz;
+    v.origin_x = source.origin_x + static_cast<double>(ix0) * source.spacing_x;
+    v.origin_y = source.origin_y + static_cast<double>(iy0) * source.spacing_y;
+    v.origin_z = src_z0 + static_cast<double>(iz0) * source.spacing_z;
+    v.spacing_x = source.spacing_x * static_cast<double>(stride);
+    v.spacing_y = source.spacing_y * static_cast<double>(stride);
+    v.spacing_z = source.spacing_z * static_cast<double>(stride);
+    v.velocity_x = out.ux.data();
+    v.velocity_y = out.uy.data();
+    v.velocity_z = out.uz.data();
+    v.density = out.rho.data();
+    v.flags = out.flags.data();
+    v.temperature = has_t ? out.temp.data() : nullptr;
+    v.velocity_scale = source.velocity_scale;
+    v.density_scale = source.density_scale;
+    v.temperature_scale = source.temperature_scale;
+    v.temperature_offset = source.temperature_offset;
+    out.view = v;
+    return true;
+}
+
 bool count_agl_points(const PhysicalGridView& grid,
                       const PhysicalAglSurfaceView& surface,
                       std::uint64_t& point_count,
@@ -1028,7 +1488,7 @@ bool count_agl_points(const PhysicalGridView& grid,
             }
             counts[static_cast<std::size_t>(oz)] = kept;
         }
-    });
+    }, xy_count);
     for (const std::uint64_t c : counts) point_count += c;
     return true;
 }
@@ -1134,7 +1594,7 @@ bool write_global_structured_vtkhdf(const std::string& path,
         !write_hdf5_vector_attribute(root.get(), "Spacing", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, 3u, spacing, error) ||
         !write_hdf5_vector_attribute(root.get(), "Direction", H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, 9u, direction, error) ||
         !write_hdf5_string_attribute(root.get(), "CoolLBMCompression",
-                                     use_deflate ? "shuffle+deflate level 4" : "chunked; deflate encoder unavailable", error)) {
+                                     use_deflate ? "shuffle+deflate level 1" : "chunked; deflate encoder unavailable", error)) {
         return false;
     }
 
@@ -1142,30 +1602,24 @@ bool write_global_structured_vtkhdf(const std::string& path,
     if (!point_data.valid()) return set_error(error, "could not create VTKHDF PointData group in '" + path + "'");
     if (!write_hdf5_point_data_array<float>(
             point_data.get(), "velocity", H5T_IEEE_F32LE, H5T_NATIVE_FLOAT, grid, 3u, use_deflate, "Vectors",
-            [&grid](const std::uint64_t index, const std::uint32_t component) {
-                return scaled_velocity(grid, index, component);
-            }, error) ||
+            pack_tile_velocity, error) ||
         !write_hdf5_point_data_array<float>(
             point_data.get(), "rho", H5T_IEEE_F32LE, H5T_NATIVE_FLOAT, grid, 1u, use_deflate, "Scalars",
-            [&grid](const std::uint64_t index, std::uint32_t) {
-                return scaled_density(grid, index);
-            }, error) ||
+            pack_tile_density, error) ||
         !write_hdf5_point_data_array<std::uint8_t>(
             point_data.get(), "flags", H5T_STD_U8LE, H5T_NATIVE_UCHAR, grid, 1u, use_deflate, nullptr,
-            [&grid](const std::uint64_t index, std::uint32_t) {
-                return raw_flags(grid, index);
-            }, error)) {
+            pack_tile_flags, error)) {
         return false;
     }
     if (has_temperature(grid) &&
         !write_hdf5_point_data_array<float>(
             point_data.get(), "temperature", H5T_IEEE_F32LE, H5T_NATIVE_FLOAT, grid, 1u, use_deflate, nullptr,
-            [&grid](const std::uint64_t index, std::uint32_t) {
-                return scaled_temperature(grid, index);
-            }, error)) {
+            pack_tile_temperature, error)) {
         return false;
     }
-    if (H5Fflush(file.get(), H5F_SCOPE_GLOBAL) < 0) {
+    point_data.reset();
+    root.reset();
+    if (file.close() < 0) {
         return set_error(error, "could not finalize VTKHDF file '" + path + "'");
     }
     return true;

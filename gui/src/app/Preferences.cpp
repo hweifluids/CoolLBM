@@ -39,6 +39,11 @@ AppPreferences AppPreferences::load() {
     p.ospraySamplesPerPixel = std::clamp(s.value("viz/ospray_spp", 8).toInt(), 1, 256);
     p.osprayDenoiser = s.value("viz/ospray_denoiser", true).toBool();
     p.telemetryIntervalMs = std::clamp(s.value("solver/telemetry_ms", 500).toInt(), 100, 10000);
+    p.liveSceneUpdates = s.value("solver/live_scene_updates", true).toBool();
+    p.liveSyncMode = static_cast<LiveSyncMode>(
+        std::clamp(s.value("solver/live_sync_mode", static_cast<int>(LiveSyncMode::FrontendPull)).toInt(), 0, 2));
+    p.liveSceneIntervalMs = std::clamp(s.value("solver/live_scene_ms", 2000).toInt(), 250, 30000);
+    p.liveSceneStride = std::clamp(s.value("solver/live_scene_stride", 0).toInt(), 0, 8);
     p.performanceRefreshMs = std::clamp(s.value("ui/perf_refresh_ms", 1500).toInt(), 500, 10000);
     p.solverExecutableOverride = s.value("solver/exe_override").toString();
     p.mpiExecPath = s.value("solver/mpiexec").toString();
@@ -64,6 +69,10 @@ void AppPreferences::save() const {
     s.setValue("viz/ospray_spp", ospraySamplesPerPixel);
     s.setValue("viz/ospray_denoiser", osprayDenoiser);
     s.setValue("solver/telemetry_ms", telemetryIntervalMs);
+    s.setValue("solver/live_scene_updates", liveSceneUpdates);
+    s.setValue("solver/live_sync_mode", static_cast<int>(liveSyncMode));
+    s.setValue("solver/live_scene_ms", liveSceneIntervalMs);
+    s.setValue("solver/live_scene_stride", liveSceneStride);
     s.setValue("ui/perf_refresh_ms", performanceRefreshMs);
     s.setValue("solver/exe_override", solverExecutableOverride);
     s.setValue("solver/mpiexec", mpiExecPath);

@@ -46,7 +46,7 @@ WorkflowToolbar::WorkflowToolbar(QWidget* parent)
     lay->setSpacing(3);
 
     btnNew_ = makeBtn(QStringLiteral("New Simulation (Ctrl+N)"));
-    btnOpen_ = makeBtn(QStringLiteral("Open Simulation / Deck (Ctrl+O)"));
+    btnOpen_ = makeBtn(QStringLiteral("Open Simulation (Ctrl+O)"));
     btnSave_ = makeBtn(QStringLiteral("Save Simulation (Ctrl+S)"));
     btnUndo_ = makeBtn(QStringLiteral("Undo (Ctrl+Z)"));
     btnRedo_ = makeBtn(QStringLiteral("Redo (Ctrl+Y)"));
@@ -60,13 +60,17 @@ WorkflowToolbar::WorkflowToolbar(QWidget* parent)
     btnValidate_ = makeBtn(QStringLiteral("Check Simulation Setup (F7)"));
     btnRun_ = makeBtn(QStringLiteral("Run Simulation (F5)"));
     btnPause_ = makeBtn(QStringLiteral("Pause / Resume Simulation (F6)"));
-    btnSnapshot_ = makeBtn(QStringLiteral("Write Live Snapshot Now (F8)"));
-    btnStop_ = makeBtn(QStringLiteral("Stop & Save Results (Shift+F5)"));
+    btnSnapshot_ = makeBtn(QStringLiteral("Fetch Latest Live Field (F8)"));
+    btnStop_ = makeBtn(QStringLiteral("Stop & Save Checkpoint (Shift+F5)"));
+    btnRestart_ = makeBtn(QStringLiteral("Restart from Step 0 (Clean & Re-run)"));
+    btnClear_ = makeBtn(QStringLiteral("Clear Solution..."));
     lay->addWidget(btnValidate_);
     lay->addWidget(btnRun_);
     lay->addWidget(btnPause_);
     lay->addWidget(btnSnapshot_);
     lay->addWidget(btnStop_);
+    lay->addWidget(btnRestart_);
+    lay->addWidget(btnClear_);
     lay->addWidget(new DotSeparatorWidget(this));
 
     btnFirst_ = makeBtn(QStringLiteral("First Solution Frame"));
@@ -75,9 +79,10 @@ WorkflowToolbar::WorkflowToolbar(QWidget* parent)
     btnNext_ = makeBtn(QStringLiteral("Next Solution Frame"));
     btnLast_ = makeBtn(QStringLiteral("Latest Solution Frame"));
     frameCombo_ = new QComboBox(this);
-    frameCombo_->setFixedWidth(168);
+    frameCombo_->setObjectName(QStringLiteral("toolbar_frame_combo"));
+    frameCombo_->setFixedWidth(156);
     frameCombo_->setFixedHeight(24);
-    frameCombo_->setToolTip(QStringLiteral("Active Solution Time / Step"));
+    frameCombo_->setToolTip(QStringLiteral("Active Solution Step"));
     frameCombo_->addItem(QStringLiteral("No Solution"));
     frameCombo_->setEnabled(false);
 
@@ -86,12 +91,12 @@ WorkflowToolbar::WorkflowToolbar(QWidget* parent)
     lay->addWidget(btnPlay_);
     lay->addWidget(btnNext_);
     lay->addWidget(btnLast_);
-    lay->addWidget(frameCombo_);
+    lay->addWidget(frameCombo_, 0, Qt::AlignVCenter);
     lay->addWidget(new DotSeparatorWidget(this));
 
-    btnScreenshot_ = makeBtn(QStringLiteral("Save Scene Image (PNG)"));
+    btnScreenshot_ = makeBtn(QStringLiteral("Save Active Image (PNG)"));
     btnVideo_ = makeBtn(QStringLiteral("Export Animation (PNG / MP4 / GIF)"));
-    btnCamera_ = makeBtn(QStringLiteral("Camera Orientation & Views"));
+    btnCamera_ = makeBtn(QStringLiteral("Camera Orientation & Display Options"));
     btnCamera_->setPopupMode(QToolButton::InstantPopup);
     auto* camMenu = new QMenu(btnCamera_);
     for (const auto& entry : QVector<QPair<QString, QString>>{
@@ -105,7 +110,19 @@ WorkflowToolbar::WorkflowToolbar(QWidget* parent)
         camMenu->addAction(entry.second, this, [this, key = entry.first]() { emit cameraViewRequested(key); });
     }
     camMenu->addSeparator();
-    camMenu->addAction(QStringLiteral("Reset Camera (R)"), this, &WorkflowToolbar::resetCameraRequested);
+    camMenu->addAction(QStringLiteral("Reset View (R)"), this, &WorkflowToolbar::resetCameraRequested);
+    camMenu->addSeparator();
+    actParallelProj_ = camMenu->addAction(QStringLiteral("Parallel Projection"));
+    actParallelProj_->setCheckable(true);
+    connect(actParallelProj_, &QAction::toggled, this, &WorkflowToolbar::parallelProjectionToggled);
+    actOrientAxes_ = camMenu->addAction(QStringLiteral("Orientation Axes"));
+    actOrientAxes_->setCheckable(true);
+    actOrientAxes_->setChecked(true);
+    connect(actOrientAxes_, &QAction::toggled, this, &WorkflowToolbar::orientationAxesToggled);
+    actCoordGrid_ = camMenu->addAction(QStringLiteral("Coordinate Axes"));
+    actCoordGrid_->setCheckable(true);
+    actCoordGrid_->setChecked(false);
+    connect(actCoordGrid_, &QAction::toggled, this, &WorkflowToolbar::coordinateGridToggled);
     btnCamera_->setMenu(camMenu);
 
     btnNewScene_ = makeBtn(QStringLiteral("Create New Scene (Geometry / Scalar / Vector / Empty)"));
@@ -139,8 +156,10 @@ WorkflowToolbar::WorkflowToolbar(QWidget* parent)
     connect(btnValidate_, &QToolButton::clicked, this, &WorkflowToolbar::validateRequested);
     connect(btnRun_, &QToolButton::clicked, this, &WorkflowToolbar::runRequested);
     connect(btnPause_, &QToolButton::clicked, this, &WorkflowToolbar::pauseResumeRequested);
-    connect(btnSnapshot_, &QToolButton::clicked, this, &WorkflowToolbar::snapshotRequested);
+    connect(btnSnapshot_, &QToolButton::clicked, this, &WorkflowToolbar::pullFieldRequested);
     connect(btnStop_, &QToolButton::clicked, this, &WorkflowToolbar::stopRequested);
+    connect(btnRestart_, &QToolButton::clicked, this, &WorkflowToolbar::restartFromZeroRequested);
+    connect(btnClear_, &QToolButton::clicked, this, &WorkflowToolbar::clearSolutionRequested);
 
     connect(btnFirst_, &QToolButton::clicked, this, &WorkflowToolbar::firstFrameRequested);
     connect(btnPrev_, &QToolButton::clicked, this, &WorkflowToolbar::prevFrameRequested);
@@ -194,6 +213,8 @@ void WorkflowToolbar::applyTheme(ThemeMode mode) {
     btnPause_->setIcon(ic(paused_ ? GlyphId::PlayFrames : GlyphId::Pause));
     btnSnapshot_->setIcon(ic(GlyphId::Snapshot));
     btnStop_->setIcon(ic(GlyphId::Stop));
+    btnRestart_->setIcon(ic(GlyphId::Restart));
+    btnClear_->setIcon(ic(GlyphId::ClearSolution));
 
     btnFirst_->setIcon(ic(GlyphId::FirstFrame));
     btnPrev_->setIcon(ic(GlyphId::PrevFrame));
@@ -210,13 +231,33 @@ void WorkflowToolbar::applyTheme(ThemeMode mode) {
 }
 
 void WorkflowToolbar::setSolverRunning(bool running, bool paused) {
+    running_ = running;
     paused_ = paused;
-    btnRun_->setEnabled(!running);
+    btnRun_->setEnabled(!running || paused);
+    if (paused) {
+        btnRun_->setToolTip(QStringLiteral("Resume Simulation (F5)"));
+    } else if (hasCheckpoint_) {
+        btnRun_->setToolTip(QStringLiteral("Continue Simulation from Step %1 (F5)").arg(static_cast<qulonglong>(checkpointStep_)));
+    } else {
+        btnRun_->setToolTip(QStringLiteral("Run Simulation (F5)"));
+    }
     btnPause_->setEnabled(running);
     btnPause_->setToolTip(paused ? QStringLiteral("Resume Simulation (F6)") : QStringLiteral("Pause Simulation (F6)"));
     btnSnapshot_->setEnabled(running);
     btnStop_->setEnabled(running);
+    btnRestart_->setEnabled(true);
+    btnClear_->setEnabled(!running);
     applyTheme(themeMode_);
+}
+
+void WorkflowToolbar::setCheckpointInfo(bool hasCheckpoint, std::uint64_t step) {
+    hasCheckpoint_ = hasCheckpoint;
+    checkpointStep_ = step;
+    if (!running_) {
+        btnRun_->setToolTip(hasCheckpoint_
+                                ? QStringLiteral("Continue Simulation from Step %1 (F5)").arg(static_cast<qulonglong>(checkpointStep_))
+                                : QStringLiteral("Run Simulation (F5)"));
+    }
 }
 
 void WorkflowToolbar::setUndoRedoState(bool canUndo, bool canRedo) {
@@ -258,6 +299,21 @@ void WorkflowToolbar::setLeftPanelCollapsed(bool collapsed) {
 
 void WorkflowToolbar::setConsoleVisible(bool visible) {
     btnToggleConsole_->setChecked(visible);
+}
+
+void WorkflowToolbar::setViewToggleState(bool parallelProjection, bool orientationAxes, bool coordinateGrid) {
+    if (actParallelProj_) {
+        QSignalBlocker b(actParallelProj_);
+        actParallelProj_->setChecked(parallelProjection);
+    }
+    if (actOrientAxes_) {
+        QSignalBlocker b(actOrientAxes_);
+        actOrientAxes_->setChecked(orientationAxes);
+    }
+    if (actCoordGrid_) {
+        QSignalBlocker b(actCoordGrid_);
+        actCoordGrid_->setChecked(coordinateGrid);
+    }
 }
 
 } // namespace coollbm::gui

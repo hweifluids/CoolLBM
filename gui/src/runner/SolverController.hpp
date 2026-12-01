@@ -31,10 +31,50 @@ struct LiveTelemetry {
     double mlups = 0.0;
     double bandwidthGbs = 0.0;
     double etaS = -1.0;
+
+    // Velocity, continuity, energy & thermal field monitors
     double maxU = 0.0;
     double meanU = 0.0;
+    double rmsU = 0.0;
     double maxMach = 0.0;
     double residualU = 0.0;
+    double residualRho = 0.0;
+    double residualKe = 0.0;
+    double residualTemp = 0.0;
+    double kineticEnergy = 0.0;
+    double meanKineticEnergy = 0.0;
+    double fluidMass = 0.0;
+    double meanRho = 0.0;
+    double rhoDevRms = 0.0;
+    bool hasTemperature = false;
+    double meanTemp = 0.0;
+    double minTemp = 0.0;
+    double maxTemp = 0.0;
+    double thermalEnergy = 0.0;
+
+    // Aerodynamic force & torque monitors (SurfaceIBM)
+    bool hasForces = false;
+    double forceX = 0.0;
+    double forceY = 0.0;
+    double forceZ = 0.0;
+    double forceMag = 0.0;
+    double torqueX = 0.0;
+    double torqueY = 0.0;
+    double torqueZ = 0.0;
+    double cd = 0.0;
+    double cl = 0.0;
+    double cs = 0.0;
+    double cmX = 0.0;
+    double cmY = 0.0;
+    double cmZ = 0.0;
+    double ibmRmsSlip = 0.0;
+    double ibmMaxSlip = 0.0;
+
+    // SGS turbulence monitors
+    bool hasSgs = false;
+    double meanNuTRatio = 0.0;
+    double maxNuTRatio = 0.0;
+
     std::uint64_t activeParticles = 0u;
     int levels = 1;
     QVector<LiveProbeReading> probes;
@@ -67,10 +107,18 @@ public:
 
     bool validateModel(const SimulationModel& model, QString& reportOut, QString& error) const;
 
+    static bool runGridPreview(const SimulationModel& model,
+                               const QString& workspaceRoot,
+                               const AppPreferences& prefs,
+                               QString& previewVtkOut,
+                               QString& error);
+
     bool startSingleRun(const SimulationModel& model,
                         const QString& workspaceRoot,
                         const AppPreferences& prefs,
-                        QString& error);
+                        QString& error,
+                        const QString& resumeCheckpointPath = QString(),
+                        const QString& existingResultsDir = QString());
 
     bool startParametricBatch(const SimulationModel& baseModel,
                               const QString& workspaceRoot,
@@ -80,12 +128,17 @@ public:
     bool pause();
     bool resume();
     bool requestSnapshot();
+    bool requestPullField(int stride = 0);
+    bool requestCheckpoint();
+    bool setLiveFieldIntervalMs(int intervalMs);
     bool stopAndSave();
     void forceKill();
+    QString latestSavedCheckpointPath() const { return latestCheckpointPath_; }
 
     static QString patchTomlParameter(const QString& tomlText,
                                       const QString& dottedKey,
-                                      const QString& valueLiteral);
+                                      const QString& valueLiteral,
+                                      bool* patchedOut = nullptr);
 
 signals:
     void runStarted(const QString& runLabel, const QString& stagingResultsDir);
@@ -94,7 +147,9 @@ signals:
     void telemetryReceived(const LiveTelemetry& sample);
     void eventReceived(const QString& eventName, quint64 step, const QString& detail);
     void pauseStateChanged(bool paused);
-    void snapshotReady(const QString& resultsDir);
+    void liveFieldReady(quint64 step, const QString& filePath);
+    void checkpointSaved(quint64 step, const QString& filePath);
+    void snapshotReady(const QString& resultsDir, const QString& snapshotPath);
     void consoleLine(const QString& line, bool isError);
     void runFinished(bool success, int exitCode, const QString& finalResultsDir, const QString& message);
 
@@ -114,9 +169,11 @@ private:
                             const QString& runId,
                             const QString& runLabel,
                             const AppPreferences& prefs,
-                            QString& error);
+                            QString& error,
+                            const QString& resumeCheckpointPath = QString(),
+                            const QString& existingResultsDir = QString());
     void processOutputLine(const QString& line, bool isError);
-    bool writeControlCommand(const QString& commandFilename);
+    bool writeControlCommand(const QString& commandFilename, const QByteArray& payload = QByteArray("1\n"));
     void advanceBatchQueue();
     static coollbm::generic::CoolLBMDeck absolutizeDeckPaths(const coollbm::generic::CoolLBMDeck& deck);
 
@@ -126,6 +183,7 @@ private:
     QString currentRunLabel_;
     QString stagingResultsDir_;
     QString finalResultsDir_;
+    QString latestCheckpointPath_;
     QByteArray stdoutBuffer_;
     QByteArray stderrBuffer_;
     bool paused_ = false;

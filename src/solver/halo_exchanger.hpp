@@ -22,10 +22,11 @@ class Subdomain;
 enum class HaloField : unsigned {
 	macros = 1u,      // rho, u and flags
 	flags = 2u,       // flags only
+	velocity = 3u,    // u only (12 B/cell, e.g. particle advection)
 	temperature = 5u, // T
 	populations = 6u  // momentum and thermal DDFs
 };
-constexpr unsigned halo_field_count = 4u;
+constexpr unsigned halo_field_count = 5u;
 
 class HaloPort {
 public:
@@ -61,6 +62,8 @@ public:
 
 	// Update the halo layers of `field` on every subdomain, axis by axis.
 	void exchange(HaloField field);
+	// Ensure peers have finished reading this exchanger's outbound buffers.
+	void flush_peer_copies();
 
 private:
 	void exchange_devices(HaloField field, uint axis, uint cell_bytes);
@@ -71,6 +74,9 @@ private:
 	bool distributed_ = false;
 	unsigned owned_ = 0u;
 	FeatureSet features_;
+	bool peer_copies_pending_ = false;
+	uint last_peer_axis_ = 0u;
+	bool cuda_aware_mpi_ = false;
 };
 
 } // namespace coollbm::solver

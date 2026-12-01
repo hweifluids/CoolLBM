@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <utility>
 
 #include "ThemeManager.hpp"
 
@@ -93,7 +94,7 @@ QString ensureCheckIndicatorPng(const QString& key,
                                 const bool isRadio) {
     const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
     QDir().mkpath(cacheDir);
-    const QString path = QDir(cacheDir).filePath(QStringLiteral("ind_%1_v2.png").arg(key));
+    const QString path = QDir(cacheDir).filePath(QStringLiteral("ind_%1_v3.png").arg(key));
     if (!QFile::exists(path)) {
         QPixmap pm(26, 26);
         pm.fill(Qt::transparent);
@@ -110,12 +111,12 @@ QString ensureCheckIndicatorPng(const QString& key,
                 p.drawEllipse(QRectF(7.5, 7.5, 11.0, 11.0));
             }
         } else {
-            p.drawRoundedRect(box, 4.0, 4.0);
+            p.drawRoundedRect(box, 2.5, 2.5);
             if (checked) {
                 QPen ck(mark, 3.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
                 p.setPen(ck);
-                p.drawLine(QPointF(6.8, 13.4), QPointF(11.0, 17.6));
-                p.drawLine(QPointF(11.0, 17.6), QPointF(19.2, 8.6));
+                p.drawLine(QPointF(6.6, 13.4), QPointF(10.8, 17.6));
+                p.drawLine(QPointF(10.8, 17.6), QPointF(19.4, 8.4));
             }
         }
         pm.save(path, "PNG");
@@ -230,14 +231,14 @@ ThemeSpec ThemeManager::spec(const ThemeMode mode) {
                 QColor(214, 232, 218), QColor(87, 145, 108)};
     case ThemeMode::Siemens:
         return {mode, "Siemens", "siemens",
-                QColor("#ffffff"), QColor("#203743"), QColor("#ffffff"), QColor("#f6fbfc"),
-                QColor("#ffffff"), QColor("#203743"), QColor("#203743"), QColor("#f3fafb"),
-                QColor("#203743"), QColor("#ffffff"), QColor("#01698d"), QColor("#ffffff"),
-                QColor("#0b6f92"), QColor("#01698d"), QColor("#8ea0ac"), QColor("#8ea0ac"),
-                QColor("#ffffff"), QColor("#bfd0d8"), QColor("#a4c0cc"), QColor("#e9f5f8"),
-                QColor("#d9edf3"), QColor("#ffffff"), QColor("#f3fafb"), QColor("#ffffff"),
-                QColor("#d7e7ec"), QColor("#01698d"), QColor("#5d7480"), QColor("#b6c3ca"),
-                QColor("#dff0f5"), QColor("#017ca3")};
+                QColor("#f3f5f7"), QColor("#1f2d36"), QColor("#ffffff"), QColor("#f7fafb"),
+                QColor("#ffffff"), QColor("#1f2d36"), QColor("#1f2d36"), QColor("#f4f6f8"),
+                QColor("#1f2d36"), QColor("#ffffff"), QColor("#006486"), QColor("#ffffff"),
+                QColor("#006486"), QColor("#006486"), QColor("#8c99a2"), QColor("#8c99a2"),
+                QColor("#ffffff"), QColor("#bfc6cc"), QColor("#b5bec4"), QColor("#e8f3f7"),
+                QColor("#d5eaf1"), QColor("#f7f8f9"), QColor("#ffffff"), QColor("#ffffff"),
+                QColor("#d2d7dc"), QColor("#006486"), QColor("#5d6d76"), QColor("#b8c1c7"),
+                QColor("#d6ebf2"), QColor("#006486")};
     case ThemeMode::Frieren:
         return {mode, "Frieren", "frieren",
                 QColor("#ece5d7"), QColor("#3f3124"), QColor("#f4f1e8"), QColor("#ebe3d4"),
@@ -270,7 +271,7 @@ QColor ThemeManager::titleBarBase(const ThemeMode mode) {
     case ThemeMode::Black:        return QColor("#000000");
     case ThemeMode::Pink:         return QColor("#b75d84");
     case ThemeMode::Green:        return QColor("#4a8f62");
-    case ThemeMode::Siemens:      return QColor(0, 100, 135);
+    case ThemeMode::Siemens:      return QColor(0, 100, 134);
     case ThemeMode::Frieren:      return QColor("#c8a45a");
     case ThemeMode::Himmel:       return QColor("#2e5fa8");
     }
@@ -316,22 +317,22 @@ ThemeMode ThemeManager::fromStorageKey(const QString& key) {
 
 int ThemeManager::mainFontPx(const FontDensity preset) {
     switch (preset) {
-    case FontDensity::Compact: return 12;
-    case FontDensity::Small:   return 13;
-    case FontDensity::Normal:  return 14;
-    case FontDensity::Large:   return 16;
+    case FontDensity::Compact: return 11;
+    case FontDensity::Small:   return 12;
+    case FontDensity::Normal:  return 13;
+    case FontDensity::Large:   return 15;
     }
-    return 14;
+    return 13;
 }
 
 QString ThemeManager::fontDensityName(const FontDensity preset) {
     switch (preset) {
-    case FontDensity::Compact: return QStringLiteral("Perfect-For-GenZ (12px)");
-    case FontDensity::Small:   return QStringLiteral("Small (13px)");
-    case FontDensity::Normal:  return QStringLiteral("Normal (14px)");
-    case FontDensity::Large:   return QStringLiteral("Large (16px)");
+    case FontDensity::Compact: return QStringLiteral("Compact (11px)");
+    case FontDensity::Small:   return QStringLiteral("Small (12px)");
+    case FontDensity::Normal:  return QStringLiteral("Normal (13px)");
+    case FontDensity::Large:   return QStringLiteral("Large (15px)");
     }
-    return QStringLiteral("Normal (14px)");
+    return QStringLiteral("Normal (13px)");
 }
 
 QPalette ThemeManager::buildPalette(const ThemeSpec& s) {
@@ -360,18 +361,29 @@ QString ThemeManager::buildStyleSheet(const ThemeMode mode, const FontDensity de
     const ThemeSpec s = spec(mode);
     const bool isDark = s.base.lightnessF() < 0.45;
     const int mainPx = mainFontPx(density);
-    const int consolePx = std::max(10, mainPx - 2);
-    const int ctrlH = std::max(20, mainPx + 6);
-    const int headerH = std::max(24, mainPx + 10);
+    const int consolePx = std::max(10, mainPx - 1);
+    const int statusPx = std::max(10, mainPx - 2);
+    const int brandPx = mainPx + 2;
+    const int ctrlH = std::max(20, mainPx + 7);
+    const int headerH = std::max(26, mainPx + 13);
 
-    const QColor pBorder = panelBorder(s);
-    const QColor softBorder = blend(s.base, pBorder, isDark ? 0.62 : 0.48);
-    const QColor tabBorder = blend(s.base, pBorder, isDark ? 0.72 : 0.65);
+    const QColor pBorder = (mode == ThemeMode::Siemens)
+        ? QColor("#c6ccd1")
+        : panelBorder(s);
+    const QColor softBorder = blend(s.base, pBorder, isDark ? 0.56 : 0.50);
+    const QColor gridLine = (mode == ThemeMode::Siemens)
+        ? QColor("#e4e4e4")
+        : blend(s.base, pBorder, isDark ? 0.38 : 0.34);
+    const QColor tabBorder = blend(s.base, pBorder, isDark ? 0.65 : 0.55);
     const QColor winBorder = windowBorder(s);
     const QColor titleBase = titleBarBase(mode);
     const QColor titleHov = titleBarHover(mode);
     const QColor titlePrs = titleBarPressed(mode);
     const QColor titleTxt = contrastTextOn(titleBase);
+    const QColor dockTitleColor = isDark ? s.text : s.link;
+    const QColor ellipsisBg = isDark ? blend(s.base, QColor("#ffffff"), 0.08) : QColor("#f4f5f6");
+    const QColor ellipsisBorder = isDark ? blend(s.inputBorder, QColor("#ffffff"), 0.22) : QColor("#bec4c9");
+
     const QString chevronPath = ensureComboChevronPng(isDark);
     const QString spinUpPath = ensureSpinArrowPng(true, isDark);
     const QString spinDownPath = ensureSpinArrowPng(false, isDark);
@@ -380,14 +392,18 @@ QString ThemeManager::buildStyleSheet(const ThemeMode mode, const FontDensity de
 
     const QString themeTag = s.storageKey;
     const QColor chkCheckMark = contrastTextOn(s.highlight);
-    const QString chkOff = ensureCheckIndicatorPng(themeTag + QStringLiteral("_chk_off"), s.base, s.inputBorder, chkCheckMark, false, false);
-    const QString chkHov = ensureCheckIndicatorPng(themeTag + QStringLiteral("_chk_hov"), s.base, s.focusBorder, chkCheckMark, false, false);
+    const QColor chkOffFill = isDark ? blend(s.base, QColor("#ffffff"), 0.07) : s.base;
+    const QColor chkOffBorder = isDark
+        ? blend(s.inputBorder, QColor("#ffffff"), 0.38)
+        : QColor("#8a949d");
+    const QString chkOff = ensureCheckIndicatorPng(themeTag + QStringLiteral("_chk_off"), chkOffFill, chkOffBorder, chkCheckMark, false, false);
+    const QString chkHov = ensureCheckIndicatorPng(themeTag + QStringLiteral("_chk_hov"), chkOffFill, s.focusBorder, chkCheckMark, false, false);
     const QString chkOn  = ensureCheckIndicatorPng(themeTag + QStringLiteral("_chk_on"),  s.highlight, s.highlight, chkCheckMark, true, false);
     const QString chkDis = ensureCheckIndicatorPng(themeTag + QStringLiteral("_chk_dis"), s.button, softBorder, s.disabledText, false, false);
 
-    const QString radOff = ensureCheckIndicatorPng(themeTag + QStringLiteral("_rad_off"), s.base, s.inputBorder, s.highlight, false, true);
-    const QString radHov = ensureCheckIndicatorPng(themeTag + QStringLiteral("_rad_hov"), s.base, s.focusBorder, s.highlight, false, true);
-    const QString radOn  = ensureCheckIndicatorPng(themeTag + QStringLiteral("_rad_on"),  s.base, s.highlight, s.highlight, true, true);
+    const QString radOff = ensureCheckIndicatorPng(themeTag + QStringLiteral("_rad_off"), chkOffFill, chkOffBorder, s.highlight, false, true);
+    const QString radHov = ensureCheckIndicatorPng(themeTag + QStringLiteral("_rad_hov"), chkOffFill, s.focusBorder, s.highlight, false, true);
+    const QString radOn  = ensureCheckIndicatorPng(themeTag + QStringLiteral("_rad_on"),  chkOffFill, s.highlight, s.highlight, true, true);
     const QString radDis = ensureCheckIndicatorPng(themeTag + QStringLiteral("_rad_dis"), s.button, softBorder, s.disabledText, false, true);
 
     const QColor primaryBg = s.highlight;
@@ -403,193 +419,223 @@ QString ThemeManager::buildStyleSheet(const ThemeMode mode, const FontDensity de
         ? QStringLiteral("transparent")
         : QStringLiteral("rgba(255,255,255,0.16)");
 
-    QString qss;
-    qss.reserve(10240);
-    qss += QStringLiteral(
-        "QMainWindow{background:%1;color:%2;border:1px solid %3;}\n"
-        "QWidget{color:%2;font-family:\"Segoe UI\",\"Noto Sans\",sans-serif;font-size:%4px;}\n"
-        "QDialog{background:%1;color:%2;}\n"
+    // Build stylesheet with named tokens so placeholder numbering can never drift or corrupt QSS.
+    QString qss = QStringLiteral(
+        "QMainWindow{background:{{window}};color:{{windowText}};border:1px solid {{winBorder}};}\n"
+        "QWidget{color:{{windowText}};font-family:\"Segoe UI\",\"Noto Sans\",sans-serif;font-size:{{mainPx}}px;}\n"
+        "QDialog{background:{{window}};color:{{windowText}};}\n"
         "QLabel{background:transparent;}\n"
-        "QLabel#mutedLabel{color:%10;background:transparent;}\n"
-        "QFrame#app_title_bar{background:%5;border-bottom:1px solid %6;}\n"
+        "QLabel#mutedLabel{color:{{muted}};background:transparent;}\n"
+        "QFrame#app_title_bar{background:{{titleBase}};border-bottom:1px solid {{titleBorder}};}\n"
         "QLabel#title_bar_logo{background:transparent;}\n"
-        "QLabel#title_bar_title{background:transparent;color:rgba(255,255,255,0.40);font-size:21px;font-weight:700;padding:0 12px 0 16px;}\n"
-        "QToolButton#title_menu_button{color:%7;background:transparent;border:none;border-radius:4px;padding:0 10px 1px 10px;margin:0;min-height:30px;}\n"
+        "QLabel#title_bar_title{background:transparent;color:rgba(255,255,255,0.82);font-size:{{brandPx}}px;font-weight:600;letter-spacing:0.5px;padding:0 14px 0 12px;}\n"
+        "QToolButton#title_menu_button{color:{{titleTxt}};background:transparent;border:none;border-radius:3px;padding:0 9px 1px 9px;margin:0;min-height:28px;}\n"
         "QToolButton#title_menu_button::menu-indicator{image:none;width:0px;}\n"
-        "QToolButton#title_menu_button:hover{background:%8;}\n"
-        "QToolButton#title_menu_button:pressed{background:%9;}\n"
-        "QToolButton#title_minimize,QToolButton#title_maximize,QToolButton#title_close{color:%7;background:transparent;border:none;border-radius:0px;padding:0;}\n"
-        "QToolButton#title_minimize:hover,QToolButton#title_maximize:hover{background:%8;}\n"
+        "QToolButton#title_menu_button:hover{background:{{titleHov}};}\n"
+        "QToolButton#title_menu_button:pressed{background:{{titlePrs}};}\n"
+        "QToolButton#title_minimize,QToolButton#title_maximize,QToolButton#title_close{color:{{titleTxt}};background:transparent;border:none;border-radius:0px;padding:0;}\n"
+        "QToolButton#title_minimize:hover,QToolButton#title_maximize:hover{background:{{titleHov}};}\n"
         "QToolButton#title_close:hover{background:#c42b1c;color:#ffffff;}\n"
-        "QToolButton#title_minimize:pressed,QToolButton#title_maximize:pressed{background:%9;}\n")
-        .arg(colorCss(s.window), colorCss(s.windowText), colorCss(winBorder))
-        .arg(mainPx)
-        .arg(colorCss(titleBase), titleBorder, colorCss(titleTxt), colorCss(titleHov), colorCss(titlePrs), colorCss(s.muted));
+        "QToolButton#title_minimize:pressed,QToolButton#title_maximize:pressed{background:{{titlePrs}};}\n"
 
-    qss += QStringLiteral(
-        "QWidget#workflow_bar{background:%1;border-bottom:1px solid %2;}\n"
-        "QToolButton#workflow_action{background:transparent;border:1px solid transparent;border-radius:3px;padding:0px;}\n"
+        "QWidget#workflow_bar{background:{{chrome}};border-bottom:1px solid {{softBorder}};}\n"
+        "QToolButton#workflow_action{background:transparent;border:1px solid transparent;border-radius:3px;padding:0px 5px;min-height:0px;}\n"
         "QToolButton#workflow_action::menu-indicator{image:none;width:0px;}\n"
-        "QToolButton#workflow_action:hover{background:%3;border:1px solid %4;}\n"
-        "QToolButton#workflow_action:pressed,QToolButton#workflow_action:checked{background:%5;border:1px solid %6;}\n"
-        "QToolButton#workflow_action:disabled{color:%7;border-color:transparent;}\n"
+        "QToolButton#workflow_action:hover{background:{{buttonHover}};border:1px solid {{buttonBorder}};}\n"
+        "QToolButton#workflow_action:pressed,QToolButton#workflow_action:checked{background:{{buttonPressed}};border:1px solid {{focusBorder}};}\n"
+        "QToolButton#workflow_action:disabled{color:{{disabledText}};border-color:transparent;}\n"
+        "QComboBox#toolbar_frame_combo{background:{{base}};color:{{text}};border:1px solid {{buttonBorder}};border-radius:2px;padding:0px 18px 0px 7px;min-height:22px;max-height:24px;}\n"
+        "QComboBox#toolbar_frame_combo:hover{border-color:{{focusBorder}};}\n"
+        "QComboBox#toolbar_frame_combo:disabled{color:{{disabledText}};background:{{chrome}};border-color:{{softBorder}};}\n"
         "QSplitter::handle{background:transparent;}\n"
         "QSplitter::handle:horizontal{width:5px;}\n"
         "QSplitter::handle:vertical{height:5px;}\n"
-        "QSplitter::handle:hover{background:%8;}\n")
-        .arg(colorCss(s.chrome), colorCss(softBorder), colorCss(s.buttonHover), colorCss(s.buttonBorder),
-             colorCss(s.buttonPressed), colorCss(s.focusBorder), colorCss(s.disabledText), colorCss(s.splitter));
+        "QSplitter::handle:hover{background:{{splitter}};}\n"
 
-    qss += QStringLiteral(
-        "QFrame#tree_panel,QFrame#configurations_panel,QFrame#vtk_card,QFrame#console_frame{"
-        "background:%1;border:1px solid %2;border-radius:0px;}\n"
-        "QFrame#tree_panel[panelActive=\"true\"],QFrame#configurations_panel[panelActive=\"true\"],"
-        "QFrame#vtk_card[panelActive=\"true\"],QFrame#console_frame[panelActive=\"true\"]{"
-        "border:1px solid %3;}\n"
-        "QWidget#panel_header,QWidget#console_header{background:%4;border-bottom:1px solid %2;min-height:%5px;max-height:%5px;}\n"
-        "QLabel#panel_title,QLabel#console_title{font-weight:600;color:%6;padding-left:6px;background:transparent;}\n"
-        "QPlainTextEdit#console_output{background:%1;color:%6;border:none;padding:4px 6px;"
-        "font-family:\"Cascadia Mono\",\"Consolas\",\"Courier New\",monospace;font-size:%7px;}\n")
-        .arg(colorCss(s.base), colorCss(pBorder), colorCss(s.focusBorder), colorCss(s.header))
-        .arg(headerH)
-        .arg(colorCss(s.text))
-        .arg(consolePx);
+        "QFrame#tree_panel,QFrame#configurations_panel,QFrame#vtk_card,QFrame#console_frame{background:{{base}};border:1px solid {{pBorder}};border-radius:0px;}\n"
+        "QFrame#tree_panel[panelActive=\"true\"],QFrame#configurations_panel[panelActive=\"true\"],QFrame#vtk_card[panelActive=\"true\"],QFrame#console_frame[panelActive=\"true\"]{border:1px solid {{focusBorder}};}\n"
+        "QWidget#panel_header,QWidget#console_header{background:{{header}};border-bottom:1px solid {{pBorder}};min-height:{{headerH}}px;max-height:{{headerH}}px;}\n"
+        "QLabel#panel_title,QLabel#console_title{font-weight:600;color:{{dockTitleColor}};padding:0px;background:transparent;}\n"
+        "QPlainTextEdit#console_output{background:{{base}};color:{{text}};border:none;padding:4px 8px;font-family:\"Cascadia Mono\",\"Consolas\",\"Courier New\",monospace;font-size:{{consolePx}}px;}\n"
 
-    qss += QStringLiteral(
-        "QTreeWidget#simulation_tree{background:%1;color:%2;border:none;outline:0;}\n"
-        "QTreeWidget#simulation_tree::item{padding:1px 4px;border:none;}\n"
+        "QTreeWidget#simulation_tree{background:{{base}};color:{{text}};border:none;outline:0;}\n"
+        "QTreeWidget#simulation_tree::item{padding:0px;border:none;}\n"
         "QTreeWidget#simulation_tree::item:hover{background:transparent;}\n"
-        "QTreeWidget#simulation_tree::item:selected{background:transparent;color:%2;}\n"
-        "QTabWidget#visualization_tabs{background:%1;border:none;}\n"
-        "QTabWidget#visualization_tabs::pane{border:none;margin:0;padding:0;background:%1;}\n"
-        "QTabWidget#visualization_tabs QTabBar{background:%3;border-bottom:1px solid %4;outline:0;}\n"
-        "QTabWidget#visualization_tabs QTabBar::tab{background:%5;color:%2;border:1px solid %6;border-bottom:none;"
-        "border-radius:0px;min-height:18px;padding:3px 10px 3px 8px;margin-right:1px;}\n"
-        "QTabWidget#visualization_tabs QTabBar::tab:selected{background:%1;border-top:2px solid %7;font-weight:500;}\n"
-        "QTabWidget#visualization_tabs QTabBar::tab:!selected:hover{background:%8;}\n"
-        "QTabWidget#visualization_tabs QTabBar::close-button{image:url(%9);subcontrol-position:right;width:12px;height:12px;margin-left:4px;}\n"
-        "QTabWidget#visualization_tabs QTabBar::close-button:hover{image:url(%10);}\n")
-        .arg(colorCss(s.base), colorCss(s.text), colorCss(s.chrome), colorCss(pBorder),
-             colorCss(s.tab), colorCss(tabBorder), colorCss(s.highlight), colorCss(s.buttonHover),
-             closeIdlePath, closeHoverPath);
+        "QTreeWidget#simulation_tree::item:selected{background:transparent;color:{{text}};}\n"
 
-    qss += QStringLiteral(
-        "QTableWidget#property_grid{background:%1;alternate-background-color:%9;color:%2;border:none;gridline-color:%10;outline:0;}\n"
-        "QTableWidget#property_grid::item{padding:0px 6px;border:none;}\n"
-        "QTableWidget#property_grid QLineEdit,QTableWidget#property_grid QComboBox,"
-        "QTableWidget#property_grid QSpinBox,QTableWidget#property_grid QDoubleSpinBox{"
-        "border:1px solid transparent;border-radius:0px;background:transparent;padding:0px 5px;min-height:19px;}\n"
-        "QTableWidget#property_grid QLineEdit:hover,QTableWidget#property_grid QComboBox:hover,"
-        "QTableWidget#property_grid QSpinBox:hover,QTableWidget#property_grid QDoubleSpinBox:hover{"
-        "background:%9;border:1px solid %10;}\n"
-        "QTableWidget#property_grid QLineEdit:focus,QTableWidget#property_grid QComboBox:focus,"
-        "QTableWidget#property_grid QSpinBox:focus,QTableWidget#property_grid QDoubleSpinBox:focus{"
-        "background:%1;border:1px solid %5;}\n"
-        "QLineEdit[invalidInput=\"true\"]{border:1px solid #c43b3b;background:%9;}\n"
-        "QPushButton#property_action_btn{background:%7;color:%8;border:1px solid %11;border-radius:2px;padding:0px 8px;min-height:18px;max-height:19px;font-size:%15px;}\n"
-        "QPushButton#property_action_btn:hover{background:%12;border-color:%5;}\n"
-        "QPushButton#property_action_btn:pressed{background:%13;}\n"
-        "QPushButton#property_color_btn{background:transparent;color:%2;border:1px solid transparent;border-radius:2px;padding:0px 5px;text-align:left;min-height:19px;}\n"
-        "QPushButton#property_color_btn:hover{background:%9;border:1px solid %10;}\n"
-        "QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox,QTextEdit,QPlainTextEdit{"
-        "background:%1;color:%2;border:1px solid %3;border-radius:3px;padding:2px 6px;min-height:%4px;}\n"
-        "QLineEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus,QComboBox:focus,QTextEdit:focus,QPlainTextEdit:focus{"
-        "border:1px solid %5;}\n"
-        "QLineEdit:disabled,QSpinBox:disabled,QDoubleSpinBox:disabled,QComboBox:disabled{color:%14;background:%7;}\n"
+        "QTabWidget#visualization_tabs{background:{{base}};border:none;}\n"
+        "QTabWidget#visualization_tabs::pane{border:none;margin:0;padding:0;background:{{base}};}\n"
+        "QTabWidget#visualization_tabs QTabBar{background:{{header}};border-bottom:1px solid {{pBorder}};outline:0;min-height:{{headerH}}px;max-height:{{headerH}}px;}\n"
+        "QTabWidget#visualization_tabs QTabBar::tab{background:{{tab}};color:{{muted}};border:none;border-right:1px solid {{tabBorder}};border-bottom:2px solid transparent;border-radius:0px;min-height:{{tabInnerH}}px;max-height:{{headerH}}px;padding:0px 10px 0px 10px;margin:0px;}\n"
+        "QTabWidget#visualization_tabs QTabBar::tab:selected{background:{{base}};color:{{dockTitleColor}};border-bottom:2px solid {{highlight}};font-weight:600;}\n"
+        "QTabWidget#visualization_tabs QTabBar::tab:!selected:hover{background:{{buttonHover}};color:{{text}};}\n"
+        "QTabWidget#visualization_tabs QTabBar::close-button{image:url(\"{{closeIdle}}\");subcontrol-position:right;width:12px;height:12px;margin-left:5px;border:none;background:transparent;}\n"
+        "QTabWidget#visualization_tabs QTabBar::close-button:hover{image:url(\"{{closeHover}}\");}\n"
+
+        "QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox,QTextEdit,QPlainTextEdit{background:{{base}};color:{{text}};border:1px solid {{inputBorder}};border-radius:2px;padding:2px 6px;min-height:{{inputH}}px;}\n"
+        "QLineEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus,QComboBox:focus,QTextEdit:focus,QPlainTextEdit:focus{border:1px solid {{focusBorder}};}\n"
+        "QLineEdit:disabled,QSpinBox:disabled,QDoubleSpinBox:disabled,QComboBox:disabled{color:{{disabledButtonText}};background:{{button}};}\n"
         "QComboBox{padding-right:18px;}\n"
         "QComboBox::drop-down{background:transparent;border:none;width:16px;subcontrol-origin:padding;subcontrol-position:top right;}\n"
-        "QComboBox::down-arrow{image:url(%6);width:8px;height:5px;border:none;margin-right:4px;}\n"
-        "QComboBox QAbstractItemView{background:%1;color:%2;border:1px solid %3;selection-background-color:%12;selection-color:%2;outline:0;padding:2px;}\n"
-        "QPushButton,QToolButton{background:%7;color:%8;border:1px solid %11;border-radius:3px;padding:3px 10px;min-height:%4px;}\n"
-        "QPushButton:hover,QToolButton:hover{background:%12;}\n"
-        "QPushButton:pressed,QToolButton:pressed{background:%13;}\n"
-        "QPushButton:disabled,QToolButton:disabled{color:%14;border-color:%3;}\n")
-        .arg(colorCss(s.base), colorCss(s.text), colorCss(s.inputBorder))
-        .arg(ctrlH - 4)
-        .arg(colorCss(s.focusBorder), chevronPath, colorCss(s.button), colorCss(s.buttonText),
-             colorCss(s.alternateBase), colorCss(softBorder), colorCss(s.buttonBorder),
-             colorCss(s.buttonHover), colorCss(s.buttonPressed), colorCss(s.disabledButtonText))
-        .arg(std::max(11, mainPx - 1));
+        "QComboBox::down-arrow{image:url(\"{{chevron}}\");width:8px;height:5px;border:none;margin-right:4px;}\n"
+        "QComboBox QAbstractItemView{background:{{base}};color:{{text}};border:1px solid {{inputBorder}};selection-background-color:{{menuHover}};selection-color:{{text}};outline:0;padding:2px;}\n"
+        "QPushButton,QToolButton{background:{{button}};color:{{buttonText}};border:1px solid {{buttonBorder}};border-radius:2px;padding:3px 10px;min-height:{{inputH}}px;}\n"
+        "QPushButton:hover,QToolButton:hover{background:{{buttonHover}};}\n"
+        "QPushButton:pressed,QToolButton:pressed{background:{{buttonPressed}};}\n"
+        "QPushButton:disabled,QToolButton:disabled{color:{{disabledButtonText}};border-color:{{inputBorder}};}\n"
+        "QPushButton[primary=\"true\"]{background:{{primaryBg}};color:{{primaryText}};border:1px solid {{primaryBg}};font-weight:600;}\n"
+        "QPushButton[primary=\"true\"]:hover{background:{{primaryHover}};border-color:{{primaryHover}};}\n"
+        "QPushButton[primary=\"true\"]:pressed{background:{{primaryPressed}};border-color:{{primaryPressed}};}\n"
 
-    qss += QStringLiteral(
         "QSpinBox,QDoubleSpinBox{padding-right:16px;}\n"
         "QSpinBox::up-button,QDoubleSpinBox::up-button{subcontrol-origin:border;subcontrol-position:top right;width:15px;border:none;background:transparent;border-top-right-radius:2px;}\n"
         "QSpinBox::down-button,QDoubleSpinBox::down-button{subcontrol-origin:border;subcontrol-position:bottom right;width:15px;border:none;background:transparent;border-bottom-right-radius:2px;}\n"
-        "QSpinBox::up-button:hover,QDoubleSpinBox::up-button:hover,QSpinBox::down-button:hover,QDoubleSpinBox::down-button:hover{background:%1;}\n"
-        "QSpinBox::up-arrow,QDoubleSpinBox::up-arrow{image:url(%2);width:7px;height:5px;}\n"
-        "QSpinBox::down-arrow,QDoubleSpinBox::down-arrow{image:url(%3);width:7px;height:5px;}\n"
+        "QSpinBox::up-button:hover,QDoubleSpinBox::up-button:hover,QSpinBox::down-button:hover,QDoubleSpinBox::down-button:hover{background:{{buttonHover}};}\n"
+        "QSpinBox::up-arrow,QDoubleSpinBox::up-arrow{image:url(\"{{spinUp}}\");width:7px;height:5px;}\n"
+        "QSpinBox::down-arrow,QDoubleSpinBox::down-arrow{image:url(\"{{spinDown}}\");width:7px;height:5px;}\n"
+
         "QCheckBox{spacing:6px;background:transparent;}\n"
         "QCheckBox::indicator,QTreeView::indicator,QListView::indicator{width:13px;height:13px;}\n"
-        "QCheckBox::indicator:unchecked,QTreeView::indicator:unchecked,QListView::indicator:unchecked{image:url(%4);}\n"
-        "QCheckBox::indicator:unchecked:hover,QTreeView::indicator:unchecked:hover,QListView::indicator:unchecked:hover{image:url(%5);}\n"
-        "QCheckBox::indicator:checked,QTreeView::indicator:checked,QListView::indicator:checked{image:url(%6);}\n"
-        "QCheckBox::indicator:disabled,QTreeView::indicator:disabled,QListView::indicator:disabled{image:url(%7);}\n"
+        "QCheckBox::indicator:unchecked,QTreeView::indicator:unchecked,QListView::indicator:unchecked{image:url(\"{{chkOff}}\");}\n"
+        "QCheckBox::indicator:unchecked:hover,QTreeView::indicator:unchecked:hover,QListView::indicator:unchecked:hover{image:url(\"{{chkHov}}\");}\n"
+        "QCheckBox::indicator:checked,QTreeView::indicator:checked,QListView::indicator:checked{image:url(\"{{chkOn}}\");}\n"
+        "QCheckBox::indicator:disabled,QTreeView::indicator:disabled,QListView::indicator:disabled{image:url(\"{{chkDis}}\");}\n"
         "QRadioButton{spacing:6px;background:transparent;}\n"
         "QRadioButton::indicator{width:13px;height:13px;}\n"
-        "QRadioButton::indicator:unchecked{image:url(%8);}\n"
-        "QRadioButton::indicator:unchecked:hover{image:url(%9);}\n"
-        "QRadioButton::indicator:checked{image:url(%10);}\n"
-        "QRadioButton::indicator:disabled{image:url(%11);}\n"
-        "QPushButton[primary=\"true\"]{background:%12;color:%13;border:1px solid %12;font-weight:600;}\n"
-        "QPushButton[primary=\"true\"]:hover{background:%14;border-color:%14;}\n"
-        "QPushButton[primary=\"true\"]:pressed{background:%15;border-color:%15;}\n")
-        .arg(colorCss(s.buttonHover), spinUpPath, spinDownPath,
-             chkOff, chkHov, chkOn, chkDis,
-             radOff, radHov, radOn, radDis,
-             colorCss(primaryBg), colorCss(primaryText), colorCss(primaryHover), colorCss(primaryPressed));
+        "QRadioButton::indicator:unchecked{image:url(\"{{radOff}}\");}\n"
+        "QRadioButton::indicator:unchecked:hover{image:url(\"{{radHov}}\");}\n"
+        "QRadioButton::indicator:checked{image:url(\"{{radOn}}\");}\n"
+        "QRadioButton::indicator:disabled{image:url(\"{{radDis}}\");}\n"
 
-    qss += QStringLiteral(
-        "QGroupBox{background:%1;border:1px solid %2;border-radius:3px;margin-top:9px;padding:10px 8px 8px 8px;}\n"
-        "QGroupBox::title{subcontrol-origin:margin;subcontrol-position:top left;left:8px;padding:0 5px;color:%3;font-weight:600;background:%4;}\n"
-        "QListWidget,QTreeView{background:%1;color:%3;border:1px solid %5;outline:0;}\n"
+        "QTableWidget#property_grid{background:{{base}};color:{{text}};border:none;gridline-color:{{gridLine}};outline:0;}\n"
+        "QTableWidget#property_grid::item{padding:0px 6px;border:none;}\n"
+        "QTableWidget#property_grid QLineEdit,QTableWidget#property_grid QSpinBox,QTableWidget#property_grid QDoubleSpinBox{border:1px solid transparent;border-radius:0px;background:transparent;padding:0px 3px;min-height:0px;}\n"
+        "QTableWidget#property_grid QComboBox{border:1px solid transparent;border-radius:0px;background:transparent;padding:0px 18px 0px 5px;min-height:0px;}\n"
+        "QTableWidget#property_grid QLineEdit:hover,QTableWidget#property_grid QComboBox:hover,QTableWidget#property_grid QSpinBox:hover,QTableWidget#property_grid QDoubleSpinBox:hover{background:{{alternateBase}};border:1px solid {{softBorder}};}\n"
+        "QTableWidget#property_grid QLineEdit:focus,QTableWidget#property_grid QComboBox:focus,QTableWidget#property_grid QSpinBox:focus,QTableWidget#property_grid QDoubleSpinBox:focus{background:{{base}};border:1px solid {{focusBorder}};}\n"
+        "QTableWidget#property_grid QLineEdit:disabled,QTableWidget#property_grid QComboBox:disabled{color:{{disabledButtonText}};background:transparent;border-color:transparent;}\n"
+        "QLineEdit[invalidInput=\"true\"]{border:1px solid #c43b3b;background:{{alternateBase}};}\n"
+        "QToolButton#property_picker_text{background:transparent;color:{{text}};border:1px solid transparent;border-radius:0px;padding:0px 5px;text-align:left;min-height:0px;}\n"
+        "QToolButton#property_picker_text:hover{background:{{alternateBase}};}\n"
+        "QToolButton#property_ellipsis_btn{background:{{ellipsisBg}};color:{{text}};border:1px solid {{ellipsisBorder}};border-radius:1px;padding:0px;min-height:0px;font-weight:600;}\n"
+        "QToolButton#property_ellipsis_btn:hover{background:{{buttonHover}};border:1px solid {{focusBorder}};}\n"
+        "QToolButton#property_ellipsis_btn:pressed{background:{{buttonPressed}};}\n"
+        "QPushButton#property_color_btn{background:transparent;color:{{text}};border:1px solid transparent;border-radius:0px;padding:0px 5px;text-align:left;min-height:0px;}\n"
+        "QPushButton#property_color_btn:hover{background:{{alternateBase}};border:1px solid {{softBorder}};}\n"
+
+        "QGroupBox{background:{{base}};border:1px solid {{softBorder}};border-radius:2px;margin-top:9px;padding:10px 8px 8px 8px;}\n"
+        "QGroupBox::title{subcontrol-origin:margin;subcontrol-position:top left;left:8px;padding:0 5px;color:{{text}};font-weight:600;background:{{window}};}\n"
+        "QListWidget,QTreeView{background:{{base}};color:{{text}};border:1px solid {{pBorder}};outline:0;}\n"
         "QListWidget::item{padding:4px 8px;}\n"
-        "QListWidget::item:selected{background:%6;color:%3;}\n"
-        "QListWidget::item:hover:!selected{background:%7;}\n"
-        "QFrame#dialog_footer_sep{background:%2;min-height:1px;max-height:1px;border:none;}\n"
-        "QFrame#run_status_panel{background:%1;border:1px solid %5;border-radius:0px;}\n"
-        "QToolButton#viewport_micro_btn{background:rgba(%8,%9,%10,195);color:%3;border:1px solid %5;border-radius:3px;padding:0px;}\n"
-        "QToolButton#viewport_micro_btn:hover{background:%7;border-color:%11;}\n"
-        "QToolButton#viewport_micro_btn:checked{background:%6;border-color:%11;}\n")
-        .arg(colorCss(s.base), colorCss(softBorder), colorCss(s.text), colorCss(s.window),
-             colorCss(pBorder), colorCss(s.menuHover), colorCss(s.buttonHover))
-        .arg(s.base.red()).arg(s.base.green()).arg(s.base.blue())
-        .arg(colorCss(s.focusBorder));
+        "QListWidget::item:selected{background:{{menuHover}};color:{{text}};}\n"
+        "QListWidget::item:hover:!selected{background:{{buttonHover}};}\n"
+        "QFrame#dialog_footer_sep{background:{{softBorder}};min-height:1px;max-height:1px;border:none;}\n"
+        "QFrame#run_status_panel{background:{{base}};border:1px solid {{pBorder}};border-radius:0px;}\n"
 
-    qss += QStringLiteral(
-        "QMenu{background:%1;color:%2;border:1px solid %3;padding:3px 2px;}\n"
-        "QMenu::item{padding:4px 24px 4px 10px;border-radius:2px;}\n"
-        "QMenu::item:selected{background:%4;color:%2;}\n"
-        "QMenu::item:disabled{color:%15;}\n"
-        "QMenu::separator{height:1px;background:%5;margin:3px 8px;}\n"
-        "QStatusBar{background:%6;color:%2;border-top:1px solid %3;min-height:20px;max-height:20px;}\n"
+        "QMenu{background:{{base}};color:{{text}};border:1px solid {{pBorder}};padding:3px 2px;}\n"
+        "QMenu::item{padding:4px 24px 4px 12px;border-radius:2px;}\n"
+        "QMenu::item:selected{background:{{menuHover}};color:{{text}};}\n"
+        "QMenu::item:disabled{color:{{disabledText}};}\n"
+        "QMenu::separator{height:1px;background:{{softBorder}};margin:3px 8px;}\n"
+
+        "QStatusBar{background:{{window}};color:{{text}};border-top:1px solid {{pBorder}};min-height:22px;max-height:22px;font-size:{{statusPx}}px;}\n"
+        "QStatusBar QLabel{font-size:{{statusPx}}px;color:{{text}};background:transparent;}\n"
         "QStatusBar::item{border:none;}\n"
-        "QTableView,QTableWidget{background:%7;alternate-background-color:%8;gridline-color:%5;border:1px solid %3;}\n"
-        "QHeaderView::section{background:%9;color:%2;border:none;border-right:1px solid %5;border-bottom:1px solid %5;padding:3px 6px;font-weight:600;}\n"
+
+        "QTableView,QTableWidget{background:{{base}};alternate-background-color:{{alternateBase}};gridline-color:{{softBorder}};border:1px solid {{pBorder}};}\n"
+        "QTableWidget#property_grid{border:none;gridline-color:{{gridLine}};}\n"
+        "QHeaderView::section{background:{{header}};color:{{text}};border:none;border-right:1px solid {{softBorder}};border-bottom:1px solid {{softBorder}};padding:3px 6px;font-weight:600;}\n"
+
         "QScrollBar:vertical{background:transparent;width:8px;margin:8px 0px 8px 0px;}\n"
-        "QScrollBar::handle:vertical{background:transparent;border:1px solid %10;border-radius:4px;min-height:26px;}\n"
-        "QScrollBar::handle:vertical:hover{border:1px solid %11;}\n"
-        "QScrollBar::handle:vertical:pressed{background:%12;border:1px solid %12;}\n"
+        "QScrollBar::handle:vertical{background:transparent;border:1px solid {{sbIdle}};border-radius:4px;min-height:26px;}\n"
+        "QScrollBar::handle:vertical:hover{border:1px solid {{sbHover}};}\n"
+        "QScrollBar::handle:vertical:pressed{background:{{focusBorder}};border:1px solid {{focusBorder}};}\n"
         "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{background:transparent;border:none;width:8px;height:8px;}\n"
         "QScrollBar::add-line:vertical{subcontrol-origin:margin;subcontrol-position:bottom;}\n"
         "QScrollBar::sub-line:vertical{subcontrol-origin:margin;subcontrol-position:top;}\n"
-        "QScrollBar::up-arrow:vertical,QScrollBar::down-arrow:vertical{width:5px;height:5px;background:transparent;border:1px solid %10;border-radius:3px;}\n"
-        "QScrollBar::up-arrow:vertical:hover,QScrollBar::down-arrow:vertical:hover{border:1px solid %11;}\n"
+        "QScrollBar::up-arrow:vertical,QScrollBar::down-arrow:vertical{width:5px;height:5px;background:transparent;border:1px solid {{sbIdle}};border-radius:3px;}\n"
+        "QScrollBar::up-arrow:vertical:hover,QScrollBar::down-arrow:vertical:hover{border:1px solid {{sbHover}};}\n"
         "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}\n"
         "QScrollBar:horizontal{background:transparent;height:8px;margin:0px 8px 0px 8px;}\n"
-        "QScrollBar::handle:horizontal{background:transparent;border:1px solid %10;border-radius:4px;min-width:26px;}\n"
-        "QScrollBar::handle:horizontal:hover{border:1px solid %11;}\n"
-        "QScrollBar::handle:horizontal:pressed{background:%12;border:1px solid %12;}\n"
+        "QScrollBar::handle:horizontal{background:transparent;border:1px solid {{sbIdle}};border-radius:4px;min-width:26px;}\n"
+        "QScrollBar::handle:horizontal:hover{border:1px solid {{sbHover}};}\n"
+        "QScrollBar::handle:horizontal:pressed{background:{{focusBorder}};border:1px solid {{focusBorder}};}\n"
         "QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal{background:transparent;border:none;width:8px;height:8px;}\n"
         "QScrollBar::add-line:horizontal{subcontrol-origin:margin;subcontrol-position:right;}\n"
         "QScrollBar::sub-line:horizontal{subcontrol-origin:margin;subcontrol-position:left;}\n"
-        "QScrollBar::left-arrow:horizontal,QScrollBar::right-arrow:horizontal{width:5px;height:5px;background:transparent;border:1px solid %10;border-radius:3px;}\n"
-        "QScrollBar::left-arrow:horizontal:hover,QScrollBar::right-arrow:horizontal:hover{border:1px solid %11;}\n"
+        "QScrollBar::left-arrow:horizontal,QScrollBar::right-arrow:horizontal{width:5px;height:5px;background:transparent;border:1px solid {{sbIdle}};border-radius:3px;}\n"
+        "QScrollBar::left-arrow:horizontal:hover,QScrollBar::right-arrow:horizontal:hover{border:1px solid {{sbHover}};}\n"
         "QScrollBar::add-page:horizontal,QScrollBar::sub-page:horizontal{background:transparent;}\n"
-        "QToolTip{background:%13;color:%14;border:1px solid %3;padding:3px 7px;border-radius:3px;}\n")
-        .arg(colorCss(s.base), colorCss(s.text), colorCss(pBorder), colorCss(s.menuHover),
-             colorCss(softBorder), colorCss(s.window), colorCss(s.base), colorCss(s.alternateBase),
-             colorCss(s.header), colorCss(sbIdle), colorCss(sbHover), colorCss(s.focusBorder),
-             colorCss(s.tooltipBase), colorCss(s.tooltipText), colorCss(s.disabledText));
+        "QToolTip{background:{{tooltipBase}};color:{{tooltipText}};border:1px solid {{pBorder}};padding:3px 7px;border-radius:2px;}\n"
+    );
+
+    const std::pair<const char*, QString> tokens[] = {
+        {"{{window}}", colorCss(s.window)},
+        {"{{windowText}}", colorCss(s.windowText)},
+        {"{{winBorder}}", colorCss(winBorder)},
+        {"{{mainPx}}", QString::number(mainPx)},
+        {"{{brandPx}}", QString::number(brandPx)},
+        {"{{consolePx}}", QString::number(consolePx)},
+        {"{{statusPx}}", QString::number(statusPx)},
+        {"{{headerH}}", QString::number(headerH)},
+        {"{{tabInnerH}}", QString::number(headerH - 2)},
+        {"{{inputH}}", QString::number(ctrlH - 4)},
+        {"{{muted}}", colorCss(s.muted)},
+        {"{{titleBase}}", colorCss(titleBase)},
+        {"{{titleBorder}}", titleBorder},
+        {"{{titleTxt}}", colorCss(titleTxt)},
+        {"{{titleHov}}", colorCss(titleHov)},
+        {"{{titlePrs}}", colorCss(titlePrs)},
+        {"{{chrome}}", colorCss(s.chrome)},
+        {"{{softBorder}}", colorCss(softBorder)},
+        {"{{buttonHover}}", colorCss(s.buttonHover)},
+        {"{{buttonBorder}}", colorCss(s.buttonBorder)},
+        {"{{buttonPressed}}", colorCss(s.buttonPressed)},
+        {"{{focusBorder}}", colorCss(s.focusBorder)},
+        {"{{disabledText}}", colorCss(s.disabledText)},
+        {"{{disabledButtonText}}", colorCss(s.disabledButtonText)},
+        {"{{splitter}}", colorCss(s.splitter)},
+        {"{{base}}", colorCss(s.base)},
+        {"{{text}}", colorCss(s.text)},
+        {"{{pBorder}}", colorCss(pBorder)},
+        {"{{header}}", colorCss(s.header)},
+        {"{{dockTitleColor}}", colorCss(dockTitleColor)},
+        {"{{tab}}", colorCss(s.tab)},
+        {"{{tabBorder}}", colorCss(tabBorder)},
+        {"{{highlight}}", colorCss(s.highlight)},
+        {"{{closeIdle}}", closeIdlePath},
+        {"{{closeHover}}", closeHoverPath},
+        {"{{inputBorder}}", colorCss(s.inputBorder)},
+        {"{{chevron}}", chevronPath},
+        {"{{button}}", colorCss(s.button)},
+        {"{{buttonText}}", colorCss(s.buttonText)},
+        {"{{menuHover}}", colorCss(s.menuHover)},
+        {"{{primaryBg}}", colorCss(primaryBg)},
+        {"{{primaryText}}", colorCss(primaryText)},
+        {"{{primaryHover}}", colorCss(primaryHover)},
+        {"{{primaryPressed}}", colorCss(primaryPressed)},
+        {"{{spinUp}}", spinUpPath},
+        {"{{spinDown}}", spinDownPath},
+        {"{{chkOff}}", chkOff},
+        {"{{chkHov}}", chkHov},
+        {"{{chkOn}}", chkOn},
+        {"{{chkDis}}", chkDis},
+        {"{{radOff}}", radOff},
+        {"{{radHov}}", radHov},
+        {"{{radOn}}", radOn},
+        {"{{radDis}}", radDis},
+        {"{{gridLine}}", colorCss(gridLine)},
+        {"{{alternateBase}}", colorCss(s.alternateBase)},
+        {"{{ellipsisBg}}", colorCss(ellipsisBg)},
+        {"{{ellipsisBorder}}", colorCss(ellipsisBorder)},
+        {"{{sbIdle}}", colorCss(sbIdle)},
+        {"{{sbHover}}", colorCss(sbHover)},
+        {"{{tooltipBase}}", colorCss(s.tooltipBase)},
+        {"{{tooltipText}}", colorCss(s.tooltipText)},
+    };
+    for (const auto& kv : tokens) {
+        qss.replace(QLatin1String(kv.first), kv.second);
+    }
 
     return qss;
 }

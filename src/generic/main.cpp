@@ -49,7 +49,7 @@ std::string solver_info_text() {
     info += "vtkhdf=0\n";
 #endif
     info += "deck_format=toml(.coollbm)\n";
-    info += "mesh_features=d3q19,d3q27,thermal_d3q7,thermal_d3q19,fp16c,fp16s,fp32,sgs_les,wall_model,surface_ibm,vertical_nesting,gpu_particles,ipc_control,manifest_v2\n";
+    info += "mesh_features=d3q19,d3q27,thermal_d3q7,thermal_d3q19,fp16c,fp16s,fp32,sgs_les,wall_model,surface_ibm,vertical_nesting,gpu_particles,ipc_control,checkpoint_resume,pull_insitu,manifest_v2\n";
     return info;
 }
 
@@ -69,9 +69,14 @@ std::string usage_text() {
         "  --dump-config <file>        write resolved configuration summary to <file> and exit\n"
         "  --progress=line|json|off    console progress mode (default: line; also COOLLBM_PROGRESS)\n"
         "  --progress-json             same as --progress=json\n"
-        "  --control-dir <dir>         cooperative IPC control directory (pause/resume/snapshot/stop_save)\n"
+        "  --control-dir <dir>         cooperative IPC control directory (pause/resume/snapshot/pull_field/checkpoint/stop_save)\n"
         "  --telemetry                 emit live [[COOLLBM_TELEMETRY]] JSON monitor records\n"
-        "  --telemetry-interval=<ms>   telemetry emit interval in milliseconds (default: 500)\n"
+        "  --telemetry-interval <ms>   telemetry emit interval in milliseconds (default: 500)\n"
+        "  --live-field-interval <ms>  async in-situ live field preview interval in ms (0 = off / pull-only)\n"
+        "  --live-field-stride <n>     live preview downsampling stride (0 = auto)\n"
+        "  --resume <checkpoint>       resume simulation bit-for-bit from a saved .clbmchk checkpoint\n"
+        "  --save-checkpoint <file>    save a bit-for-bit .clbmchk checkpoint on finish/stop/request\n"
+        "  --preview-grid <vtk_file>   initialize & voxelize geometry, write preview VTK, and exit\n"
         "  --solver-info               print machine-readable solver identity and capabilities\n"
         "  --version                   print CoolLBM version and exit\n"
         "  --help, -h                  show this help text\n";
@@ -95,6 +100,11 @@ CliOptions parse_cli(int argc, char* argv[]) {
     const std::string dump_prefix = "--dump-config=";
     const std::string ctrl_prefix = "--control-dir=";
     const std::string tel_prefix = "--telemetry-interval=";
+    const std::string live_prefix = "--live-field-interval=";
+    const std::string live_stride_prefix = "--live-field-stride=";
+    const std::string resume_prefix = "--resume=";
+    const std::string save_chk_prefix = "--save-checkpoint=";
+    const std::string preview_grid_prefix = "--preview-grid=";
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
@@ -147,6 +157,90 @@ CliOptions parse_cli(int argc, char* argv[]) {
                 opt.error = "invalid --telemetry-interval value";
                 return opt;
             }
+        } else if (arg == "--telemetry-interval") {
+            if (i + 1 >= argc) {
+                opt.error = "--telemetry-interval requires milliseconds";
+                return opt;
+            }
+            try {
+                opt.control.telemetry_interval_ms = std::stoull(argv[++i]);
+                opt.control.emit_telemetry = true;
+            } catch (...) {
+                opt.error = "invalid --telemetry-interval value";
+                return opt;
+            }
+        } else if (arg.compare(0u, live_prefix.size(), live_prefix) == 0) {
+            try {
+                opt.control.live_field_interval_ms = std::stoull(arg.substr(live_prefix.size()));
+            } catch (...) {
+                opt.error = "invalid --live-field-interval value";
+                return opt;
+            }
+        } else if (arg == "--live-field-interval") {
+            if (i + 1 >= argc) {
+                opt.error = "--live-field-interval requires milliseconds";
+                return opt;
+            }
+            try {
+                opt.control.live_field_interval_ms = std::stoull(argv[++i]);
+            } catch (...) {
+                opt.error = "invalid --live-field-interval value";
+                return opt;
+            }
+        } else if (arg.compare(0u, live_stride_prefix.size(), live_stride_prefix) == 0) {
+            try {
+                opt.control.live_field_stride = static_cast<std::uint32_t>(std::stoul(arg.substr(live_stride_prefix.size())));
+            } catch (...) {
+                opt.error = "invalid --live-field-stride value";
+                return opt;
+            }
+        } else if (arg == "--live-field-stride") {
+            if (i + 1 >= argc) {
+                opt.error = "--live-field-stride requires an integer >= 0";
+                return opt;
+            }
+            try {
+                opt.control.live_field_stride = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+            } catch (...) {
+                opt.error = "invalid --live-field-stride value";
+                return opt;
+            }
+        } else if (arg.compare(0u, resume_prefix.size(), resume_prefix) == 0) {
+            opt.control.resume_checkpoint = arg.substr(resume_prefix.size());
+            if (opt.control.resume_checkpoint.empty()) {
+                opt.error = "--resume requires a checkpoint file path";
+                return opt;
+            }
+        } else if (arg == "--resume") {
+            if (i + 1 >= argc) {
+                opt.error = "--resume requires a checkpoint file path";
+                return opt;
+            }
+            opt.control.resume_checkpoint = argv[++i];
+        } else if (arg.compare(0u, save_chk_prefix.size(), save_chk_prefix) == 0) {
+            opt.control.save_checkpoint = arg.substr(save_chk_prefix.size());
+            if (opt.control.save_checkpoint.empty()) {
+                opt.error = "--save-checkpoint requires a checkpoint file path";
+                return opt;
+            }
+        } else if (arg == "--save-checkpoint") {
+            if (i + 1 >= argc) {
+                opt.error = "--save-checkpoint requires a checkpoint file path";
+                return opt;
+            }
+            opt.control.save_checkpoint = argv[++i];
+        } else if (arg.compare(0u, preview_grid_prefix.size(), preview_grid_prefix) == 0) {
+            opt.control.preview_grid_output = arg.substr(preview_grid_prefix.size());
+            if (opt.control.preview_grid_output.empty()) {
+                opt.error = "--preview-grid requires an output VTK file path";
+                return opt;
+            }
+        } else if (arg == "--preview-grid") {
+            if (i + 1 >= argc) {
+                opt.error = "--preview-grid requires an output VTK file path";
+                return opt;
+            }
+            opt.control.preview_grid_output = argv[++i];
         } else if (!arg.empty() && arg[0] == '-') {
             opt.error = "unknown option '" + arg + "'";
             return opt;

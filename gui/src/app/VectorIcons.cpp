@@ -135,6 +135,26 @@ QPixmap VectorIcons::pixmap(const GlyphId id, const int size, const QColor& prim
         p.drawLine(QPointF(15.6, 8.4), QPointF(8.4, 15.6));
         break;
     }
+    case GlyphId::Restart: {
+        // Clean counter-clockwise circular restart arrow
+        p.setPen(accentPen);
+        p.drawArc(QRectF(4.6, 4.6, 14.8, 14.8), 125 * 16, 290 * 16);
+        p.drawLine(QPointF(5.6, 8.2), QPointF(5.2, 4.4));
+        p.drawLine(QPointF(5.6, 8.2), QPointF(9.4, 7.6));
+        break;
+    }
+    case GlyphId::ClearSolution: {
+        // Clean geometric trash / clear solution bin
+        p.drawLine(QPointF(4.8, 7.2), QPointF(19.2, 7.2));
+        p.drawLine(QPointF(9.4, 7.2), QPointF(9.4, 5.2));
+        p.drawLine(QPointF(9.4, 5.2), QPointF(14.6, 5.2));
+        p.drawLine(QPointF(14.6, 5.2), QPointF(14.6, 7.2));
+        p.drawRoundedRect(QRectF(6.6, 7.2, 10.8, 12.2), 1.4, 1.4);
+        p.setPen(accentPen);
+        p.drawLine(QPointF(10.0, 10.2), QPointF(10.0, 16.4));
+        p.drawLine(QPointF(14.0, 10.2), QPointF(14.0, 16.4));
+        break;
+    }
     case GlyphId::Snapshot:
     case GlyphId::Screenshot: {
         p.drawRoundedRect(QRectF(3.8, 7.0, 16.4, 11.4), 2.0, 2.0);

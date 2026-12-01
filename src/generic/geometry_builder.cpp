@@ -96,11 +96,12 @@ void append_cylinder_triangles(const float3& center, const float radius,
     float3 u_vec(1.0f, 0.0f, 0.0f);
     float3 v_vec(0.0f, 1.0f, 0.0f);
     float3 w_vec(0.0f, 0.0f, 1.0f);
-    if (axis == 'x') {
+    const char ax = static_cast<char>(std::tolower(static_cast<unsigned char>(axis)));
+    if (ax == 'x') {
         u_vec = float3(0.0f, 1.0f, 0.0f);
         v_vec = float3(0.0f, 0.0f, 1.0f);
         w_vec = float3(1.0f, 0.0f, 0.0f);
-    } else if (axis == 'y') {
+    } else if (ax == 'y') {
         u_vec = float3(0.0f, 0.0f, 1.0f);
         v_vec = float3(1.0f, 0.0f, 0.0f);
         w_vec = float3(0.0f, 1.0f, 0.0f);
@@ -140,6 +141,32 @@ std::unique_ptr<Mesh> make_mesh_from_triangles(const std::vector<Tri>& tris, con
     }
     mesh->find_bounds();
     return mesh;
+}
+
+bool has_nonzero_rotation(const std::array<double, 3>& deg) noexcept {
+    return std::fabs(deg[0]) > 1.0e-7 || std::fabs(deg[1]) > 1.0e-7 || std::fabs(deg[2]) > 1.0e-7;
+}
+
+float3x3 make_euler_zyx(const std::array<double, 3>& deg) noexcept {
+    const double rx = deg[0] * (kPi / 180.0);
+    const double ry = deg[1] * (kPi / 180.0);
+    const double rz = deg[2] * (kPi / 180.0);
+    const double cx = std::cos(rx), sx = std::sin(rx);
+    const double cy = std::cos(ry), sy = std::sin(ry);
+    const double cz = std::cos(rz), sz = std::sin(rz);
+    // R = Rz(yaw) * Ry(pitch) * Rx(roll)
+    return float3x3(
+        static_cast<float>(cz * cy), static_cast<float>(cz * sy * sx - sz * cx), static_cast<float>(cz * sy * cx + sz * sx),
+        static_cast<float>(sz * cy), static_cast<float>(sz * sy * sx + cz * cx), static_cast<float>(sz * sy * cx - cz * sx),
+        static_cast<float>(-sy),     static_cast<float>(cy * sx),                static_cast<float>(cy * cx));
+}
+
+void rotate_triangles_around(std::vector<Tri>& tris, const float3& pivot, const float3x3& R) {
+    for (Tri& t : tris) {
+        t.a = pivot + R * (t.a - pivot);
+        t.b = pivot + R * (t.b - pivot);
+        t.c = pivot + R * (t.c - pivot);
+    }
 }
 
 std::unique_ptr<Mesh> merge_meshes(const std::vector<const Mesh*>& meshes) {
@@ -199,19 +226,36 @@ bool build_geometries(const CoolLBMDeck& deck,
             static_cast<float>(spec.angular_velocity[1] * deck.resolved_dt),
             static_cast<float>(spec.angular_velocity[2] * deck.resolved_dt));
 
+        const bool do_rot = has_nonzero_rotation(spec.rotate_deg);
+        const float3x3 rot_mat = do_rot ? make_euler_zyx(spec.rotate_deg) : float3x3(1.0f);
+
         if (spec.kind == GeometryKind::Box) {
-            const float3 lo = phys_to_lattice(spec.min_corner, deck.origin, deck.resolved_dx);
-            const float3 hi = phys_to_lattice(spec.max_corner, deck.origin, deck.resolved_dx);
+            const std::array<double, 3> bmin = spec.has_min_max
+                ? spec.min_corner
+                : std::array<double, 3>{
+                    spec.center[0] - 0.5 * spec.size[0],
+                    spec.center[1] - 0.5 * spec.size[1],
+                    spec.center[2] - 0.5 * spec.size[2]};
+            const std::array<double, 3> bmax = spec.has_min_max
+                ? spec.max_corner
+                : std::array<double, 3>{
+                    spec.center[0] + 0.5 * spec.size[0],
+                    spec.center[1] + 0.5 * spec.size[1],
+                    spec.center[2] + 0.5 * spec.size[2]};
+            const float3 lo = phys_to_lattice(bmin, deck.origin, deck.resolved_dx);
+            const float3 hi = phys_to_lattice(bmax, deck.origin, deck.resolved_dx);
             item.center_lu = 0.5f * (lo + hi);
             std::vector<Tri> tris;
             tris.reserve(12u);
             append_box_triangles(lo, hi, tris);
+            if (do_rot) rotate_triangles_around(tris, item.center_lu, rot_mat);
             item.mesh_lu = make_mesh_from_triangles(tris, item.center_lu);
         } else if (spec.kind == GeometryKind::Sphere) {
             item.center_lu = phys_to_lattice(spec.center, deck.origin, deck.resolved_dx);
             const float r_lu = static_cast<float>(spec.radius / deck.resolved_dx);
             std::vector<Tri> tris;
             append_sphere_triangles(item.center_lu, r_lu, spec.tessellation, tris);
+            if (do_rot) rotate_triangles_around(tris, item.center_lu, rot_mat);
             item.mesh_lu = make_mesh_from_triangles(tris, item.center_lu);
         } else if (spec.kind == GeometryKind::Cylinder) {
             item.center_lu = phys_to_lattice(spec.center, deck.origin, deck.resolved_dx);
@@ -219,6 +263,7 @@ bool build_geometries(const CoolLBMDeck& deck,
             const float h_lu = static_cast<float>(spec.height / deck.resolved_dx);
             std::vector<Tri> tris;
             append_cylinder_triangles(item.center_lu, r_lu, h_lu, spec.axis, spec.tessellation, tris);
+            if (do_rot) rotate_triangles_around(tris, item.center_lu, rot_mat);
             item.mesh_lu = make_mesh_from_triangles(tris, item.center_lu);
         } else if (spec.kind == GeometryKind::Stl) {
             std::filesystem::path p(spec.file);
@@ -234,7 +279,7 @@ bool build_geometries(const CoolLBMDeck& deck,
                 static_cast<float>((spec.translate[0] - deck.origin[0]) / deck.resolved_dx - 0.5),
                 static_cast<float>((spec.translate[1] - deck.origin[1]) / deck.resolved_dx - 0.5),
                 static_cast<float>((spec.translate[2] - deck.origin[2]) / deck.resolved_dx - 0.5));
-            item.mesh_lu.reset(read_stl(p.string(), total_scale, float3x3(1.0f), shift_lu));
+            item.mesh_lu.reset(read_stl(p.string(), total_scale, rot_mat, shift_lu));
             item.center_lu = 0.5f * (item.mesh_lu->pmin + item.mesh_lu->pmax);
         }
 

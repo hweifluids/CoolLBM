@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <istream>
+#include <ostream>
 
 namespace coollbm::solver {
 
@@ -12,6 +14,12 @@ namespace detail {
 void before_host_read(Solver& solver) {
 	if(!solver.initialized()) return;
 	for(uint d=0u; d<solver.local_count(); ++d) solver.local(d).refresh_macros();
+}
+
+void after_flags_upload(Solver& solver) {
+	if(!solver.initialized()) return;
+	solver.bake_flag_hints();
+	solver.synchronize();
 }
 
 ulong solver_time(const Solver& solver) {
@@ -99,12 +107,12 @@ Solver::Solver(const uint nx, const uint ny, const uint nz, const uint dx, const
 		for(const auto& s : locals_) buffers.push_back(&(s->fields().*member));
 		return buffers;
 	};
-	density_.bind(*this, grid_, distributed_, owned_, collect(&FieldSet::density), "rho");
-	velocity_.bind(*this, grid_, distributed_, owned_, collect(&FieldSet::velocity), "u");
-	flags_.bind(*this, grid_, distributed_, owned_, collect(&FieldSet::flags), "flags");
-	force_.bind(*this, grid_, distributed_, owned_, collect(&FieldSet::force), "F");
+	density_.bind(*this, grid_, distributed_, owned_, collect(&FieldSet::density), "rho", true, false);
+	velocity_.bind(*this, grid_, distributed_, owned_, collect(&FieldSet::velocity), "u", true, false);
+	flags_.bind(*this, grid_, distributed_, owned_, collect(&FieldSet::flags), "flags", false, true);
+	force_.bind(*this, grid_, distributed_, owned_, collect(&FieldSet::force), "F", false, false);
 	if(features_.temperature_enabled)
-		temperature_.bind(*this, grid_, distributed_, owned_, collect(&FieldSet::temperature), "T");
+		temperature_.bind(*this, grid_, distributed_, owned_, collect(&FieldSet::temperature), "T", true, false);
 }
 
 Solver::~Solver() {
@@ -157,17 +165,25 @@ void Solver::barrier() const {
 void Solver::build_wall_columns() {
 	const long long nx = grid_.size(0u), ny = grid_.size(1u);
 	const ulong nz = grid_.size(2u);
+	const bool single = (grid_.count()==1u);
+	const uchar* const single_flags = single ? locals_.front()->fields().flags.data() : nullptr;
 	const auto wall = [&](const ulong x, const ulong y, const ulong z) {
-		return (flags_[x+(y+z*(ulong)ny)*(ulong)nx]&(CELL_SOLID|CELL_EQUILIBRIUM|CELL_AUX_X))==CELL_SOLID;
+		const ulong idx = x+(y+z*(ulong)ny)*(ulong)nx;
+		const uchar f = single ? single_flags[idx] : flags_[idx];
+		return (f&(CELL_SOLID|CELL_EQUILIBRIUM|CELL_AUX_X))==CELL_SOLID;
 	};
 	for(const auto& s : locals_) {
 		if(!s->wall_model().sgs) continue;
 		gpu::MirroredBuffer<ushort>& columns = s->fields().wall_columns;
-		for(uint y=0u; y<s->extent(1u); ++y) {
-			for(uint x=0u; x<s->extent(0u); ++x) {
+		const uint ex = s->extent(0u), ey = s->extent(1u);
+		const int ox = s->origin(0u), oy = s->origin(1u);
+		parallel_for((ulong)ey, [&](const ulong y_idx) {
+			const uint y = (uint)y_idx;
+			const ulong gy = single ? (ulong)y : (ulong)(((long long)y+oy+ny)%ny);
+			ushort* const row = columns.data()+(ulong)y*(ulong)ex;
+			for(uint x=0u; x<ex; ++x) {
 				// Halo columns wrap around the periodic global lattice.
-				const ulong gx = (ulong)(((long long)x+s->origin(0u)+nx)%nx);
-				const ulong gy = (ulong)(((long long)y+s->origin(1u)+ny)%ny);
+				const ulong gx = single ? (ulong)x : (ulong)(((long long)x+ox+nx)%nx);
 				ushort surface = (ushort)0xFFFFu;
 				if(wall(gx, gy, 0u)) {
 					// Solid stack from the bottom: compacted ground slab of any
@@ -178,9 +194,9 @@ void Solver::build_wall_columns() {
 					while(z<nz && wall(gx, gy, z)) ++z;
 					if(z<nz && z<0xFFFFu) surface = (ushort)z;
 				}
-				columns[(ulong)x+(ulong)y*(ulong)s->extent(0u)] = surface;
+				row[x] = surface;
 			}
-		}
+		});
 		columns.upload_async();
 	}
 }
@@ -200,7 +216,8 @@ void Solver::initialize() {
 	// The initial exchanges run on an odd step so the pack kernels address the
 	// DDFs the equilibrium initialization writes.
 	for(const auto& s : locals_) s->advance_clock();
-	halos_.exchange(HaloField::macros);
+	halos_.exchange(HaloField::flags);
+	for(const auto& s : locals_) s->bake_flag_hints();
 	for(const auto& s : locals_) s->initialize_fields();
 	halos_.exchange(HaloField::macros);
 	if(features_.temperature_enabled) halos_.exchange(HaloField::temperature);
@@ -240,13 +257,19 @@ void Solver::set_step_writes_macros(const bool write) {
 	for(const auto& s : locals_) s->set_step_writes_macros(write);
 }
 
+bool Solver::step_writes_macros() const {
+	return locals_.empty() ? true : locals_.front()->step_writes_macros();
+}
+
 void Solver::run(const ulong steps) {
 	for(ulong done=0u; done!=steps; ++done) step();
 	if(steps>0u) synchronize();
 }
 
 void Solver::synchronize() {
+	halos_.flush_peer_copies();
 	for(const auto& s : locals_) s->synchronize();
+	if(forcing_) forcing_->flush_async();
 }
 
 void Solver::pace() {
@@ -259,8 +282,13 @@ void Solver::refresh_macros() {
 	synchronize();
 }
 
+void Solver::bake_flag_hints() {
+	for(const auto& s : locals_) s->bake_flag_hints();
+}
+
 void Solver::publish_flags() {
 	halos_.exchange(HaloField::flags);
+	for(const auto& s : locals_) s->bake_flag_hints();
 	synchronize();
 }
 
@@ -270,15 +298,14 @@ void Solver::free_slip(const uint face_mask) {
 
 void Solver::prepare_advection() {
 	for(const auto& s : locals_) s->refresh_macros();
-	if(grid_.any_split()) halos_.exchange(HaloField::macros);
-	else synchronize();
+	if(grid_.any_split()) halos_.exchange(HaloField::velocity);
 }
 
 Subgrid_Statistics Solver::subgrid_statistics() {
 	Subgrid_Statistics result;
 	if(!initialized_ || !features_.subgrid.enabled) return result;
 	for(const auto& s : locals_) s->start_subgrid_sample();
-	double sums[2] = {0.0, 0.0};
+	double sums[3] = {0.0, 0.0, 0.0};
 	float maxima[2] = {0.0f, 0.0f};
 	std::uint64_t cells = 0u;
 	for(const auto& s : locals_) {
@@ -291,9 +318,10 @@ Subgrid_Statistics Solver::subgrid_statistics() {
 		cells += part.count;
 	}
 	if(distributed_) {
-		coollbm::mpi_allreduce_sum_double(sums, 2u);
+		sums[2] = (double)cells;
+		coollbm::mpi_allreduce_sum_double(sums, 3u);
 		coollbm::mpi_allreduce_max_float(maxima, 2u);
-		coollbm::mpi_allreduce_sum_uint64(&cells, 1u);
+		cells = (std::uint64_t)std::llround(sums[2]);
 	}
 	result.count = cells;
 	result.valid = cells>0u;
@@ -305,11 +333,61 @@ Subgrid_Statistics Solver::subgrid_statistics() {
 	return result;
 }
 
-bool Solver::enable_statistics(const bool include_temperature, const uint later_mib) {
+LiveFieldMetrics Solver::live_field_metrics() {
+	LiveFieldMetrics result;
+	if(!initialized_ || locals_.empty()) return result;
+	for(const auto& s : locals_) s->start_live_metrics_sample();
+	double sums[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+	float maxima[3] = {0.0f, -3.4028234e38f, -3.4028234e38f}; // max_u, -min_T, max_T
+	std::uint64_t fluid_cells = 0u;
+	bool has_temp = features_.temperature_enabled;
+	for(const auto& s : locals_) {
+		const LiveFieldMetrics part = s->finish_live_metrics_sample();
+		if(!part.valid) continue;
+		fluid_cells += part.fluid_cells;
+		sums[0] += part.sum_rho;
+		sums[1] += part.sum_u_mag;
+		sums[2] += part.sum_u_sq;
+		sums[3] += part.sum_ke;
+		sums[4] += part.sum_rho_dev_sq;
+		maxima[0] = std::max(maxima[0], (float)part.max_u);
+		if(part.has_temperature) {
+			has_temp = true;
+			sums[5] += part.sum_T;
+			sums[6] += part.sum_rho_T;
+			maxima[1] = std::max(maxima[1], (float)(-part.min_T));
+			maxima[2] = std::max(maxima[2], (float)part.max_T);
+		}
+	}
+	if(distributed_) {
+		coollbm::mpi_allreduce_sum_double(sums, 7u);
+		coollbm::mpi_allreduce_max_float(maxima, 3u);
+		coollbm::mpi_allreduce_sum_uint64(&fluid_cells, 1u);
+	}
+	result.fluid_cells = fluid_cells;
+	result.valid = fluid_cells>0u;
+	if(!result.valid) return result;
+	result.sum_rho = sums[0];
+	result.sum_u_mag = sums[1];
+	result.sum_u_sq = sums[2];
+	result.sum_ke = sums[3];
+	result.sum_rho_dev_sq = sums[4];
+	result.max_u = (double)maxima[0];
+	if(has_temp) {
+		result.has_temperature = true;
+		result.sum_T = sums[5];
+		result.sum_rho_T = sums[6];
+		result.min_T = -(double)maxima[1];
+		result.max_T = (double)maxima[2];
+	}
+	return result;
+}
+
+bool Solver::enable_statistics(const bool include_temperature, const uint later_mib, const bool include_m2) {
 	disable_statistics();
 	if(device_statistics_vetoed()) return false;
 	for(uint d=0u; d<local_count(); ++d) {
-		if(locals_[d]->enable_statistics(include_temperature, later_mib)) continue;
+		if(locals_[d]->enable_statistics(include_temperature, later_mib, include_m2)) continue;
 		for(uint undo=0u; undo<=d; ++undo) locals_[undo]->disable_statistics();
 		return false;
 	}
@@ -334,20 +412,59 @@ void Solver::sample_statistics(const ulong samples) {
 void Solver::read_statistics(vector<float>& mean_u, vector<float>& mean_rho, vector<float>& mean_T,
 	vector<float>& m2_u, vector<float>& m2_v, vector<float>& m2_w) {
 	if(!statistics_active()) fatal_error("Device statistics were read before they were enabled.");
+	const ulong n = grid_.cells();
+	const bool has_m2 = locals_.front()->statistics().m2;
+	const bool has_T = locals_.front()->statistics().temperature;
+	if(grid_.count()==1u) {
+		DeviceStatistics& s = locals_.front()->statistics();
+		{
+			s.mean_u.attach_host(false);
+			s.mean_u.download();
+			const float* const ux = s.mean_u.component(0u);
+			const float* const uy = s.mean_u.component(1u);
+			const float* const uz = s.mean_u.component(2u);
+			mean_u.resize((size_t)(3u*n));
+			parallel_for(n, [&](const ulong i) {
+				mean_u[(size_t)(3u*i+0u)] = ux[(size_t)i];
+				mean_u[(size_t)(3u*i+1u)] = uy[(size_t)i];
+				mean_u[(size_t)(3u*i+2u)] = uz[(size_t)i];
+			});
+			s.mean_u.release_host();
+		}
+		mean_rho.resize((size_t)n);
+		s.mean_rho.buffer().copy_to(mean_rho.data());
+		if(has_m2) {
+			m2_u.resize((size_t)n);
+			m2_v.resize((size_t)n);
+			m2_w.resize((size_t)n);
+			s.m2_u.buffer().copy_range_to(0ull, n, m2_u.data());
+			s.m2_u.buffer().copy_range_to(n, n, m2_v.data());
+			s.m2_u.buffer().copy_range_to(2ull*n, n, m2_w.data());
+		} else {
+			m2_u.clear();
+			m2_v.clear();
+			m2_w.clear();
+		}
+		mean_T.clear();
+		if(has_T) {
+			mean_T.resize((size_t)n);
+			s.mean_T.buffer().copy_to(mean_T.data());
+		}
+		return;
+	}
 	const auto view_of = [&](FieldView<float>& view, gpu::MirroredBuffer<float> DeviceStatistics::*member, const char* name) {
 		std::vector<gpu::MirroredBuffer<float>*> parts;
 		for(const auto& s : locals_) {
 			gpu::MirroredBuffer<float>& buf = s->statistics().*member;
-			buf.attach_host();
+			buf.attach_host(false);
 			parts.push_back(&buf);
 		}
-		view.bind(*this, grid_, distributed_, owned_, parts, name);
+		view.bind(*this, grid_, distributed_, owned_, parts, name, false, false);
 		view.download();
 	};
 	const auto release_of = [&](gpu::MirroredBuffer<float> DeviceStatistics::*member) {
 		for(const auto& s : locals_) (s->statistics().*member).release_host();
 	};
-	const ulong n = grid_.cells();
 	const uint nz = grid_.size(2u);
 	{
 		FieldView<float> u_mean;
@@ -371,7 +488,7 @@ void Solver::read_statistics(vector<float>& mean_u, vector<float>& mean_rho, vec
 		rho_mean.copy_contiguous_component(0u, mean_rho.data(), 0u, nz);
 		release_of(&DeviceStatistics::mean_rho);
 	}
-	{
+	if(has_m2) {
 		FieldView<float> u_m2;
 		view_of(u_m2, &DeviceStatistics::m2_u, "statistics_M2_u");
 		m2_u.resize((size_t)n);
@@ -381,9 +498,13 @@ void Solver::read_statistics(vector<float>& mean_u, vector<float>& mean_rho, vec
 		u_m2.copy_contiguous_component(1u, m2_v.data(), 0u, nz);
 		u_m2.copy_contiguous_component(2u, m2_w.data(), 0u, nz);
 		release_of(&DeviceStatistics::m2_u);
+	} else {
+		m2_u.clear();
+		m2_v.clear();
+		m2_w.clear();
 	}
 	mean_T.clear();
-	if(locals_.front()->statistics().temperature) {
+	if(has_T) {
 		FieldView<float> t_mean;
 		view_of(t_mean, &DeviceStatistics::mean_T, "statistics_mean_T");
 		mean_T.resize((size_t)n);
@@ -394,7 +515,7 @@ void Solver::read_statistics(vector<float>& mean_u, vector<float>& mean_rho, vec
 
 bool Solver::configure_probes(const vector<ulong>& global_cells, const uint later_mib) {
 	disable_probes();
-	if(global_cells.empty() || distributed_) return false;
+	if(global_cells.empty()) return false;
 	std::vector<std::vector<ulong>> cells(local_count()), slots(local_count());
 	const ulong layer = (ulong)grid_.size(0u)*grid_.size(1u);
 	for(ulong slot=0u; slot<(ulong)global_cells.size(); ++slot) {
@@ -404,35 +525,51 @@ bool Solver::configure_probes(const vector<ulong>& global_cells, const uint late
 			return false;
 		}
 		const Decomposition::Owner owner = grid_.owner((uint)(g%grid_.size(0u)), (uint)((g/grid_.size(0u))%grid_.size(1u)), (uint)(g/layer));
-		cells[owner.id].push_back(owner.local);
-		slots[owner.id].push_back(slot);
+		if(distributed_) {
+			if(owner.id!=owned_) continue;
+			cells[0].push_back(owner.local);
+			slots[0].push_back(slot);
+		} else {
+			cells[owner.id].push_back(owner.local);
+			slots[owner.id].push_back(slot);
+		}
 	}
+	bool local_ok = true;
 	for(uint d=0u; d<local_count(); ++d) {
-		if(locals_[d]->configure_probes(cells[d], slots[d], later_mib)) continue;
+		if(!locals_[d]->configure_probes(cells[d], slots[d], later_mib)) {
+			local_ok = false;
+			break;
+		}
+	}
+	if(distributed_) {
+		std::uint64_t failed = local_ok ? 0u : 1u;
+		coollbm::mpi_allreduce_sum_uint64(&failed, 1u);
+		if(failed!=0u) local_ok = false;
+	}
+	if(!local_ok) {
 		disable_probes();
 		return false;
 	}
+	probe_total_count_ = (ulong)global_cells.size();
 	return probes_active();
 }
 
 void Solver::disable_probes() {
 	for(const auto& s : locals_) s->disable_probes();
+	probe_total_count_ = 0u;
 }
 
 bool Solver::probes_active() const {
-	for(const auto& s : locals_) if(s->has_probes()) return true;
-	return false;
+	return probe_total_count_>0u;
 }
 
 void Solver::sample_probes(vector<float>& samples) {
 	if(!probes_active()) fatal_error("Velocity probes were sampled before they were configured.");
-	ulong count = 0u;
 	for(const auto& s : locals_) {
-		for(const ulong slot : s->probes().slots) count = std::max(count, slot+1u);
 		s->sample_probes();
 		if(s->has_probes()) s->probes().velocity.download_async();
 	}
-	samples.assign((size_t)(3u*count), 0.0f);
+	samples.assign((size_t)(3u*probe_total_count_), 0.0f);
 	for(const auto& s : locals_) {
 		if(!s->has_probes()) continue;
 		s->synchronize();
@@ -442,11 +579,218 @@ void Solver::sample_probes(vector<float>& samples) {
 			for(uint c=0u; c<3u; ++c) samples[out+c] = p.velocity.component(c)[i];
 		}
 	}
+	if(distributed_ && !samples.empty()) {
+		constexpr std::size_t chunk = 64u*1024u*1024u;
+		for(std::size_t off=0u; off<samples.size(); off+=chunk) {
+			const std::size_t n = std::min(chunk, samples.size()-off);
+			coollbm::mpi_allreduce_sum_float(samples.data()+off, (std::uint32_t)n);
+		}
+	}
 }
 
 void Solver::voxelize(const Mesh& mesh, const uchar flag, const float3& rotation_center,
 	const float3& linear_velocity, const float3& rotational_velocity) {
 	voxelize_mesh(*this, mesh, flag, rotation_center, linear_velocity, rotational_velocity);
+}
+
+namespace {
+
+struct SolverCheckpointHeader {
+	std::uint32_t nx = 0u;
+	std::uint32_t ny = 0u;
+	std::uint32_t nz = 0u;
+	std::uint32_t dx = 0u;
+	std::uint32_t dy = 0u;
+	std::uint32_t dz = 0u;
+	std::uint32_t local_count = 0u;
+	std::uint32_t velocity_set = 0u;
+	std::uint32_t ddf_storage = 0u;
+	std::uint32_t thermal_enabled = 0u;
+	std::uint32_t thermal_set = 0u;
+	std::uint32_t reserved = 0u;
+	std::uint64_t step = 0u;
+	std::uint64_t reserved2 = 0u;
+};
+
+struct SubdomainCheckpointHeader {
+	std::uint64_t cells = 0u;
+	std::uint64_t ddf_bytes = 0u;
+	std::uint64_t thermal_ddf_bytes = 0u;
+	std::uint64_t density_bytes = 0u;
+	std::uint64_t velocity_bytes = 0u;
+	std::uint64_t temperature_bytes = 0u;
+	std::uint64_t ibm_force_bytes = 0u;
+};
+
+template<typename T>
+bool write_pod(std::ostream& out, const T& v) {
+	out.write(reinterpret_cast<const char*>(&v), static_cast<std::streamsize>(sizeof(T)));
+	return out.good();
+}
+
+template<typename T>
+bool read_pod(std::istream& in, T& v) {
+	in.read(reinterpret_cast<char*>(&v), static_cast<std::streamsize>(sizeof(T)));
+	return in.good();
+}
+
+} // namespace
+
+bool Solver::write_checkpoint_block(std::ostream& out, std::string& error) {
+	synchronize();
+	refresh_macros();
+	synchronize();
+
+	SolverCheckpointHeader hdr;
+	hdr.nx = grid_.size(0u);
+	hdr.ny = grid_.size(1u);
+	hdr.nz = grid_.size(2u);
+	hdr.dx = grid_.split(0u);
+	hdr.dy = grid_.split(1u);
+	hdr.dz = grid_.split(2u);
+	hdr.local_count = local_count();
+	hdr.velocity_set = features_.velocity_set;
+	hdr.ddf_storage = static_cast<std::uint32_t>(features_.storage);
+	hdr.thermal_enabled = features_.temperature_enabled ? 1u : 0u;
+	hdr.thermal_set = features_.temperature_set;
+	hdr.step = static_cast<std::uint64_t>(time());
+	if(!write_pod(out, hdr)) {
+		error = "Failed to write solver checkpoint header.";
+		return false;
+	}
+
+	std::vector<char> scratch;
+	for(const auto& s : locals_) {
+		FieldSet& f = s->fields();
+		SubdomainCheckpointHeader sh;
+		sh.cells = static_cast<std::uint64_t>(s->cells());
+		sh.ddf_bytes = f.ddf.allocated() ? f.ddf.bytes() : 0u;
+		sh.thermal_ddf_bytes = (features_.temperature_enabled && f.thermal_ddf.allocated()) ? f.thermal_ddf.bytes() : 0u;
+		sh.density_bytes = f.density.buffer().allocated() ? f.density.bytes() : 0u;
+		sh.velocity_bytes = f.velocity.buffer().allocated() ? f.velocity.bytes() : 0u;
+		sh.temperature_bytes = (features_.temperature_enabled && f.temperature.buffer().allocated()) ? f.temperature.bytes() : 0u;
+		sh.ibm_force_bytes = (features_.surface_ibm.enabled && f.ibm_force.allocated()) ? f.ibm_force.bytes() : 0u;
+		if(!write_pod(out, sh)) {
+			error = "Failed to write subdomain checkpoint header.";
+			return false;
+		}
+		auto dump_ushort = [&](const gpu::Buffer<ushort>& buf, const std::uint64_t nbytes, const char* label) -> bool {
+			if(nbytes == 0u) return true;
+			scratch.resize(static_cast<std::size_t>(nbytes));
+			buf.copy_to(reinterpret_cast<ushort*>(scratch.data()));
+			out.write(scratch.data(), static_cast<std::streamsize>(nbytes));
+			if(!out.good()) {
+				error = std::string("Failed to write checkpoint buffer: ") + label;
+				return false;
+			}
+			return true;
+		};
+		auto dump_float = [&](const gpu::Buffer<float>& buf, const std::uint64_t nbytes, const char* label) -> bool {
+			if(nbytes == 0u) return true;
+			scratch.resize(static_cast<std::size_t>(nbytes));
+			buf.copy_to(reinterpret_cast<float*>(scratch.data()));
+			out.write(scratch.data(), static_cast<std::streamsize>(nbytes));
+			if(!out.good()) {
+				error = std::string("Failed to write checkpoint buffer: ") + label;
+				return false;
+			}
+			return true;
+		};
+		if(!dump_ushort(f.ddf, sh.ddf_bytes, "ddf")) return false;
+		if(!dump_ushort(f.thermal_ddf, sh.thermal_ddf_bytes, "thermal_ddf")) return false;
+		if(!dump_float(f.density.buffer(), sh.density_bytes, "density")) return false;
+		if(!dump_float(f.velocity.buffer(), sh.velocity_bytes, "velocity")) return false;
+		if(!dump_float(f.temperature.buffer(), sh.temperature_bytes, "temperature")) return false;
+		if(!dump_float(f.ibm_force, sh.ibm_force_bytes, "ibm_force")) return false;
+	}
+	return true;
+}
+
+bool Solver::read_checkpoint_block(std::istream& in, ulong& restored_step, std::string& error) {
+	SolverCheckpointHeader hdr;
+	if(!read_pod(in, hdr)) {
+		error = "Failed to read solver checkpoint header (truncated or corrupt file).";
+		return false;
+	}
+	if(hdr.nx != grid_.size(0u) || hdr.ny != grid_.size(1u) || hdr.nz != grid_.size(2u) ||
+	   hdr.dx != grid_.split(0u) || hdr.dy != grid_.split(1u) || hdr.dz != grid_.split(2u) ||
+	   hdr.local_count != local_count()) {
+		error = "Checkpoint grid or GPU decomposition does not match current case configuration.";
+		return false;
+	}
+	if(hdr.velocity_set != features_.velocity_set ||
+	   hdr.ddf_storage != static_cast<std::uint32_t>(features_.storage) ||
+	   hdr.thermal_enabled != (features_.temperature_enabled ? 1u : 0u) ||
+	   (features_.temperature_enabled && hdr.thermal_set != features_.temperature_set)) {
+		error = "Checkpoint lattice model or precision does not match current case configuration.";
+		return false;
+	}
+
+	std::vector<char> scratch;
+	for(const auto& s : locals_) {
+		FieldSet& f = s->fields();
+		SubdomainCheckpointHeader sh;
+		if(!read_pod(in, sh)) {
+			error = "Failed to read subdomain checkpoint header.";
+			return false;
+		}
+		const std::uint64_t expect_ddf = f.ddf.allocated() ? f.ddf.bytes() : 0u;
+		const std::uint64_t expect_tddf = (features_.temperature_enabled && f.thermal_ddf.allocated()) ? f.thermal_ddf.bytes() : 0u;
+		const std::uint64_t expect_rho = f.density.buffer().allocated() ? f.density.bytes() : 0u;
+		const std::uint64_t expect_vel = f.velocity.buffer().allocated() ? f.velocity.bytes() : 0u;
+		const std::uint64_t expect_temp = (features_.temperature_enabled && f.temperature.buffer().allocated()) ? f.temperature.bytes() : 0u;
+		const std::uint64_t expect_ibm = (features_.surface_ibm.enabled && f.ibm_force.allocated()) ? f.ibm_force.bytes() : 0u;
+		if(sh.cells != static_cast<std::uint64_t>(s->cells()) ||
+		   sh.ddf_bytes != expect_ddf || sh.thermal_ddf_bytes != expect_tddf ||
+		   sh.density_bytes != expect_rho || sh.velocity_bytes != expect_vel ||
+		   sh.temperature_bytes != expect_temp || sh.ibm_force_bytes != expect_ibm) {
+			error = "Checkpoint subdomain buffer layout mismatch.";
+			return false;
+		}
+		auto load_ushort = [&](gpu::Buffer<ushort>& buf, const std::uint64_t nbytes, const char* label) -> bool {
+			if(nbytes == 0u) return true;
+			scratch.resize(static_cast<std::size_t>(nbytes));
+			in.read(scratch.data(), static_cast<std::streamsize>(nbytes));
+			if(!in.good()) {
+				error = std::string("Failed to read checkpoint buffer: ") + label;
+				return false;
+			}
+			buf.copy_from(reinterpret_cast<const ushort*>(scratch.data()));
+			return true;
+		};
+		auto load_float = [&](gpu::MirroredBuffer<float>& mbuf, const std::uint64_t nbytes, const char* label) -> bool {
+			if(nbytes == 0u) return true;
+			scratch.resize(static_cast<std::size_t>(nbytes));
+			in.read(scratch.data(), static_cast<std::streamsize>(nbytes));
+			if(!in.good()) {
+				error = std::string("Failed to read checkpoint buffer: ") + label;
+				return false;
+			}
+			if(mbuf.has_host() && mbuf.bytes() == nbytes) {
+				std::memcpy(mbuf.data(), scratch.data(), static_cast<std::size_t>(nbytes));
+			}
+			mbuf.buffer().copy_from(reinterpret_cast<const float*>(scratch.data()));
+			return true;
+		};
+		if(!load_ushort(f.ddf, sh.ddf_bytes, "ddf")) return false;
+		if(!load_ushort(f.thermal_ddf, sh.thermal_ddf_bytes, "thermal_ddf")) return false;
+		if(!load_float(f.density, sh.density_bytes, "density")) return false;
+		if(!load_float(f.velocity, sh.velocity_bytes, "velocity")) return false;
+		if(!load_float(f.temperature, sh.temperature_bytes, "temperature")) return false;
+		if(sh.ibm_force_bytes > 0u) {
+			scratch.resize(static_cast<std::size_t>(sh.ibm_force_bytes));
+			in.read(scratch.data(), static_cast<std::streamsize>(sh.ibm_force_bytes));
+			if(!in.good()) {
+				error = "Failed to read checkpoint buffer: ibm_force";
+				return false;
+			}
+			f.ibm_force.copy_from(reinterpret_cast<const float*>(scratch.data()));
+		}
+		s->set_clock(static_cast<ulong>(hdr.step));
+	}
+	synchronize();
+	restored_step = static_cast<ulong>(hdr.step);
+	return true;
 }
 
 } // namespace coollbm::solver

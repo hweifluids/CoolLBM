@@ -6,6 +6,7 @@
 #include "types.hpp"
 #include "../coollbm_mpi.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -13,6 +14,8 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace coollbm {
@@ -41,38 +44,68 @@ inline void sleep(const double seconds) {
 // thread and with its own copy of the loop body. Per-worker accumulators
 // indexed by t therefore always see the same indices. threads==0 runs nothing.
 namespace detail {
-template<typename Body> inline void run_static_blocks(const ulong count, const uint threads, const Body& body) {
+template<typename Body> inline void run_static_blocks(const ulong count, const uint threads, Body&& body) {
+	if(count==0ull || threads==0u) return;
+	if(threads==1u || count==1ull) {
+		const uint last_t = threads==1u ? 0u : (threads-1u);
+		const ulong first = count*(ulong)last_t/(ulong)threads;
+		const ulong last = count*(ulong)(last_t+1u)/(ulong)threads;
+		auto local_body = body;
+		for(ulong n=first; n<last; ++n) local_body(n, last_t);
+		return;
+	}
 	std::vector<std::thread> workers;
-	workers.reserve(threads);
-	for(uint t=0u; t<threads; t++) {
+	workers.reserve(threads-1u);
+	bool have_local = false;
+	ulong local_first = 0ull, local_last = 0ull;
+	uint local_t = 0u;
+	for(uint t=0u; t<threads; ++t) {
 		const ulong first = count*(ulong)t/(ulong)threads;
 		const ulong last = count*(ulong)(t+1u)/(ulong)threads;
-		workers.emplace_back([body, first, last, t]() {
-			for(ulong n=first; n<last; n++) body(n, t);
+		if(first>=last) continue;
+		if(!have_local) {
+			have_local = true;
+			local_first = first;
+			local_last = last;
+			local_t = t;
+			continue;
+		}
+		workers.emplace_back([fn = body, first, last, t]() mutable {
+			for(ulong n=first; n<last; ++n) fn(n, t);
 		});
+	}
+	if(have_local) {
+		auto local_body = body;
+		for(ulong n=local_first; n<local_last; ++n) local_body(n, local_t);
 	}
 	for(std::thread& worker : workers) worker.join();
 }
-inline uint default_thread_count() { return (uint)std::thread::hardware_concurrency(); }
+inline uint default_thread_count() { return std::max(1u, (uint)std::thread::hardware_concurrency()); }
 } // namespace detail
 
-inline void parallel_for(const uint N, const uint threads, std::function<void(uint, uint)> lambda) { // lambda(n, t)
-	detail::run_static_blocks(N, threads, [lambda](const ulong n, const uint t) { lambda((uint)n, t); });
+template<typename Fn>
+inline void parallel_for(const uint N, const uint threads, Fn&& lambda) {
+	if constexpr(std::is_invocable_v<Fn&, uint, uint>) {
+		detail::run_static_blocks((ulong)N, threads, [fn = std::forward<Fn>(lambda)](const ulong n, const uint t) mutable { fn((uint)n, t); });
+	} else {
+		detail::run_static_blocks((ulong)N, threads, [fn = std::forward<Fn>(lambda)](const ulong n, const uint) mutable { fn((uint)n); });
+	}
 }
-inline void parallel_for(const uint N, const uint threads, std::function<void(uint)> lambda) { // lambda(n)
-	detail::run_static_blocks(N, threads, [lambda](const ulong n, const uint) { lambda((uint)n); });
+template<typename Fn>
+inline void parallel_for(const uint N, Fn&& lambda) {
+	parallel_for(N, detail::default_thread_count(), std::forward<Fn>(lambda));
 }
-inline void parallel_for(const uint N, std::function<void(uint)> lambda) {
-	parallel_for(N, detail::default_thread_count(), lambda);
+template<typename Fn>
+inline void parallel_for(const ulong N, const uint threads, Fn&& lambda) {
+	if constexpr(std::is_invocable_v<Fn&, ulong, uint>) {
+		detail::run_static_blocks(N, threads, [fn = std::forward<Fn>(lambda)](const ulong n, const uint t) mutable { fn(n, t); });
+	} else {
+		detail::run_static_blocks(N, threads, [fn = std::forward<Fn>(lambda)](const ulong n, const uint) mutable { fn(n); });
+	}
 }
-inline void parallel_for(const ulong N, const uint threads, std::function<void(ulong, uint)> lambda) { // lambda(n, t)
-	detail::run_static_blocks(N, threads, [lambda](const ulong n, const uint t) { lambda(n, t); });
-}
-inline void parallel_for(const ulong N, const uint threads, std::function<void(ulong)> lambda) { // lambda(n)
-	detail::run_static_blocks(N, threads, [lambda](const ulong n, const uint) { lambda(n); });
-}
-inline void parallel_for(const ulong N, std::function<void(ulong)> lambda) {
-	parallel_for(N, detail::default_thread_count(), lambda);
+template<typename Fn>
+inline void parallel_for(const ulong N, Fn&& lambda) {
+	parallel_for(N, detail::default_thread_count(), std::forward<Fn>(lambda));
 }
 
 // ---- paths and files ---------------------------------------------------------------

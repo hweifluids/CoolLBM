@@ -43,6 +43,7 @@ CUevent create_event(DeviceState& owner);
 void destroy_event(DeviceState* owner, CUevent event);
 void zero_device(DeviceState& owner, CUdeviceptr address, std::uint64_t bytes);
 void zero_device_async(DeviceState& owner, CUdeviceptr address, std::uint64_t bytes);
+void device_to_device_async(DeviceState& owner, CUdeviceptr target, CUdeviceptr source, std::size_t bytes);
 void to_host(DeviceState& owner, void* target, CUdeviceptr source, std::size_t bytes, bool queued);
 void to_device(DeviceState& owner, CUdeviceptr target, const void* source, std::size_t bytes, bool queued);
 
@@ -164,9 +165,25 @@ public:
 	void copy_from(const T* const host) {
 		if(allocated()) detail::to_device(*owner_, address_, host, (std::size_t)bytes(), false);
 	}
+	// Synchronous download of size() elements into ordinary host memory.
+	void copy_to(T* const host) const {
+		if(allocated()) detail::to_host(*owner_, host, address_, (std::size_t)bytes(), false);
+	}
+	// Synchronous download of [first, first+elements) into ordinary host memory.
+	void copy_range_to(const std::uint64_t first, const std::uint64_t elements, T* const host) const {
+		const std::uint64_t begin = std::min(first, size());
+		const std::uint64_t n = std::min(elements, size()-begin);
+		if(allocated() && n>0u) detail::to_host(*owner_, host, address_of(begin), (std::size_t)(n*sizeof(T)), false);
+	}
 	// Queue an asynchronous zero-fill of the device allocation on the compute stream.
 	void zero_async() {
 		if(allocated()) detail::zero_device_async(*owner_, address_, bytes());
+	}
+	// Queue an asynchronous device-to-device copy from another buffer on the same device.
+	void copy_from_device_async(const Buffer<T>& source) {
+		if(!allocated() || !source.allocated()) return;
+		if(bytes()!=source.bytes()) fatal_error("Device-to-device copy requires matching buffer byte counts.");
+		detail::device_to_device_async(*owner_, address_, source.address(), (std::size_t)bytes());
 	}
 
 	void release() {
@@ -211,12 +228,12 @@ public:
 	MirroredBuffer(const Device& device, const std::uint64_t count, const uint components, const HostOnDemand later)
 		: buffer_(device, count, components, Init::zero), later_(later.kind) {}
 
-	// Create the host mirror of an on-demand buffer. It starts zeroed, which is
-	// what the device holds as long as nothing was uploaded through a mirror.
-	void attach_host() {
+	// Create the host mirror of an on-demand buffer. Pass zero_fill=false when
+	// the caller immediately overwrites the mirror via download().
+	void attach_host(const bool zero_fill=true) {
 		if(has_host() || !buffer_.allocated()) return;
 		host_ = HostMirror<T>(buffer_.shared_owner(), size(), later_);
-		std::fill(host_.data(), host_.data()+size(), T());
+		if(zero_fill) std::fill(host_.data(), host_.data()+size(), T());
 	}
 
 	Buffer<T>& buffer() { return buffer_; }

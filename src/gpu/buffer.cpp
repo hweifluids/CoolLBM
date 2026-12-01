@@ -124,6 +124,13 @@ void zero_device_async(DeviceState& owner, const CUdeviceptr address, const std:
 	check(cuMemsetD8Async(address, 0u, (std::size_t)bytes, owner.stream), "cuMemsetD8Async");
 }
 
+void device_to_device_async(DeviceState& owner, const CUdeviceptr target, const CUdeviceptr source,
+	const std::size_t bytes) {
+	if(bytes==0u) return;
+	make_current(owner.context);
+	check(cuMemcpyDtoDAsync(target, source, bytes, owner.stream), "cuMemcpyDtoDAsync");
+}
+
 void to_host(DeviceState& owner, void* const target, const CUdeviceptr source,
 	const std::size_t bytes, const bool queued) {
 	make_current(owner.context);

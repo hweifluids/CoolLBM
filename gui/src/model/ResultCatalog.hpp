@@ -27,6 +27,15 @@ struct ResultEntry {
     QVector<ResultQuantity> quantities;
 };
 
+struct CheckpointInfo {
+    bool valid = false;
+    QString filePath;
+    std::uint64_t step = 0u;
+    double timeS = 0.0;
+    std::array<std::uint32_t, 3> baseGrid = {0u, 0u, 0u};
+    std::uint32_t numLevels = 1u;
+};
+
 class ResultCatalog {
 public:
     bool loadFromDirectory(const QString& resultsDir);
@@ -36,8 +45,11 @@ public:
     QVector<ResultEntry> fieldEntries() const;
     QVector<ResultEntry> particleEntries() const;
     QVector<ResultEntry> probeCsvEntries() const;
+    QString latestMonitorCsvPath() const;
     QString latestFieldPath() const;
     QString latestAveragePath() const;
+    CheckpointInfo latestCheckpoint() const;
+    static CheckpointInfo inspectCheckpoint(const QString& filePath);
 
 private:
     QString rootDir_;

@@ -261,7 +261,7 @@ bool parse_geometry_entry(const TomlValue& tbl, const std::size_t idx,
     const std::string sec = "geometry[" + std::to_string(idx) + "]";
     static const std::set<std::string> allowed = {
         "type", "name", "min", "max", "center", "size", "radius", "height",
-        "axis", "tessellation", "file", "translate", "scale",
+        "axis", "tessellation", "file", "translate", "rotate", "rotate_deg", "scale",
         "velocity", "angular_velocity", "surface_ibm", "flag", "temperature"
     };
     if (!validate_allowed_keys(tbl, sec, allowed, error)) return false;
@@ -314,6 +314,11 @@ bool parse_geometry_entry(const TomlValue& tbl, const std::size_t idx,
 
     if (!read_string(tbl, "file", g.file, error)) return false;
     if (!read_vec3_double(tbl, "translate", g.translate, error)) return false;
+    bool has_rot = false;
+    if (!read_vec3_double(tbl, "rotate_deg", g.rotate_deg, has_rot, error)) return false;
+    if (!has_rot) {
+        if (!read_vec3_double(tbl, "rotate", g.rotate_deg, error)) return false;
+    }
     if (!read_double(tbl, "scale", g.scale, error)) return false;
     if (!read_vec3_double(tbl, "velocity", g.velocity, error)) return false;
     if (!read_vec3_double(tbl, "angular_velocity", g.angular_velocity, error)) return false;
@@ -455,6 +460,11 @@ bool resolve_and_validate(CoolLBMDeck& deck, std::string& error) {
             error = "[domain]: 'resolution = [Nx, Ny, Nz]' is required when units.mode = \"lattice\"";
             return false;
         }
+        if (!(deck.lbm_reference_velocity > 0.0 && deck.lbm_reference_velocity < 0.3) ||
+            !std::isfinite(deck.lbm_reference_velocity)) {
+            error = "[units]: 'lbm_reference_velocity' must be in (0, 0.3)";
+            return false;
+        }
         deck.resolved_grid = deck.resolution;
         deck.resolved_dx = 1.0;
         deck.resolved_dt = 1.0;
@@ -472,12 +482,17 @@ bool resolve_and_validate(CoolLBMDeck& deck, std::string& error) {
             error = "[units]: 'reference_velocity' must be positive in SI mode";
             return false;
         }
-        if (!(deck.lbm_reference_velocity > 0.0 && deck.lbm_reference_velocity < 0.3)) {
+        if (!(deck.lbm_reference_velocity > 0.0 && deck.lbm_reference_velocity < 0.3) ||
+            !std::isfinite(deck.lbm_reference_velocity)) {
             error = "[units]: 'lbm_reference_velocity' must be in (0, 0.3)";
             return false;
         }
-        if (!(deck.density > 0.0)) {
+        if (!(deck.density > 0.0) || !std::isfinite(deck.density)) {
             error = "[units]: 'density' must be positive";
+            return false;
+        }
+        if (!(deck.temperature_scale > 0.0) || !std::isfinite(deck.temperature_scale)) {
+            error = "[units]: 'temperature_scale' must be positive";
             return false;
         }
         if (!deck.has_size) {
@@ -522,17 +537,6 @@ bool resolve_and_validate(CoolLBMDeck& deck, std::string& error) {
             return false;
         }
 
-        // Round grid dimensions down to multiples of gpu_split if needed? Better: require exact divisibility
-        // or warn? Validate explicitly so users get exact predictable grids.
-        for (int k = 0; k < 3; ++k) {
-            if (deck.resolved_grid[k] < 2u * deck.gpu_split[k]) {
-                error = "[domain]: grid dimension must be >= 2 * gpu_split along every axis";
-                return false;
-            }
-            // Align to multiple of gpu_split (matching Solver::Decomposition::fitted)
-            deck.resolved_grid[k] = (deck.resolved_grid[k] / deck.gpu_split[k]) * deck.gpu_split[k];
-        }
-
         deck.resolved_u_scale = deck.lbm_reference_velocity / deck.reference_velocity;
         deck.resolved_dt = deck.resolved_dx * deck.resolved_u_scale;
         const double nu_scale = deck.resolved_dt / (deck.resolved_dx * deck.resolved_dx);
@@ -556,6 +560,30 @@ bool resolve_and_validate(CoolLBMDeck& deck, std::string& error) {
             error = "[time]: specify 'steps' or 'duration'";
             return false;
         }
+    }
+
+    // Validate and align grid dimensions against gpu_split in both SI and Lattice modes.
+    for (int k = 0; k < 3; ++k) {
+        if (deck.gpu_split[k] == 0u) {
+            error = "[domain]: all components of 'gpu_split' must be >= 1";
+            return false;
+        }
+        if (deck.resolved_grid[k] < 2u * deck.gpu_split[k]) {
+            error = "[domain]: grid dimension must be >= 2 * gpu_split along every axis";
+            return false;
+        }
+        // Align to multiple of gpu_split (matching Solver::Decomposition::fitted)
+        deck.resolved_grid[k] = (deck.resolved_grid[k] / deck.gpu_split[k]) * deck.gpu_split[k];
+    }
+
+    if (!std::isfinite(deck.checkpoint_interval_minutes) || deck.checkpoint_interval_minutes < 0.0) {
+        error = "[output]: checkpoint_interval_minutes must be finite and >= 0";
+        return false;
+    }
+    if (deck.stop_residual_u.has_value() &&
+        (!std::isfinite(*deck.stop_residual_u) || *deck.stop_residual_u < 0.0)) {
+        error = "[stopping]: residual_u must be finite and >= 0";
+        return false;
     }
 
     if (!(deck.resolved_nu_lbm > 0.0) || !std::isfinite(deck.resolved_nu_lbm)) {
@@ -647,6 +675,19 @@ bool resolve_and_validate(CoolLBMDeck& deck, std::string& error) {
     if (deck.output_prefix.empty()) {
         deck.output_prefix = deck.case_name;
     }
+    if (deck.output_stride == 0u) {
+        error = "[output]: stride must be >= 1";
+        return false;
+    }
+    if (deck.output_clip_enabled) {
+        for (int a = 0; a < 3; ++a) {
+            if (!(std::isfinite(deck.output_clip_min[a]) && std::isfinite(deck.output_clip_max[a])) ||
+                deck.output_clip_max[a] <= deck.output_clip_min[a]) {
+                error = "[output]: clip_max must be strictly greater than clip_min on all 3 axes";
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -664,7 +705,8 @@ bool parse_coollbm_deck_text(const std::string& text,
     static const std::set<std::string> top_allowed = {
         "case", "units", "domain", "lattice", "time", "physics",
         "initial", "boundaries", "geometry", "nesting",
-        "particles", "probes", "statistics", "output"
+        "particles", "probes", "statistics", "output",
+        "aerodynamics", "stopping"
     };
     if (!validate_allowed_keys(root, "root", top_allowed, error)) return false;
 
@@ -809,7 +851,7 @@ bool parse_coollbm_deck_text(const std::string& text,
         if (const TomlValue* s = t->find("sgs")) {
             if (!validate_allowed_keys(*s, "physics.sgs", {
                     "enabled", "cs", "cs_squared", "scalar_coupling",
-                    "turbulent_prandtl", "diagnostics_interval"}, error)) return false;
+                    "turbulent_prandtl", "fixed_eddy_viscosity", "diagnostics_interval"}, error)) return false;
             if (!read_bool(*s, "enabled", deck.sgs.enabled, error)) return false;
             double cs = 0.0, cs2 = 0.0;
             bool has_cs = false, has_cs2 = false;
@@ -831,26 +873,37 @@ bool parse_coollbm_deck_text(const std::string& text,
             if (!read_double(*s, "turbulent_prandtl", prt, error)) return false;
             if (!(prt > 0.0)) { error = "[physics.sgs]: turbulent_prandtl must be positive"; return false; }
             deck.sgs.turbulent_prandtl = static_cast<float>(prt);
+            double fixed_nu_t = deck.sgs.fixed_eddy_viscosity;
+            bool has_fixed_nu_t = false;
+            if (!read_double(*s, "fixed_eddy_viscosity", fixed_nu_t, has_fixed_nu_t, error)) return false;
+            if (has_fixed_nu_t) {
+                if (!std::isfinite(fixed_nu_t)) { error = "[physics.sgs]: fixed_eddy_viscosity must be finite"; return false; }
+                deck.sgs.fixed_eddy_viscosity = static_cast<float>(fixed_nu_t);
+            }
             if (!read_u64(*s, "diagnostics_interval", deck.sgs_diagnostics_interval, error)) return false;
         }
 
         if (const TomlValue* w = t->find("wall_model")) {
             if (!validate_allowed_keys(*w, "physics.wall_model", {
                     "enabled", "kappa", "smooth_wall_b", "z0_horizontal",
-                    "z0_vertical", "sgs_layers", "apply_to_ibm"}, error)) return false;
+                    "z0_vertical", "molecular_nu_m2_s", "sgs_layers", "apply_to_ibm"}, error)) return false;
             if (!read_bool(*w, "enabled", deck.wall_model.enabled, error)) return false;
             double kappa = deck.wall_model.kappa, b = deck.wall_model.smooth_wall_B;
             double z0h = deck.wall_model.z0_ground_m, z0v = deck.wall_model.z0_building_m;
+            double mol_nu = deck.wall_model.molecular_nu_m2_s;
             if (!read_double(*w, "kappa", kappa, error)) return false;
             if (!read_double(*w, "smooth_wall_b", b, error)) return false;
             if (!read_double(*w, "z0_horizontal", z0h, error)) return false;
             if (!read_double(*w, "z0_vertical", z0v, error)) return false;
+            if (!read_double(*w, "molecular_nu_m2_s", mol_nu, error)) return false;
             if (!(kappa > 0.0 && kappa <= 1.0)) { error = "[physics.wall_model]: kappa must be in (0, 1]"; return false; }
             if (z0h < 0.0 || z0v < 0.0) { error = "[physics.wall_model]: roughness lengths must be >= 0"; return false; }
+            if (!(mol_nu > 0.0) || !std::isfinite(mol_nu)) { error = "[physics.wall_model]: molecular_nu_m2_s must be positive"; return false; }
             deck.wall_model.kappa = static_cast<float>(kappa);
             deck.wall_model.smooth_wall_B = static_cast<float>(b);
             deck.wall_model.z0_ground_m = static_cast<float>(z0h);
             deck.wall_model.z0_building_m = static_cast<float>(z0v);
+            deck.wall_model.molecular_nu_m2_s = static_cast<float>(mol_nu);
             std::uint64_t layers = deck.wall_model.sgs_layers;
             if (!read_u64(*w, "sgs_layers", layers, error)) return false;
             deck.wall_model.sgs_layers = static_cast<uint>(layers);
@@ -1046,8 +1099,8 @@ bool parse_coollbm_deck_text(const std::string& text,
     if (const TomlValue* p = root.find("particles")) {
         if (!validate_allowed_keys(*p, "particles", {
                 "enabled", "mode", "integrator", "seed_file", "release_time",
-                "release_interval", "automatic_spacing", "output_interval",
-                "lifetime", "max_particles"}, error)) return false;
+                "release_interval", "automatic_spacing", "automatic_min", "automatic_max",
+                "output_interval", "lifetime", "max_particles"}, error)) return false;
         if (!read_bool(*p, "enabled", deck.particles.enabled, error)) return false;
         std::string mode_str, integ_str;
         if (!read_string(*p, "mode", mode_str, error)) return false;
@@ -1078,6 +1131,12 @@ bool parse_coollbm_deck_text(const std::string& text,
         std::array<double, 3> sp = {0.0, 0.0, 0.0};
         if (!read_vec3_double(*p, "automatic_spacing", sp, present, error)) return false;
         if (present) deck.particles.automatic_spacing_m = sp;
+        std::array<double, 3> amin = {0.0, 0.0, 0.0};
+        if (!read_vec3_double(*p, "automatic_min", amin, present, error)) return false;
+        if (present) deck.particles.automatic_min_m = amin;
+        std::array<double, 3> amax = {0.0, 0.0, 0.0};
+        if (!read_vec3_double(*p, "automatic_max", amax, present, error)) return false;
+        if (present) deck.particles.automatic_max_m = amax;
         if (!read_double(*p, "output_interval", val, present, error)) return false;
         if (present) deck.particles.output_interval_s = val;
         if (!read_double(*p, "lifetime", val, present, error)) return false;
@@ -1142,7 +1201,9 @@ bool parse_coollbm_deck_text(const std::string& text,
     if (const TomlValue* o = root.find("output")) {
         if (!validate_allowed_keys(*o, "output", {
                 "directory", "prefix", "vtk", "vtkhdf", "netcdf", "raw_vtk",
-                "unsteady_interval", "unsteady_start_step"}, error)) return false;
+                "unsteady_interval", "unsteady_start_step",
+                "clip_enabled", "clip_min", "clip_max", "stride",
+                "checkpoint_interval_steps", "checkpoint_interval_minutes", "checkpoint_keep_count"}, error)) return false;
         if (!read_string(*o, "directory", deck.output_dir, error)) return false;
         if (!read_string(*o, "prefix", deck.output_prefix, error)) return false;
         if (!read_bool(*o, "vtk", deck.output_vtk, error)) return false;
@@ -1151,6 +1212,48 @@ bool parse_coollbm_deck_text(const std::string& text,
         if (!read_bool(*o, "raw_vtk", deck.output_raw_vtk, error)) return false;
         if (!read_u64(*o, "unsteady_interval", deck.unsteady_interval, error)) return false;
         if (!read_u64(*o, "unsteady_start_step", deck.unsteady_start_step, error)) return false;
+        if (!read_bool(*o, "clip_enabled", deck.output_clip_enabled, error)) return false;
+        if (!read_vec3_double(*o, "clip_min", deck.output_clip_min, error)) return false;
+        if (!read_vec3_double(*o, "clip_max", deck.output_clip_max, error)) return false;
+        std::uint64_t stride_val = deck.output_stride;
+        if (!read_u64(*o, "stride", stride_val, error)) return false;
+        deck.output_stride = static_cast<std::uint32_t>(std::min<std::uint64_t>(stride_val, 64u));
+        if (!read_u64(*o, "checkpoint_interval_steps", deck.checkpoint_interval_steps, error)) return false;
+        if (!read_double(*o, "checkpoint_interval_minutes", deck.checkpoint_interval_minutes, error)) return false;
+        std::uint64_t keep_val = deck.checkpoint_keep_count;
+        if (!read_u64(*o, "checkpoint_keep_count", keep_val, error)) return false;
+        deck.checkpoint_keep_count = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(keep_val, 1u, 16u));
+    }
+
+    // [aerodynamics]
+    if (const TomlValue* a = root.find("aerodynamics")) {
+        if (!validate_allowed_keys(*a, "aerodynamics", {
+                "ref_area", "ref_length", "flow_dir", "lift_dir", "moment_center"}, error)) return false;
+        if (!read_double(*a, "ref_area", deck.aero_ref_area, error)) return false;
+        if (!read_double(*a, "ref_length", deck.aero_ref_length, error)) return false;
+        if (!read_vec3_double(*a, "flow_dir", deck.aero_flow_dir, error)) return false;
+        if (!read_vec3_double(*a, "lift_dir", deck.aero_lift_dir, error)) return false;
+        if (!read_vec3_double(*a, "moment_center", deck.aero_moment_center, error)) return false;
+    }
+
+    // [stopping]
+    if (const TomlValue* sp = root.find("stopping")) {
+        if (!validate_allowed_keys(*sp, "stopping", {
+                "residual_u", "residual_patience", "max_mach_guard"}, error)) return false;
+        double ru = 0.0;
+        bool has_ru = false;
+        if (!read_double(*sp, "residual_u", ru, has_ru, error)) return false;
+        if (has_ru) {
+            if (!std::isfinite(ru) || ru < 0.0) {
+                error = "[stopping]: residual_u must be finite and >= 0";
+                return false;
+            }
+            if (ru > 0.0) deck.stop_residual_u = ru;
+        }
+        std::uint64_t pat = deck.stop_residual_patience;
+        if (!read_u64(*sp, "residual_patience", pat, error)) return false;
+        deck.stop_residual_patience = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(pat, 1u, 1000u));
+        if (!read_double(*sp, "max_mach_guard", deck.stop_max_mach_guard, error)) return false;
     }
 
     return resolve_and_validate(deck, error);
@@ -1251,6 +1354,8 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
         out << "density = " << toml_num(deck.density) << "\n";
         out << "reference_temperature = " << toml_num(deck.reference_temperature) << "\n";
         out << "temperature_scale = " << toml_num(deck.temperature_scale) << "\n";
+    } else {
+        out << "lbm_reference_velocity = " << toml_num(deck.lbm_reference_velocity) << "\n";
     }
     out << "\n";
 
@@ -1321,6 +1426,9 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
     out << "cs = " << toml_num(deck.sgs.smagorinsky_constant) << "\n";
     out << "scalar_coupling = " << (deck.sgs.scalar_coupling ? "true" : "false") << "\n";
     out << "turbulent_prandtl = " << toml_num(deck.sgs.turbulent_prandtl) << "\n";
+    if (deck.sgs.fixed_eddy_viscosity >= 0.0f) {
+        out << "fixed_eddy_viscosity = " << toml_num(deck.sgs.fixed_eddy_viscosity) << "\n";
+    }
     out << "diagnostics_interval = " << deck.sgs_diagnostics_interval << "\n\n";
 
     out << "[physics.wall_model]\n";
@@ -1329,6 +1437,7 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
     out << "smooth_wall_b = " << toml_num(deck.wall_model.smooth_wall_B) << "\n";
     out << "z0_horizontal = " << toml_num(deck.wall_model.z0_ground_m) << "\n";
     out << "z0_vertical = " << toml_num(deck.wall_model.z0_building_m) << "\n";
+    out << "molecular_nu_m2_s = " << toml_num(deck.wall_model.molecular_nu_m2_s) << "\n";
     out << "sgs_layers = " << deck.wall_model.sgs_layers << "\n";
     out << "apply_to_ibm = " << (deck.wall_model.surface_ibm ? "true" : "false") << "\n\n";
 
@@ -1453,6 +1562,9 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
             out << "translate = " << toml_vec3(g.translate) << "\n";
             out << "scale = " << toml_num(g.scale) << "\n";
         }
+        if (g.rotate_deg[0] != 0.0 || g.rotate_deg[1] != 0.0 || g.rotate_deg[2] != 0.0) {
+            out << "rotate_deg = " << toml_vec3(g.rotate_deg) << "\n";
+        }
         if (g.velocity[0] != 0.0 || g.velocity[1] != 0.0 || g.velocity[2] != 0.0) {
             out << "velocity = " << toml_vec3(g.velocity) << "\n";
         }
@@ -1489,6 +1601,8 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
         if (deck.particles.release_time_s.has_value()) out << "release_time = " << toml_num(*deck.particles.release_time_s) << "\n";
         if (deck.particles.release_interval_s.has_value()) out << "release_interval = " << toml_num(*deck.particles.release_interval_s) << "\n";
         if (deck.particles.automatic_spacing_m.has_value()) out << "automatic_spacing = " << toml_vec3(*deck.particles.automatic_spacing_m) << "\n";
+        if (deck.particles.automatic_min_m.has_value()) out << "automatic_min = " << toml_vec3(*deck.particles.automatic_min_m) << "\n";
+        if (deck.particles.automatic_max_m.has_value()) out << "automatic_max = " << toml_vec3(*deck.particles.automatic_max_m) << "\n";
         if (deck.particles.output_interval_s.has_value()) out << "output_interval = " << toml_num(*deck.particles.output_interval_s) << "\n";
         if (deck.particles.lifetime_s.has_value()) out << "lifetime = " << toml_num(*deck.particles.lifetime_s) << "\n";
         out << "max_particles = " << deck.particles.max_particles << "\n\n";
@@ -1534,6 +1648,44 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
     out << "raw_vtk = " << (deck.output_raw_vtk ? "true" : "false") << "\n";
     out << "unsteady_interval = " << deck.unsteady_interval << "\n";
     out << "unsteady_start_step = " << deck.unsteady_start_step << "\n";
+    if (deck.output_clip_enabled) {
+        out << "clip_enabled = true\n";
+        out << "clip_min = " << toml_vec3(deck.output_clip_min) << "\n";
+        out << "clip_max = " << toml_vec3(deck.output_clip_max) << "\n";
+    }
+    if (deck.output_stride > 1u) {
+        out << "stride = " << deck.output_stride << "\n";
+    }
+    if (deck.checkpoint_interval_steps > 0u) {
+        out << "checkpoint_interval_steps = " << deck.checkpoint_interval_steps << "\n";
+    }
+    if (deck.checkpoint_interval_minutes > 0.0) {
+        out << "checkpoint_interval_minutes = " << toml_num(deck.checkpoint_interval_minutes) << "\n";
+    }
+    if (deck.checkpoint_keep_count != 2u) {
+        out << "checkpoint_keep_count = " << deck.checkpoint_keep_count << "\n";
+    }
+
+    if (deck.aero_ref_area > 0.0 || deck.aero_ref_length != 1.0 ||
+        deck.aero_flow_dir[0] != 1.0 || deck.aero_flow_dir[1] != 0.0 || deck.aero_flow_dir[2] != 0.0 ||
+        deck.aero_lift_dir[0] != 0.0 || deck.aero_lift_dir[1] != 0.0 || deck.aero_lift_dir[2] != 1.0 ||
+        deck.aero_moment_center[0] != 0.0 || deck.aero_moment_center[1] != 0.0 || deck.aero_moment_center[2] != 0.0) {
+        out << "\n[aerodynamics]\n";
+        out << "ref_area = " << toml_num(deck.aero_ref_area) << "\n";
+        out << "ref_length = " << toml_num(deck.aero_ref_length) << "\n";
+        out << "flow_dir = " << toml_vec3(deck.aero_flow_dir) << "\n";
+        out << "lift_dir = " << toml_vec3(deck.aero_lift_dir) << "\n";
+        out << "moment_center = " << toml_vec3(deck.aero_moment_center) << "\n";
+    }
+
+    if (deck.stop_residual_u.has_value() || deck.stop_max_mach_guard != 0.65 || deck.stop_residual_patience != 5u) {
+        out << "\n[stopping]\n";
+        if (deck.stop_residual_u.has_value()) {
+            out << "residual_u = " << toml_num(*deck.stop_residual_u) << "\n";
+        }
+        out << "residual_patience = " << deck.stop_residual_patience << "\n";
+        out << "max_mach_guard = " << toml_num(deck.stop_max_mach_guard) << "\n";
+    }
 
     return out.str();
 }

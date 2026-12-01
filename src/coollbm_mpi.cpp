@@ -405,6 +405,15 @@ void mpi_allgather_equal_bytes(
 	}
 	std::lock_guard<std::recursive_mutex> mpi_lock(
 		state.simulation_call_mutex);
+	if(bytes_per_rank<=(std::uint64_t)INT_MAX) {
+		mpi_check(
+			MPI_Allgather(
+				send_buffer, (int)bytes_per_rank, MPI_BYTE,
+				receive_buffer, (int)bytes_per_rank, MPI_BYTE,
+				state.simulation_communicator),
+			"MPI_Allgather(field gather)");
+		return;
+	}
 	char* output = static_cast<char*>(receive_buffer);
 	std::memcpy(
 		output+(std::uint64_t)state.rank*bytes_per_rank,
@@ -444,11 +453,20 @@ void mpi_gather_equal_bytes(
 	}
 	std::lock_guard<std::recursive_mutex> mpi_lock(
 		state.graphics_call_mutex);
+	if(state.rank==0 && receive_buffer_on_root==nullptr)
+		mpi_abort_with_message(
+			"root receive buffer is null in mpi_gather_equal_bytes");
+	if(bytes_per_rank<=(std::uint64_t)INT_MAX) {
+		mpi_check(
+			MPI_Gather(
+				send_buffer, (int)bytes_per_rank, MPI_BYTE,
+				receive_buffer_on_root, (int)bytes_per_rank, MPI_BYTE,
+				0, state.graphics_communicator),
+			"MPI_Gather(root gather)");
+		return;
+	}
 	constexpr int gather_tag = 31017;
 	if(state.rank==0) {
-		if(receive_buffer_on_root==nullptr)
-			mpi_abort_with_message(
-				"root receive buffer is null in mpi_gather_equal_bytes");
 		char* output = static_cast<char*>(receive_buffer_on_root);
 		std::memcpy(output, send_buffer, (std::size_t)bytes_per_rank);
 		for(int source=1; source<state.size; ++source) {
@@ -563,34 +581,24 @@ bool mpi_synchronize_graphics_control(
 		*all_render_ready = local_render_ready;
 		return local_running;
 	}
-	const unsigned int local[2] = {
-		local_running ? 1u : 0u,
-		local_render_ready ? 1u : 0u
+	const unsigned long long session = (unsigned long long)local_session_id;
+	const unsigned long long local[4] = {
+		local_running ? 1ull : 0ull,
+		local_render_ready ? 1ull : 0ull,
+		session,
+		~session
 	};
-	unsigned int global[2] = {};
-	unsigned long long session_min =
-		(unsigned long long)local_session_id;
-	unsigned long long session_max = session_min;
+	unsigned long long global[4] = {};
 	std::lock_guard<std::recursive_mutex> mpi_lock(
 		state.graphics_call_mutex);
 	mpi_check(
 		MPI_Allreduce(
-			local, global, 2, MPI_UNSIGNED, MPI_MIN,
+			local, global, 4, MPI_UNSIGNED_LONG_LONG, MPI_MIN,
 			state.graphics_communicator),
 		"MPI_Allreduce(graphics control)");
-	mpi_check(
-		MPI_Allreduce(
-			MPI_IN_PLACE, &session_min, 1, MPI_UNSIGNED_LONG_LONG,
-			MPI_MIN, state.graphics_communicator),
-		"MPI_Allreduce(graphics session minimum)");
-	mpi_check(
-		MPI_Allreduce(
-			MPI_IN_PLACE, &session_max, 1, MPI_UNSIGNED_LONG_LONG,
-			MPI_MAX, state.graphics_communicator),
-		"MPI_Allreduce(graphics session maximum)");
 	*all_render_ready =
-		global[1]!=0u && session_min==session_max;
-	return global[0]!=0u;
+		global[1]!=0ull && global[2]==~global[3];
+	return global[0]!=0ull;
 #else
 	(void)local_session_id;
 	*all_render_ready = local_render_ready;

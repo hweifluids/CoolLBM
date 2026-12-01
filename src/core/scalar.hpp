@@ -11,6 +11,7 @@
 #include "types.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace coollbm {
@@ -65,16 +66,55 @@ inline ulong to_ulong(const double v) {
 // ---- byte order reversal (little endian <-> big endian file data) ---------------
 namespace detail {
 template<typename T> inline T swap_byte_order(const T value) {
-	unsigned char bytes[sizeof(T)];
-	std::memcpy(bytes, &value, sizeof(T));
-	for(unsigned lo=0u, hi=(unsigned)sizeof(T)-1u; lo<hi; lo++, hi--) {
-		const unsigned char keep = bytes[lo];
-		bytes[lo] = bytes[hi];
-		bytes[hi] = keep;
+	if constexpr(sizeof(T)==2u) {
+		ushort bits = 0u;
+		std::memcpy(&bits, &value, 2u);
+#if defined(_MSC_VER)
+		bits = _byteswap_ushort(bits);
+#elif defined(__GNUC__) || defined(__clang__)
+		bits = __builtin_bswap16(bits);
+#else
+		bits = (ushort)((bits>>8)|(bits<<8));
+#endif
+		T result;
+		std::memcpy(&result, &bits, 2u);
+		return result;
+	} else if constexpr(sizeof(T)==4u) {
+		uint bits = 0u;
+		std::memcpy(&bits, &value, 4u);
+#if defined(_MSC_VER)
+		bits = (uint)_byteswap_ulong((unsigned long)bits);
+#elif defined(__GNUC__) || defined(__clang__)
+		bits = __builtin_bswap32(bits);
+#else
+		bits = ((bits&0x000000FFu)<<24)|((bits&0x0000FF00u)<<8)|((bits&0x00FF0000u)>>8)|((bits&0xFF000000u)>>24);
+#endif
+		T result;
+		std::memcpy(&result, &bits, 4u);
+		return result;
+	} else if constexpr(sizeof(T)==8u) {
+		ulong bits = 0ull;
+		std::memcpy(&bits, &value, 8u);
+#if defined(_MSC_VER)
+		bits = (ulong)_byteswap_uint64((unsigned long long)bits);
+#elif defined(__GNUC__) || defined(__clang__)
+		bits = __builtin_bswap64(bits);
+#else
+		unsigned char bytes[8];
+		std::memcpy(bytes, &bits, 8u);
+		for(unsigned lo=0u, hi=7u; lo<hi; ++lo, --hi) {
+			const unsigned char keep = bytes[lo];
+			bytes[lo] = bytes[hi];
+			bytes[hi] = keep;
+		}
+		std::memcpy(&bits, bytes, 8u);
+#endif
+		T result;
+		std::memcpy(&result, &bits, 8u);
+		return result;
+	} else {
+		return value;
 	}
-	T result;
-	std::memcpy(&result, bytes, sizeof(T));
-	return result;
 }
 } // namespace detail
 inline float  reverse_bytes(const float  v) { return detail::swap_byte_order(v); }

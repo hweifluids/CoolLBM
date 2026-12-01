@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 #ifndef COOLLBM_HAS_VTKHDF
 #define COOLLBM_HAS_VTKHDF 0
@@ -52,6 +54,32 @@ struct PhysicalGridView {
     std::uint64_t output_point_count() const noexcept;
     bool valid(std::string* error = nullptr) const;
 };
+
+// Optional 3D physical bounding-box region-of-interest (ROI) and integer stride
+// for exporting sub-volumes of a uniform structured flow field.
+struct PhysicalGridCrop {
+    bool enabled = false;
+    std::array<double, 3> min_corner = {0.0, 0.0, 0.0};
+    std::array<double, 3> max_corner = {0.0, 0.0, 0.0};
+    std::uint32_t stride = 1u;
+};
+
+struct OwnedPhysicalGrid {
+    std::vector<float> ux;
+    std::vector<float> uy;
+    std::vector<float> uz;
+    std::vector<float> rho;
+    std::vector<float> temp;
+    std::vector<std::uint8_t> flags;
+    PhysicalGridView view;
+};
+
+// Extracts a contiguous 3D bounding-box / strided sub-volume from `source`
+// while preserving exact physical coordinates, spacing, and unit scaling.
+bool extract_physical_grid_roi(const PhysicalGridView& source,
+                               const PhysicalGridCrop& crop,
+                               OwnedPhysicalGrid& out,
+                               std::string& error);
 
 // Terrain height in the same metric/rebased coordinate system as
 // PhysicalGridView::origin_z. One value is required for every x/y column.

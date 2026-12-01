@@ -98,6 +98,7 @@ struct GeometrySpec {
     // STL
     std::string file;
     std::array<double, 3> translate = {0.0, 0.0, 0.0};
+    std::array<double, 3> rotate_deg = {0.0, 0.0, 0.0}; // Euler ZYX degrees [roll_x, pitch_y, yaw_z]
     double scale = 1.0;
     // Common
     std::array<double, 3> velocity = {0.0, 0.0, 0.0};
@@ -216,6 +217,25 @@ struct CoolLBMDeck {
     bool output_raw_vtk = false;
     std::uint64_t unsteady_interval = 0u;
     std::uint64_t unsteady_start_step = 0u;
+    bool output_clip_enabled = false;
+    std::array<double, 3> output_clip_min = {0.0, 0.0, 0.0};
+    std::array<double, 3> output_clip_max = {0.0, 0.0, 0.0};
+    std::uint32_t output_stride = 1u;
+    std::uint64_t checkpoint_interval_steps = 0u;
+    double checkpoint_interval_minutes = 0.0;
+    std::uint32_t checkpoint_keep_count = 2u;
+
+    // [aerodynamics]
+    double aero_ref_area = 0.0;   // <= 0 -> auto from geometry bounds or 1.0
+    double aero_ref_length = 1.0; // characteristic length for torque coefficients / Strouhal
+    std::array<double, 3> aero_flow_dir = {1.0, 0.0, 0.0};
+    std::array<double, 3> aero_lift_dir = {0.0, 0.0, 1.0};
+    std::array<double, 3> aero_moment_center = {0.0, 0.0, 0.0};
+
+    // [stopping]
+    std::optional<double> stop_residual_u;
+    std::uint32_t stop_residual_patience = 5u;
+    double stop_max_mach_guard = 0.65; // <= 0 disables divergence guard
 
     // Resolved grid & unit conversions (populated by parse_coollbm_deck)
     std::array<std::uint32_t, 3> resolved_grid = {0u, 0u, 0u};

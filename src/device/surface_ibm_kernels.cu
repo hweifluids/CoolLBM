@@ -104,13 +104,20 @@ extern "C" __global__ void surface_ibm_reset_device_measure(float *metrics, uint
     metrics[i] = 0.0f;
 }
 
-extern "C" __global__ void surface_ibm_finish_device_iteration(const float *metrics, uint *control,
-                                                               const float tolerance) {
+extern "C" __global__ void surface_ibm_finish_device_iteration(float *metrics, uint *control,
+                                                               const float tolerance, const uint reset_for_next) {
   if (cuda_global_thread_id(0) != 0u || control[0] == 0u)
     return;
   ++control[1];
   if (metrics[3] == 0.0f && metrics[0] <= tolerance) {
     control[0] = 0u;
+    return;
+  }
+  if (reset_for_next != 0u) {
+    metrics[0] = 0.0f;
+    metrics[1] = 0.0f;
+    metrics[2] = 0.0f;
+    metrics[3] = 0.0f;
   }
 }
 
@@ -138,19 +145,20 @@ extern "C" __global__ void surface_ibm_interpolate_partial(const float *marker_p
   float ux = 0.0f, uy = 0.0f, uz = 0.0f;
   float rh = 0.0f, sum_w = 0.0f, invalid = 0.0f;
   for (int dz = -1; dz <= 1; ++dz) {
-    const int gz = cz + dz;
     const float wz = weights_z[dz + 1];
+    if (wz == 0.0f)
+      continue;
+    const int lz = cz + dz - kcfg::origin_z;
     for (int dy = -1; dy <= 1; ++dy) {
-      const int gy = cy + dy;
-      const float wy = weights_y[dy + 1];
+      const float wyz = weights_y[dy + 1] * wz;
+      if (wyz == 0.0f)
+        continue;
+      const int ly = cy + dy - kcfg::origin_y;
       for (int dx = -1; dx <= 1; ++dx) {
-        const int gx = cx + dx;
-        const float w = weights_x[dx + 1] * wy * wz;
+        const float w = weights_x[dx + 1] * wyz;
         if (w == 0.0f)
           continue;
-        const int lx = gx - kcfg::origin_x;
-        const int ly = gy - kcfg::origin_y;
-        const int lz = gz - kcfg::origin_z;
+        const int lx = cx + dx - kcfg::origin_x;
         if (!surface_ibm_owned_local(lx, ly, lz))
           continue;
         const cell_idx_t n = cell_linear(cuda_uint3((uint)lx, (uint)ly, (uint)lz));
@@ -179,28 +187,25 @@ extern "C" __global__ void surface_ibm_interpolate_partial(const float *marker_p
 }
 
 // Single-device fast path.  Every marker has exactly one local fragment, so
-// interpolation, residual evaluation and marker-force update can remain on
-// the GPU.  Only the fixed-size metrics/reaction buffers are read by the host.
-// metrics = {max_slip, weighted_slip_squared, volume, invalid_count}.
+// interpolation, residual evaluation and marker-force update remain on the GPU.
+// marker_metrics uses 8 SoA lanes:
+//   0..3: {slip, volume*slip^2, volume, invalid}
+//   4..6: cached {dfx, dfy, dfz} computed by mode=2 for the next iteration's mode=3
+//   7:    cached df_invalid flag
+// mode: 0 = unconditional final diagnostic, 1 = controlled iter-0 interp+spread,
+//       2 = controlled post-application diagnostic + cache next df,
+//       3 = controlled spread-only using cached df from prior mode=2.
 extern "C" __global__ void surface_ibm_direct_forcing_step(const float *marker_position, const float *wall_velocity,
-                                                           const float *marker_volume, const float *marker_coupling,
+                                                           const float *marker_volume, const float *marker_gain,
                                                            const float *u, const float *rho, float *force,
                                                            float *marker_metrics, float *marker_force, uint *control,
-                                                           const ulong marker_count, const float relaxation,
-                                                           const uint mode) {
+                                                           const ulong marker_count, const uint mode) {
   const ulong m = (ulong)cuda_global_thread_id(0);
   if (m >= marker_count)
     return;
-  // mode: 0 = unconditional final diagnostic, 1 = controlled update,
-  // 2 = controlled post-application diagnostic.
   if (mode != 0u && control[0] == 0u)
     return;
-  if (mode != 1u) {
-    marker_metrics[m] = 0.0f;
-    marker_metrics[marker_count + m] = 0.0f;
-    marker_metrics[2ull * marker_count + m] = 0.0f;
-    marker_metrics[3ull * marker_count + m] = 0.0f;
-  }
+
   const float px = marker_position[m];
   const float py = marker_position[marker_count + m];
   const float pz = marker_position[2ull * marker_count + m];
@@ -212,106 +217,134 @@ extern "C" __global__ void surface_ibm_direct_forcing_step(const float *marker_p
   surface_ibm_axis_weights(py, cy, weights_y);
   surface_ibm_z_weights(pz, cz, weights_z);
 
-  float ux = 0.0f, uy = 0.0f, uz = 0.0f;
-  float rh = 0.0f, sum_w = 0.0f;
-  uint invalid = 0u;
-  for (int dz = -1; dz <= 1; ++dz) {
-    const int gz = cz + dz;
-    const float wz = weights_z[dz + 1];
-    for (int dy = -1; dy <= 1; ++dy) {
-      const int gy = cy + dy;
-      const float wy = weights_y[dy + 1];
-      for (int dx = -1; dx <= 1; ++dx) {
-        const int gx = cx + dx;
-        const float w = weights_x[dx + 1] * wy * wz;
-        if (w == 0.0f)
+  float dfx = 0.0f, dfy = 0.0f, dfz = 0.0f;
+  if (mode == 3u) {
+    if (marker_metrics[7ull * marker_count + m] != 0.0f) {
+      atomicExch(&control[2], 1u);
+      return;
+    }
+    dfx = marker_metrics[4ull * marker_count + m];
+    dfy = marker_metrics[5ull * marker_count + m];
+    dfz = marker_metrics[6ull * marker_count + m];
+  } else {
+    if (mode != 1u) {
+      marker_metrics[m] = 0.0f;
+      marker_metrics[marker_count + m] = 0.0f;
+      marker_metrics[2ull * marker_count + m] = 0.0f;
+      marker_metrics[3ull * marker_count + m] = 0.0f;
+      if (mode == 2u)
+        marker_metrics[7ull * marker_count + m] = 1.0f;
+    }
+
+    float ux = 0.0f, uy = 0.0f, uz = 0.0f;
+    float rh = 0.0f, sum_w = 0.0f;
+    uint invalid = 0u;
+    for (int dz = -1; dz <= 1; ++dz) {
+      const float wz = weights_z[dz + 1];
+      if (wz == 0.0f)
+        continue;
+      const int lz = cz + dz - kcfg::origin_z;
+      for (int dy = -1; dy <= 1; ++dy) {
+        const float wyz = weights_y[dy + 1] * wz;
+        if (wyz == 0.0f)
           continue;
-        const int lx = gx - kcfg::origin_x;
-        const int ly = gy - kcfg::origin_y;
-        const int lz = gz - kcfg::origin_z;
-        if (!surface_ibm_owned_local(lx, ly, lz))
-          continue;
-        const cell_idx_t n = cell_linear(cuda_uint3((uint)lx, (uint)ly, (uint)lz));
-        const float rhoi = rho[n];
-        const float uxi = u[n];
-        const float uyi = u[(ulong)kcfg::cells + (ulong)n];
-        const float uzi = u[2ull * (ulong)kcfg::cells + (ulong)n];
-        if (!(rhoi > 1.0e-12f) || !isfinite(rhoi) || !isfinite(uxi) || !isfinite(uyi) || !isfinite(uzi)) {
-          invalid = 1u;
-          continue;
+        const int ly = cy + dy - kcfg::origin_y;
+        for (int dx = -1; dx <= 1; ++dx) {
+          const float w = weights_x[dx + 1] * wyz;
+          if (w == 0.0f)
+            continue;
+          const int lx = cx + dx - kcfg::origin_x;
+          if (!surface_ibm_owned_local(lx, ly, lz))
+            continue;
+          const cell_idx_t n = cell_linear(cuda_uint3((uint)lx, (uint)ly, (uint)lz));
+          const float rhoi = rho[n];
+          const float uxi = u[n];
+          const float uyi = u[(ulong)kcfg::cells + (ulong)n];
+          const float uzi = u[2ull * (ulong)kcfg::cells + (ulong)n];
+          if (!(rhoi > 1.0e-12f) || !isfinite(rhoi) || !isfinite(uxi) || !isfinite(uyi) || !isfinite(uzi)) {
+            invalid = 1u;
+            continue;
+          }
+          ux += w * uxi;
+          uy += w * uyi;
+          uz += w * uzi;
+          rh += w * rhoi;
+          sum_w += w;
         }
-        ux += w * uxi;
-        uy += w * uyi;
-        uz += w * uzi;
-        rh += w * rhoi;
-        sum_w += w;
       }
+    }
+
+    if (invalid != 0u || !isfinite(sum_w) || fabsf(sum_w - 1.0f) > 2.0e-4f || !(rh > 1.0e-12f) || !isfinite(rh)) {
+      if (mode == 1u)
+        atomicExch(&control[2], 1u);
+      else
+        marker_metrics[3ull * marker_count + m] = 1.0f;
+      return;
+    }
+    const float inv_weight = 1.0f / sum_w;
+    ux *= inv_weight;
+    uy *= inv_weight;
+    uz *= inv_weight;
+    rh *= inv_weight;
+    const float rx = wall_velocity[m] - ux;
+    const float ry = wall_velocity[marker_count + m] - uy;
+    const float rz = wall_velocity[2ull * marker_count + m] - uz;
+    const float slip = sqrtf(rx * rx + ry * ry + rz * rz);
+    const float volume = marker_volume[m];
+    const float gain = marker_gain[m];
+    if (!isfinite(slip) || !isfinite(volume) || !(volume > 0.0f) || !isfinite(gain) || !(gain > 0.0f)) {
+      if (mode == 1u)
+        atomicExch(&control[2], 1u);
+      else
+        marker_metrics[3ull * marker_count + m] = 1.0f;
+      return;
+    }
+    if (mode != 1u) {
+      marker_metrics[m] = slip;
+      marker_metrics[marker_count + m] = volume * slip * slip;
+      marker_metrics[2ull * marker_count + m] = volume;
+    }
+    if (mode == 0u)
+      return;
+
+    const float factor = rh * gain;
+    dfx = factor * rx;
+    dfy = factor * ry;
+    dfz = factor * rz;
+    if (mode == 2u) {
+      if (isfinite(dfx) && isfinite(dfy) && isfinite(dfz)) {
+        marker_metrics[4ull * marker_count + m] = dfx;
+        marker_metrics[5ull * marker_count + m] = dfy;
+        marker_metrics[6ull * marker_count + m] = dfz;
+        marker_metrics[7ull * marker_count + m] = 0.0f;
+      }
+      return;
+    }
+    if (!isfinite(dfx) || !isfinite(dfy) || !isfinite(dfz)) {
+      atomicExch(&control[2], 1u);
+      return;
     }
   }
 
-  if (invalid != 0u || !isfinite(sum_w) || fabsf(sum_w - 1.0f) > 2.0e-4f || !(rh > 1.0e-12f) || !isfinite(rh)) {
-    if (mode == 1u)
-      atomicExch(&control[2], 1u);
-    else
-      marker_metrics[3ull * marker_count + m] = 1.0f;
-    return;
-  }
-  const float inv_weight = 1.0f / sum_w;
-  ux *= inv_weight;
-  uy *= inv_weight;
-  uz *= inv_weight;
-  rh *= inv_weight;
-  const float rx = wall_velocity[m] - ux;
-  const float ry = wall_velocity[marker_count + m] - uy;
-  const float rz = wall_velocity[2ull * marker_count + m] - uz;
-  const float slip = sqrtf(rx * rx + ry * ry + rz * rz);
-  const float volume = marker_volume[m];
-  const float coupling = marker_coupling[m];
-  if (!isfinite(slip) || !isfinite(volume) || !(volume > 0.0f) || !isfinite(coupling) || !(coupling > 1.0e-8f)) {
-    if (mode == 1u)
-      atomicExch(&control[2], 1u);
-    else
-      marker_metrics[3ull * marker_count + m] = 1.0f;
-    return;
-  }
-  if (mode != 1u) {
-    marker_metrics[m] = slip;
-    marker_metrics[marker_count + m] = volume * slip * slip;
-    marker_metrics[2ull * marker_count + m] = volume;
-  }
-
-  // The explicit IBM force is rebuilt from zero every time step.  At least
-  // one update is therefore required even when the incoming slip is small;
-  // otherwise the wall force alternates between zero and nonzero.  A
-  // separate post-application interpolation controls later iterations.
-  if (mode != 1u)
-    return;
-  const float factor = 2.0f * rh * relaxation / coupling;
-  const float dfx = volume * factor * rx;
-  const float dfy = volume * factor * ry;
-  const float dfz = volume * factor * rz;
-  if (!isfinite(dfx) || !isfinite(dfy) || !isfinite(dfz)) {
-    atomicExch(&control[2], 1u);
-    return;
-  }
   marker_force[m] += dfx;
   marker_force[marker_count + m] += dfy;
   marker_force[2ull * marker_count + m] += dfz;
 
   for (int dz = -1; dz <= 1; ++dz) {
-    const int gz = cz + dz;
     const float wz = weights_z[dz + 1];
+    if (wz == 0.0f)
+      continue;
+    const int lz = cz + dz - kcfg::origin_z;
     for (int dy = -1; dy <= 1; ++dy) {
-      const int gy = cy + dy;
-      const float wy = weights_y[dy + 1];
+      const float wyz = weights_y[dy + 1] * wz;
+      if (wyz == 0.0f)
+        continue;
+      const int ly = cy + dy - kcfg::origin_y;
       for (int dx = -1; dx <= 1; ++dx) {
-        const int gx = cx + dx;
-        const float w = weights_x[dx + 1] * wy * wz;
+        const float w = weights_x[dx + 1] * wyz;
         if (w == 0.0f)
           continue;
-        const int lx = gx - kcfg::origin_x;
-        const int ly = gy - kcfg::origin_y;
-        const int lz = gz - kcfg::origin_z;
+        const int lx = cx + dx - kcfg::origin_x;
         if (!surface_ibm_owned_local(lx, ly, lz))
           continue;
         const cell_idx_t n = cell_linear(cuda_uint3((uint)lx, (uint)ly, (uint)lz));
@@ -323,24 +356,26 @@ extern "C" __global__ void surface_ibm_direct_forcing_step(const float *marker_p
   }
 }
 
-// Each block reduces 64 marker diagnostics before one scalar atomic update.
-// This remains parallel for million-marker surfaces while reducing output
-// contention by cuda_threads_per_block.  The final measurement also reduces
-// cumulative marker reaction.
+// Grid-stride warp-shuffle block reduction (256 threads = 8 warps).
+// Reduces up to millions of markers with at most 256 global atomic updates.
 extern "C" __global__ void surface_ibm_reduce_device_measure(const float *marker_position, const float *marker_metrics,
                                                              const float *marker_force, float *metrics, float *reaction,
                                                              const ulong marker_count, const uint *control,
                                                              const uint unconditional) {
   if (unconditional == 0u && control[0] == 0u)
     return;
-  const uint tid = (uint)cuda_local_thread_id(0);
-  float local[10] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-  const ulong m = (ulong)cuda_global_thread_id(0);
-  if (m < marker_count) {
-    local[0] = fmaxf(local[0], marker_metrics[m]);
-    local[1] += marker_metrics[marker_count + m];
-    local[2] += marker_metrics[2ull * marker_count + m];
-    local[3] += marker_metrics[3ull * marker_count + m];
+  const uint tid = (uint)threadIdx.x;
+  const uint lane = tid & 31u;
+  const uint warp = tid >> 5u;
+  const uint num_warps = (blockDim.x + 31u) >> 5u;
+  float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+  float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f, r4 = 0.0f, r5 = 0.0f;
+  const ulong stride = (ulong)gridDim.x * (ulong)blockDim.x;
+  for (ulong m = (ulong)cuda_global_thread_id(0); m < marker_count; m += stride) {
+    v0 = fmaxf(v0, marker_metrics[m]);
+    v1 += marker_metrics[marker_count + m];
+    v2 += marker_metrics[2ull * marker_count + m];
+    v3 += marker_metrics[3ull * marker_count + m];
     if (unconditional != 0u) {
       const float rx = -marker_force[m];
       const float ry = -marker_force[marker_count + m];
@@ -348,42 +383,158 @@ extern "C" __global__ void surface_ibm_reduce_device_measure(const float *marker
       const float px = marker_position[m];
       const float py = marker_position[marker_count + m];
       const float pz = marker_position[2ull * marker_count + m];
-      local[4] += rx;
-      local[5] += ry;
-      local[6] += rz;
-      local[7] += py * rz - pz * ry;
-      local[8] += pz * rx - px * rz;
-      local[9] += px * ry - py * rx;
+      r0 += rx;
+      r1 += ry;
+      r2 += rz;
+      r3 += py * rz - pz * ry;
+      r4 += pz * rx - px * rz;
+      r5 += px * ry - py * rx;
     }
   }
-  __shared__ float cache[10][cuda_threads_per_block];
 #pragma unroll
-  for (uint component = 0u; component < 10u; ++component)
-    cache[component][tid] = local[component];
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    v0 = fmaxf(v0, __shfl_down_sync(0xFFFFFFFFu, v0, off));
+    v1 += __shfl_down_sync(0xFFFFFFFFu, v1, off);
+    v2 += __shfl_down_sync(0xFFFFFFFFu, v2, off);
+    v3 += __shfl_down_sync(0xFFFFFFFFu, v3, off);
+    if (unconditional != 0u) {
+      r0 += __shfl_down_sync(0xFFFFFFFFu, r0, off);
+      r1 += __shfl_down_sync(0xFFFFFFFFu, r1, off);
+      r2 += __shfl_down_sync(0xFFFFFFFFu, r2, off);
+      r3 += __shfl_down_sync(0xFFFFFFFFu, r3, off);
+      r4 += __shfl_down_sync(0xFFFFFFFFu, r4, off);
+      r5 += __shfl_down_sync(0xFFFFFFFFu, r5, off);
+    }
+  }
+  __shared__ float s_buf[10][32];
+  if (lane == 0u) {
+    s_buf[0][warp] = v0;
+    s_buf[1][warp] = v1;
+    s_buf[2][warp] = v2;
+    s_buf[3][warp] = v3;
+    if (unconditional != 0u) {
+      s_buf[4][warp] = r0;
+      s_buf[5][warp] = r1;
+      s_buf[6][warp] = r2;
+      s_buf[7][warp] = r3;
+      s_buf[8][warp] = r4;
+      s_buf[9][warp] = r5;
+    }
+  }
   __syncthreads();
-  for (uint stride = cuda_threads_per_block / 2u; stride > 0u; stride >>= 1u) {
-    if (tid < stride) {
-      cache[0][tid] = fmaxf(cache[0][tid], cache[0][tid + stride]);
-#pragma unroll
-      for (uint component = 1u; component < 4u; ++component)
-        cache[component][tid] += cache[component][tid + stride];
-      if (unconditional != 0u) {
-#pragma unroll
-        for (uint component = 4u; component < 10u; ++component)
-          cache[component][tid] += cache[component][tid + stride];
-      }
-    }
-    __syncthreads();
-  }
-  if (tid != 0u)
+  if (warp != 0u)
     return;
-  atomicMax((uint *)&metrics[0], __float_as_uint(cache[0][0]));
-  for (uint component = 1u; component < 4u; ++component)
-    atomicAdd(&metrics[component], cache[component][0]);
+  v0 = lane < num_warps ? s_buf[0][lane] : 0.0f;
+  v1 = lane < num_warps ? s_buf[1][lane] : 0.0f;
+  v2 = lane < num_warps ? s_buf[2][lane] : 0.0f;
+  v3 = lane < num_warps ? s_buf[3][lane] : 0.0f;
   if (unconditional != 0u) {
-    for (uint component = 0u; component < 6u; ++component)
-      atomicAdd(&reaction[component], cache[component + 4u][0]);
+    r0 = lane < num_warps ? s_buf[4][lane] : 0.0f;
+    r1 = lane < num_warps ? s_buf[5][lane] : 0.0f;
+    r2 = lane < num_warps ? s_buf[6][lane] : 0.0f;
+    r3 = lane < num_warps ? s_buf[7][lane] : 0.0f;
+    r4 = lane < num_warps ? s_buf[8][lane] : 0.0f;
+    r5 = lane < num_warps ? s_buf[9][lane] : 0.0f;
   }
+#pragma unroll
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    v0 = fmaxf(v0, __shfl_down_sync(0xFFFFFFFFu, v0, off));
+    v1 += __shfl_down_sync(0xFFFFFFFFu, v1, off);
+    v2 += __shfl_down_sync(0xFFFFFFFFu, v2, off);
+    v3 += __shfl_down_sync(0xFFFFFFFFu, v3, off);
+    if (unconditional != 0u) {
+      r0 += __shfl_down_sync(0xFFFFFFFFu, r0, off);
+      r1 += __shfl_down_sync(0xFFFFFFFFu, r1, off);
+      r2 += __shfl_down_sync(0xFFFFFFFFu, r2, off);
+      r3 += __shfl_down_sync(0xFFFFFFFFu, r3, off);
+      r4 += __shfl_down_sync(0xFFFFFFFFu, r4, off);
+      r5 += __shfl_down_sync(0xFFFFFFFFu, r5, off);
+    }
+  }
+  if (lane != 0u)
+    return;
+  atomicMax((uint *)&metrics[0], __float_as_uint(v0));
+  atomicAdd(&metrics[1], v1);
+  atomicAdd(&metrics[2], v2);
+  atomicAdd(&metrics[3], v3);
+  if (unconditional != 0u) {
+    atomicAdd(&reaction[0], r0);
+    atomicAdd(&reaction[1], r1);
+    atomicAdd(&reaction[2], r2);
+    atomicAdd(&reaction[3], r3);
+    atomicAdd(&reaction[4], r4);
+    atomicAdd(&reaction[5], r5);
+  }
+}
+
+// Grid-stride warp-shuffle reduction of cumulative marker reaction force and
+// torque on device (shared by no-slip and wall-model paths).
+extern "C" __global__ void surface_ibm_reduce_reaction(const float *marker_position, const float *marker_force,
+                                                       float *reaction, const ulong marker_count) {
+  const uint tid = (uint)threadIdx.x;
+  const uint lane = tid & 31u;
+  const uint warp = tid >> 5u;
+  const uint num_warps = (blockDim.x + 31u) >> 5u;
+  float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f, r4 = 0.0f, r5 = 0.0f;
+  const ulong stride = (ulong)gridDim.x * (ulong)blockDim.x;
+  for (ulong m = (ulong)cuda_global_thread_id(0); m < marker_count; m += stride) {
+    const float rx = -marker_force[m];
+    const float ry = -marker_force[marker_count + m];
+    const float rz = -marker_force[2ull * marker_count + m];
+    const float px = marker_position[m];
+    const float py = marker_position[marker_count + m];
+    const float pz = marker_position[2ull * marker_count + m];
+    r0 += rx;
+    r1 += ry;
+    r2 += rz;
+    r3 += py * rz - pz * ry;
+    r4 += pz * rx - px * rz;
+    r5 += px * ry - py * rx;
+  }
+#pragma unroll
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    r0 += __shfl_down_sync(0xFFFFFFFFu, r0, off);
+    r1 += __shfl_down_sync(0xFFFFFFFFu, r1, off);
+    r2 += __shfl_down_sync(0xFFFFFFFFu, r2, off);
+    r3 += __shfl_down_sync(0xFFFFFFFFu, r3, off);
+    r4 += __shfl_down_sync(0xFFFFFFFFu, r4, off);
+    r5 += __shfl_down_sync(0xFFFFFFFFu, r5, off);
+  }
+  __shared__ float s_buf[6][32];
+  if (lane == 0u) {
+    s_buf[0][warp] = r0;
+    s_buf[1][warp] = r1;
+    s_buf[2][warp] = r2;
+    s_buf[3][warp] = r3;
+    s_buf[4][warp] = r4;
+    s_buf[5][warp] = r5;
+  }
+  __syncthreads();
+  if (warp != 0u)
+    return;
+  r0 = lane < num_warps ? s_buf[0][lane] : 0.0f;
+  r1 = lane < num_warps ? s_buf[1][lane] : 0.0f;
+  r2 = lane < num_warps ? s_buf[2][lane] : 0.0f;
+  r3 = lane < num_warps ? s_buf[3][lane] : 0.0f;
+  r4 = lane < num_warps ? s_buf[4][lane] : 0.0f;
+  r5 = lane < num_warps ? s_buf[5][lane] : 0.0f;
+#pragma unroll
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    r0 += __shfl_down_sync(0xFFFFFFFFu, r0, off);
+    r1 += __shfl_down_sync(0xFFFFFFFFu, r1, off);
+    r2 += __shfl_down_sync(0xFFFFFFFFu, r2, off);
+    r3 += __shfl_down_sync(0xFFFFFFFFu, r3, off);
+    r4 += __shfl_down_sync(0xFFFFFFFFu, r4, off);
+    r5 += __shfl_down_sync(0xFFFFFFFFu, r5, off);
+  }
+  if (lane != 0u)
+    return;
+  atomicAdd(&reaction[0], r0);
+  atomicAdd(&reaction[1], r1);
+  atomicAdd(&reaction[2], r2);
+  atomicAdd(&reaction[3], r3);
+  atomicAdd(&reaction[4], r4);
+  atomicAdd(&reaction[5], r5);
 }
 
 // Interpolate the x component of a field that was produced by spreading one
@@ -408,19 +559,20 @@ extern "C" __global__ void surface_ibm_interpolate_coupling(const float *marker_
   surface_ibm_z_weights(pz, cz, weights_z);
   float value = 0.0f, sum_w = 0.0f;
   for (int dz = -1; dz <= 1; ++dz) {
-    const int gz = cz + dz;
     const float wz = weights_z[dz + 1];
+    if (wz == 0.0f)
+      continue;
+    const int lz = cz + dz - kcfg::origin_z;
     for (int dy = -1; dy <= 1; ++dy) {
-      const int gy = cy + dy;
-      const float wy = weights_y[dy + 1];
+      const float wyz = weights_y[dy + 1] * wz;
+      if (wyz == 0.0f)
+        continue;
+      const int ly = cy + dy - kcfg::origin_y;
       for (int dx = -1; dx <= 1; ++dx) {
-        const int gx = cx + dx;
-        const float w = weights_x[dx + 1] * wy * wz;
+        const float w = weights_x[dx + 1] * wyz;
         if (w == 0.0f)
           continue;
-        const int lx = gx - kcfg::origin_x;
-        const int ly = gy - kcfg::origin_y;
-        const int lz = gz - kcfg::origin_z;
+        const int lx = cx + dx - kcfg::origin_x;
         if (!surface_ibm_owned_local(lx, ly, lz))
           continue;
         const cell_idx_t n = cell_linear(cuda_uint3((uint)lx, (uint)ly, (uint)lz));
@@ -464,19 +616,20 @@ extern "C" __global__ void surface_ibm_spread(const float *marker_position, cons
   surface_ibm_axis_weights(py, cy, weights_y);
   surface_ibm_z_weights(pz, cz, weights_z);
   for (int dz = -1; dz <= 1; ++dz) {
-    const int gz = cz + dz;
     const float wz = weights_z[dz + 1];
+    if (wz == 0.0f)
+      continue;
+    const int lz = cz + dz - kcfg::origin_z;
     for (int dy = -1; dy <= 1; ++dy) {
-      const int gy = cy + dy;
-      const float wy = weights_y[dy + 1];
+      const float wyz = weights_y[dy + 1] * wz;
+      if (wyz == 0.0f)
+        continue;
+      const int ly = cy + dy - kcfg::origin_y;
       for (int dx = -1; dx <= 1; ++dx) {
-        const int gx = cx + dx;
-        const float w = weights_x[dx + 1] * wy * wz;
+        const float w = weights_x[dx + 1] * wyz;
         if (w == 0.0f)
           continue;
-        const int lx = gx - kcfg::origin_x;
-        const int ly = gy - kcfg::origin_y;
-        const int lz = gz - kcfg::origin_z;
+        const int lx = cx + dx - kcfg::origin_x;
         if (!surface_ibm_owned_local(lx, ly, lz))
           continue;
         const cell_idx_t n = cell_linear(cuda_uint3((uint)lx, (uint)ly, (uint)lz));
@@ -736,92 +889,144 @@ extern "C" __global__ void surface_ibm_wm_spread(const float *marker_position, c
   }
 }
 
-// Reduce cumulative marker reaction force and torque on device without
-// touching direct-forcing metrics or iteration control.
-extern "C" __global__ void surface_ibm_reduce_reaction(const float *marker_position, const float *marker_force,
-                                                       float *reaction, const ulong marker_count) {
-  const uint tid = (uint)cuda_local_thread_id(0);
-  float local[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+// Attach-time precomputation for zero-spill wall-modelled markers: computes
+// the static 27-bit valid exterior mask (bits 0..26), upward-facing bit (bit
+// 27), inv_sum_w (lane 0), and mean wall distance h (lane 1) once at attach so
+// surface_ibm_wm_device needs zero local-memory arrays and zero flags[] reads.
+extern "C" __global__ void surface_ibm_wm_precompute_stencil(const float *marker_position, const float *marker_normal,
+                                                             const uchar *flags, uint *wm_valid_mask, float *wm_geom,
+                                                             const ulong marker_count) {
   const ulong m = (ulong)cuda_global_thread_id(0);
-  if (m < marker_count) {
-    const float rx = -marker_force[m];
-    const float ry = -marker_force[marker_count + m];
-    const float rz = -marker_force[2ull * marker_count + m];
-    const float px = marker_position[m];
-    const float py = marker_position[marker_count + m];
-    const float pz = marker_position[2ull * marker_count + m];
-    local[0] = rx;
-    local[1] = ry;
-    local[2] = rz;
-    local[3] = py * rz - pz * ry;
-    local[4] = pz * rx - px * rz;
-    local[5] = px * ry - py * rx;
-  }
-  __shared__ float cache[6][cuda_threads_per_block];
-#pragma unroll
-  for (uint c = 0u; c < 6u; ++c)
-    cache[c][tid] = local[c];
-  __syncthreads();
-  for (uint stride = cuda_threads_per_block / 2u; stride > 0u; stride >>= 1u) {
-    if (tid < stride) {
-#pragma unroll
-      for (uint c = 0u; c < 6u; ++c)
-        cache[c][tid] += cache[c][tid + stride];
-    }
-    __syncthreads();
-  }
-  if (tid != 0u)
+  if (m >= marker_count)
     return;
-  for (uint c = 0u; c < 6u; ++c)
-    atomicAdd(&reaction[c], cache[c][0]);
+  const float px = marker_position[m];
+  const float py = marker_position[marker_count + m];
+  const float pz = marker_position[2ull * marker_count + m];
+  const float nx = marker_normal[m];
+  const float ny = marker_normal[marker_count + m];
+  const float nz = marker_normal[2ull * marker_count + m];
+  const int cx = (int)floorf(px + 0.5f);
+  const int cy = (int)floorf(py + 0.5f);
+  const int cz = (int)floorf(pz + 0.5f);
+  float wx[3], wy[3], wz[3];
+  surface_ibm_axis_weights(px, cx, wx);
+  surface_ibm_axis_weights(py, cy, wy);
+  surface_ibm_z_weights(pz, cz, wz);
+
+  auto eval_side = [&](const float side, uint &mask_out, float &sum_w_out, float &sum_wh_out) {
+    uint mask = 0u;
+    float sw = 0.0f, swh = 0.0f;
+    uint bit = 0u;
+    for (int dz = -1; dz <= 1; ++dz) {
+      for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx, ++bit) {
+          const float wi = wx[dx + 1] * wy[dy + 1] * wz[dz + 1];
+          if (wi == 0.0f)
+            continue;
+          const int gx = cx + dx, gy = cy + dy, gz = cz + dz;
+          const int lx = gx - kcfg::origin_x, ly = gy - kcfg::origin_y, lz = gz - kcfg::origin_z;
+          if (!surface_ibm_owned_local(lx, ly, lz))
+            continue;
+          const cell_idx_t n = cell_linear(cuda_uint3((uint)lx, (uint)ly, (uint)lz));
+          const float h =
+              side * (((float)gx - px) * nx + ((float)gy - py) * ny + ((float)gz - pz) * nz - kcfg::wm_ibm_retraction);
+          if (!(h > 0.0f) || (flags[n] & CELL_SOLID) != (uchar)0u)
+            continue;
+          mask |= (1u << bit);
+          sw += wi;
+          swh += wi * h;
+        }
+      }
+    }
+    mask_out = mask;
+    sum_w_out = sw;
+    sum_wh_out = swh;
+  };
+
+  float side = 1.0f;
+  uint valid_mask = 0u;
+  float sum_w = 0.0f, sum_wh = 0.0f;
+  eval_side(side, valid_mask, sum_w, sum_wh);
+  if (!(sum_w > kcfg::wm_ibm_min_weight)) {
+    side = -1.0f;
+    eval_side(side, valid_mask, sum_w, sum_wh);
+  }
+  if (!(sum_w > kcfg::wm_ibm_min_weight)) {
+    wm_valid_mask[m] = 0u;
+    wm_geom[m] = 0.0f;
+    wm_geom[marker_count + m] = 0.0f;
+    return;
+  }
+  const float inv = 1.0f / sum_w;
+  const bool upward = side * nz >= kcfg::wm_ibm_cos_h;
+  wm_valid_mask[m] = valid_mask | (upward ? (1u << 27u) : 0u);
+  wm_geom[m] = inv;
+  wm_geom[marker_count + m] = sum_wh * inv;
 }
 
 // Single-device and multi-GPU interior path: probe, wall function and exterior
-// spreading in one pass per marker.  marker_force stores the force on the fluid.
+// spreading in one zero-spill pass per marker using precomputed stencil masks.
+// marker_force stores the force on the fluid.
 extern "C" __global__ void surface_ibm_wm_device(const float *marker_position, const float *marker_normal,
                                                  const float *wall_velocity, const float *marker_volume,
-                                                 const float *u, const float *rho, const uchar *flags, float *force,
+                                                 const uint *wm_valid_mask, const float *wm_geom,
+                                                 const float *u, const float *rho, float *force,
                                                  float *marker_force, const ulong marker_count,
                                                  const float inverse_thickness) {
   const ulong m = (ulong)cuda_global_thread_id(0);
   if (m >= marker_count)
     return;
-  const float nx = marker_normal[m];
-  const float ny = marker_normal[marker_count + m];
-  const float nz = marker_normal[2ull * marker_count + m];
-  float w[27];
-  cell_idx_t cell[27];
-  float sum_w, sum_wh;
-  float side = 1.0f;
-  surface_ibm_wm_stencil(marker_position[m], marker_position[marker_count + m], marker_position[2ull * marker_count + m],
-                         nx, ny, nz, side, flags, w, cell, &sum_w, &sum_wh);
-  if (!(sum_w > kcfg::wm_ibm_min_weight)) {
-    side = -1.0f; // inward STL normal
-    surface_ibm_wm_stencil(marker_position[m], marker_position[marker_count + m],
-                           marker_position[2ull * marker_count + m], nx, ny, nz, side, flags, w, cell, &sum_w,
-                           &sum_wh);
-  }
-  if (!(sum_w > kcfg::wm_ibm_min_weight)) {
+  const uint packed_mask = wm_valid_mask[m];
+  const uint valid_bits = packed_mask & 0x07FFFFFFu;
+  if (valid_bits == 0u) {
     marker_force[m] = 0.0f;
     marker_force[marker_count + m] = 0.0f;
     marker_force[2ull * marker_count + m] = 0.0f;
     return; // enclosed marker (concave corner): no exterior fluid to load
   }
+  const float inv = wm_geom[m];
+  const float h = wm_geom[marker_count + m];
+  const bool upward = (packed_mask & (1u << 27u)) != 0u;
+
+  const float px = marker_position[m];
+  const float py = marker_position[marker_count + m];
+  const float pz = marker_position[2ull * marker_count + m];
+  const int cx = (int)floorf(px + 0.5f);
+  const int cy = (int)floorf(py + 0.5f);
+  const int cz = (int)floorf(pz + 0.5f);
+  float wx[3], wy[3], wz[3];
+  surface_ibm_axis_weights(px, cx, wx);
+  surface_ibm_axis_weights(py, cy, wy);
+  surface_ibm_z_weights(pz, cz, wz);
+  const int base_lx = cx - 1 - kcfg::origin_x;
+  const int base_ly = cy - 1 - kcfg::origin_y;
+  const int base_lz = cz - 1 - kcfg::origin_z;
+
   float ux = 0.0f, uy = 0.0f, uz = 0.0f, rh = 0.0f;
-  for (uint i = 0u; i < 27u; i++) {
-    if (w[i] == 0.0f)
-      continue;
-    const cell_idx_t n = cell[i];
-    ux += w[i] * u[n];
-    uy += w[i] * u[(ulong)kcfg::cells + (ulong)n];
-    uz += w[i] * u[2ull * (ulong)kcfg::cells + (ulong)n];
-    rh += w[i] * rho[n];
+  uint rem = valid_bits;
+  while (rem != 0u) {
+    const uint i = (uint)(__ffs(rem) - 1);
+    rem &= rem - 1u;
+    const uint oz = i / 9u;
+    const uint rem_z = i - oz * 9u;
+    const uint oy = rem_z / 3u;
+    const uint ox = rem_z - oy * 3u;
+    const float wi = wx[ox] * wy[oy] * wz[oz];
+    const cell_idx_t n =
+        cell_linear(cuda_uint3((uint)(base_lx + (int)ox), (uint)(base_ly + (int)oy), (uint)(base_lz + (int)oz)));
+    ux += wi * u[n];
+    uy += wi * u[(ulong)kcfg::cells + (ulong)n];
+    uz += wi * u[2ull * (ulong)kcfg::cells + (ulong)n];
+    rh += wi * rho[n];
   }
-  const float inv = 1.0f / sum_w;
-  const float rho_o = rh * inv, h = sum_wh * inv;
+
+  const float rho_o = rh * inv;
   const float rx = ux * inv - wall_velocity[m];
   const float ry = uy * inv - wall_velocity[marker_count + m];
   const float rz = uz * inv - wall_velocity[2ull * marker_count + m];
+  const float nx = marker_normal[m];
+  const float ny = marker_normal[marker_count + m];
+  const float nz = marker_normal[2ull * marker_count + m];
   const float rn = rx * nx + ry * ny + rz * nz;
   const float tx = rx - rn * nx, ty = ry - rn * ny, tz = rz - rn * nz;
   const float ut = sqrtf(tx * tx + ty * ty + tz * tz);
@@ -831,7 +1036,6 @@ extern "C" __global__ void surface_ibm_wm_device(const float *marker_position, c
     marker_force[2ull * marker_count + m] = 0.0f;
     return;
   }
-  const bool upward = side * nz >= kcfg::wm_ibm_cos_h;
   const float k = surface_ibm_wm_factor(ut, h, upward ? kcfg::wm_smooth_h : kcfg::wm_smooth_v,
                                         upward ? kcfg::wm_z0_h : kcfg::wm_z0_v);
   const float scale = -marker_volume[m] * inverse_thickness * rho_o * k;
@@ -846,13 +1050,20 @@ extern "C" __global__ void surface_ibm_wm_device(const float *marker_position, c
   marker_force[marker_count + m] = fy;
   marker_force[2ull * marker_count + m] = fz;
   const float sx = fx * inv, sy = fy * inv, sz = fz * inv;
-  for (uint i = 0u; i < 27u; i++) {
-    if (w[i] == 0.0f)
-      continue;
-    const cell_idx_t n = cell[i];
-    atomicAdd(&force[n], w[i] * sx);
-    atomicAdd(&force[(ulong)kcfg::cells + (ulong)n], w[i] * sy);
-    atomicAdd(&force[2ull * (ulong)kcfg::cells + (ulong)n], w[i] * sz);
+  rem = valid_bits;
+  while (rem != 0u) {
+    const uint i = (uint)(__ffs(rem) - 1);
+    rem &= rem - 1u;
+    const uint oz = i / 9u;
+    const uint rem_z = i - oz * 9u;
+    const uint oy = rem_z / 3u;
+    const uint ox = rem_z - oy * 3u;
+    const float wi = wx[ox] * wy[oy] * wz[oz];
+    const cell_idx_t n =
+        cell_linear(cuda_uint3((uint)(base_lx + (int)ox), (uint)(base_ly + (int)oy), (uint)(base_lz + (int)oz)));
+    atomicAdd(&force[n], wi * sx);
+    atomicAdd(&force[(ulong)kcfg::cells + (ulong)n], wi * sy);
+    atomicAdd(&force[2ull * (ulong)kcfg::cells + (ulong)n], wi * sz);
   }
 }
 #endif // WALL_MODEL_IBM

@@ -120,6 +120,7 @@ public:
         active_ = false;
         domains_.clear();
         last_applied_time_ = -std::numeric_limits<double>::infinity();
+        has_applied_params_ = false;
         for (auto& modes : face_modes_) modes.clear();
         if (!cfg_.enable) return false;
         if (!(cfg_.L_lbm > 0.0f) || cfg_.nmodes <= 0) return false;
@@ -254,11 +255,24 @@ public:
         float alpha = 0.0f;
         compute_time_params_(lattice_time, use_interp, t0, t1, alpha);
 
+        // Skip redundant GPU launches on hold steps when update_stride > 1 and
+        // stride_interpolation == false produces identical time parameters.
+        if (has_applied_params_ && use_interp == last_use_interp_ &&
+            t0 == last_t0_ && t1 == last_t1_ && alpha == last_alpha_) {
+            return false;
+        }
+        has_applied_params_ = true;
+        last_use_interp_ = use_interp;
+        last_t0_ = t0;
+        last_t1_ = t1;
+        last_alpha_ = alpha;
+
         bool updated = false;
         for (const auto& rt_ptr : domains_) {
             if (!rt_ptr || !rt_ptr->active) continue;
             DomainRuntime& rt = *rt_ptr;
-            rt.kernel_apply.bind(0u, use_interp, t0, t1, alpha).submit();
+            rt.kernel_prepare.bind(0u, use_interp, t0, t1, alpha).submit();
+            rt.kernel_apply.submit();
             updated = true;
         }
         return updated;
@@ -320,10 +334,12 @@ private:
         ulong point_count = 0ull;
         ulong mode_count = 0ull;
         ulong mode_stride = 0ull;
-        gpu::MirroredBuffer<ulong> point_cell;
-        gpu::MirroredBuffer<uchar> point_face;
-        gpu::MirroredBuffer<float> point_data; // SoA: px, py, pz, base_u.x, base_u.y, base_u.z, sigma
-        gpu::MirroredBuffer<float> mode_data;  // SoA over 4 faces: kx, ky, kz, omega, Ax, Ay, Az, phix, phiy, phiz
+        gpu::Buffer<ulong> point_cell;
+        gpu::Buffer<uchar> point_face;
+        gpu::Buffer<float> point_data;   // SoA: px, py, pz, base_u.x, base_u.y, base_u.z, sigma
+        gpu::Buffer<float> mode_data;    // SoA: kx, ky, kz, omega, cx, sx, cy, sy, cz, sz
+        gpu::Buffer<float> active_modes; // AoS 9 floats/mode, updated once/step on GPU
+        gpu::Launch kernel_prepare;
         gpu::Launch kernel_apply;
     };
 
@@ -371,29 +387,32 @@ private:
         faces_[4].t2 = float3(0.0f, +1.0f, 0.0f);
     }
 
+    bool face_allowed_by_config_(const int face_id) const {
+        if (face_id == TOP && !cfg_.allow_top_face) return false;
+        const int target_face = opposite_side_face_(cfg_.downstream_face_id);
+        if (cfg_.face_mode == VkInletFaceMode::TARGET_INFLOW) {
+            if (target_face >= 0 && face_id != target_face) return false;
+            if (target_face < 0 && face_id == TOP && cfg_.inflow_only) return false;
+        } else if (cfg_.face_mode == VkInletFaceMode::EXCLUDE_DOWNSTREAM) {
+            if (cfg_.downstream_face_id >= 0 && face_id == cfg_.downstream_face_id) return false;
+        } else if (cfg_.face_mode == VkInletFaceMode::EXCLUDE_DOWNSTREAM_SIDES) {
+            if (face_id == TOP) return false;
+            if (cfg_.downstream_face_id >= 0 && face_id == cfg_.downstream_face_id) return false;
+        } else if (cfg_.face_mode == VkInletFaceMode::ALL_SIDES) {
+            if (face_id == TOP) return false;
+        } else if (face_id == TOP && cfg_.inflow_only) {
+            return false;
+        }
+        return true;
+    }
+
     bool cell_is_valid_inlet_(coollbm::solver::Solver& solver, const ulong n, const VkFaceData& face, const uint x, const uint y, const uint z) {
         (void)x;
         (void)y;
         if (z == 0u) return false; // keep bottom excluded
         if ((solver.flags()[n] & CELL_SOLID) != 0u) return false;
         if ((solver.flags()[n] & CELL_EQUILIBRIUM) == 0u) return false;
-        if (face.id == TOP && !cfg_.allow_top_face) return false;
-
-        const int target_face = opposite_side_face_(cfg_.downstream_face_id);
-        if (cfg_.face_mode == VkInletFaceMode::TARGET_INFLOW) {
-            if (target_face >= 0 && face.id != target_face) return false;
-            if (target_face < 0 && face.id == TOP && cfg_.inflow_only) return false;
-        } else if (cfg_.face_mode == VkInletFaceMode::EXCLUDE_DOWNSTREAM) {
-            if (cfg_.downstream_face_id >= 0 && face.id == cfg_.downstream_face_id) return false;
-        } else if (cfg_.face_mode == VkInletFaceMode::EXCLUDE_DOWNSTREAM_SIDES) {
-            if (face.id == TOP) return false;
-            if (cfg_.downstream_face_id >= 0 && face.id == cfg_.downstream_face_id) return false;
-        } else if (cfg_.face_mode == VkInletFaceMode::ALL_SIDES) {
-            if (face.id == TOP) return false;
-        } else if (face.id == TOP && cfg_.inflow_only) {
-            return false;
-        }
-        return true;
+        return face_allowed_by_config_(face.id);
     }
 
     void add_point_(VkFaceData& face, const ulong n, const uint x, const uint y, const uint z, coollbm::solver::Solver& solver) {
@@ -418,39 +437,59 @@ private:
         const uint Nz = solver.grid().size(2u);
         if (Nx < 2u || Ny < 2u || Nz < 2u) return;
 
+        const bool allow_w = face_allowed_by_config_(WEST);
+        const bool allow_e = face_allowed_by_config_(EAST);
+        const bool allow_s = face_allowed_by_config_(SOUTH);
+        const bool allow_n = face_allowed_by_config_(NORTH);
+        const bool allow_t = face_allowed_by_config_(TOP);
+
         // West and east include corners; south and north skip x corners to keep a deterministic exclusive ownership.
-        for (uint z = 1u; z + 1u < Nz; ++z) {
-            for (uint y = 0u; y < Ny; ++y) {
-                const ulong n_w = solver.grid().index(0u, y, z);
-                if (cell_is_valid_inlet_(solver, n_w, faces_[WEST], 0u, y, z)) {
-                    add_point_(faces_[WEST], n_w, 0u, y, z, solver);
-                }
-                const ulong n_e = solver.grid().index(Nx - 1u, y, z);
-                if (cell_is_valid_inlet_(solver, n_e, faces_[EAST], Nx - 1u, y, z)) {
-                    add_point_(faces_[EAST], n_e, Nx - 1u, y, z, solver);
-                }
-            }
-            if (Nx > 2u) {
-                for (uint x = 1u; x + 1u < Nx; ++x) {
-                    const ulong n_s = solver.grid().index(x, 0u, z);
-                    if (cell_is_valid_inlet_(solver, n_s, faces_[SOUTH], x, 0u, z)) {
-                        add_point_(faces_[SOUTH], n_s, x, 0u, z, solver);
+        if (allow_w || allow_e || allow_s || allow_n) {
+            for (uint z = 1u; z + 1u < Nz; ++z) {
+                if (allow_w || allow_e) {
+                    for (uint y = 0u; y < Ny; ++y) {
+                        if (allow_w) {
+                            const ulong n_w = solver.grid().index(0u, y, z);
+                            if (cell_is_valid_inlet_(solver, n_w, faces_[WEST], 0u, y, z)) {
+                                add_point_(faces_[WEST], n_w, 0u, y, z, solver);
+                            }
+                        }
+                        if (allow_e) {
+                            const ulong n_e = solver.grid().index(Nx - 1u, y, z);
+                            if (cell_is_valid_inlet_(solver, n_e, faces_[EAST], Nx - 1u, y, z)) {
+                                add_point_(faces_[EAST], n_e, Nx - 1u, y, z, solver);
+                            }
+                        }
                     }
-                    const ulong n_n = solver.grid().index(x, Ny - 1u, z);
-                    if (cell_is_valid_inlet_(solver, n_n, faces_[NORTH], x, Ny - 1u, z)) {
-                        add_point_(faces_[NORTH], n_n, x, Ny - 1u, z, solver);
+                }
+                if (Nx > 2u && (allow_s || allow_n)) {
+                    for (uint x = 1u; x + 1u < Nx; ++x) {
+                        if (allow_s) {
+                            const ulong n_s = solver.grid().index(x, 0u, z);
+                            if (cell_is_valid_inlet_(solver, n_s, faces_[SOUTH], x, 0u, z)) {
+                                add_point_(faces_[SOUTH], n_s, x, 0u, z, solver);
+                            }
+                        }
+                        if (allow_n) {
+                            const ulong n_n = solver.grid().index(x, Ny - 1u, z);
+                            if (cell_is_valid_inlet_(solver, n_n, faces_[NORTH], x, Ny - 1u, z)) {
+                                add_point_(faces_[NORTH], n_n, x, Ny - 1u, z, solver);
+                            }
+                        }
                     }
                 }
             }
         }
 
         // Top face includes full plane (z = Nz-1). No overlap with side loops above.
-        const uint z_top = Nz - 1u;
-        for (uint y = 0u; y < Ny; ++y) {
-            for (uint x = 0u; x < Nx; ++x) {
-                const ulong n_t = solver.grid().index(x, y, z_top);
-                if (cell_is_valid_inlet_(solver, n_t, faces_[TOP], x, y, z_top)) {
-                    add_point_(faces_[TOP], n_t, x, y, z_top, solver);
+        if (allow_t) {
+            const uint z_top = Nz - 1u;
+            for (uint y = 0u; y < Ny; ++y) {
+                for (uint x = 0u; x < Nx; ++x) {
+                    const ulong n_t = solver.grid().index(x, y, z_top);
+                    if (cell_is_valid_inlet_(solver, n_t, faces_[TOP], x, y, z_top)) {
+                        add_point_(faces_[TOP], n_t, x, y, z_top, solver);
+                    }
                 }
             }
         }
@@ -599,10 +638,11 @@ private:
             if (face_modes_[(size_t)fid].size() != (size_t)mode_count) return false;
         }
 
-        const ulong mode_stride = (ulong)VK_FACE_COUNT * mode_count;
+        const ulong realization_count = cfg_.same_realization_all_faces ? 1ull : (ulong)VK_FACE_COUNT;
+        const ulong mode_stride = realization_count * mode_count;
         std::vector<float> mode_data((size_t)(10ull * mode_stride), 0.0f);
-        auto set_mode = [&](const ulong face_id, const ulong m, const VkMode& mode) {
-            const ulong idx = face_id * mode_count + m;
+        auto set_mode = [&](const ulong slot_id, const ulong m, const VkMode& mode) {
+            const ulong idx = slot_id * mode_count + m;
             mode_data[(size_t)idx] = mode.kx;
             mode_data[(size_t)(mode_stride + idx)] = mode.ky;
             mode_data[(size_t)(2ull * mode_stride + idx)] = mode.kz;
@@ -614,10 +654,19 @@ private:
             mode_data[(size_t)(8ull * mode_stride + idx)] = mode.Az * cosf(mode.phiz);
             mode_data[(size_t)(9ull * mode_stride + idx)] = -mode.Az * sinf(mode.phiz);
         };
-        for (int fid = 0; fid < VK_FACE_COUNT; ++fid) {
-            const auto& modes = face_modes_[(size_t)fid];
-            for (ulong m = 0ull; m < (ulong)modes.size(); ++m) {
-                set_mode((ulong)fid, m, modes[(size_t)m]);
+        if (cfg_.same_realization_all_faces) {
+            for (int fid = 0; fid < VK_FACE_COUNT; ++fid) {
+                const auto& modes = face_modes_[(size_t)fid];
+                if (modes.empty()) continue;
+                for (ulong m = 0ull; m < (ulong)modes.size(); ++m) set_mode(0ull, m, modes[(size_t)m]);
+                break;
+            }
+        } else {
+            for (int fid = 0; fid < VK_FACE_COUNT; ++fid) {
+                const auto& modes = face_modes_[(size_t)fid];
+                for (ulong m = 0ull; m < (ulong)modes.size(); ++m) {
+                    set_mode((ulong)fid, m, modes[(size_t)m]);
+                }
             }
         }
 
@@ -676,7 +725,7 @@ private:
 
                 DomainPoint dp;
                 dp.local_n = lx + (ly + lz * lNy) * lNx;
-                dp.face_id = (uchar)face.id;
+                dp.face_id = cfg_.same_realization_all_faces ? (uchar)0u : (uchar)face.id;
                 dp.px = cfg_.coordinate_scale * (float)x + cfg_.coordinate_offset.x;
                 dp.py = cfg_.coordinate_scale * (float)y + cfg_.coordinate_offset.y;
                 dp.pz = (face.id == TOP && cfg_.has_top_coordinate_z)
@@ -750,52 +799,42 @@ private:
             rt->mode_count = mode_count;
             rt->mode_stride = mode_stride;
 
-            // Pinned mirrors, written once before the first launch.
-            rt->point_cell = gpu::MirroredBuffer<ulong>(device, rt->point_count, 1u, gpu::HostMemory::pinned, 0ull);
-            rt->point_face = gpu::MirroredBuffer<uchar>(device, rt->point_count, 1u, gpu::HostMemory::pinned, (uchar)0u);
-            rt->point_data = gpu::MirroredBuffer<float>(device, rt->point_count, 7u, gpu::HostMemory::pinned, 0.0f);
-            rt->mode_data = gpu::MirroredBuffer<float>(device, rt->mode_stride, 10u, gpu::HostMemory::pinned, 0.0f);
-
+            // Device-only buffers uploaded once directly from host staging vectors.
+            std::vector<ulong> h_cell((size_t)rt->point_count);
+            std::vector<uchar> h_face((size_t)rt->point_count);
+            std::vector<float> h_pdata((size_t)(7ull * rt->point_count));
             for (ulong i = 0ull; i < rt->point_count; ++i) {
                 const DomainPoint& dp = domain_points[d][(size_t)i];
-                rt->point_cell[i] = dp.local_n;
-                rt->point_face[i] = dp.face_id;
-                rt->point_data[i] = dp.px;
-                rt->point_data[rt->point_count + i] = dp.py;
-                rt->point_data[2ull * rt->point_count + i] = dp.pz;
-                rt->point_data[3ull * rt->point_count + i] = dp.base_u.x;
-                rt->point_data[4ull * rt->point_count + i] = dp.base_u.y;
-                rt->point_data[5ull * rt->point_count + i] = dp.base_u.z;
-                rt->point_data[6ull * rt->point_count + i] = dp.sigma;
+                h_cell[(size_t)i] = dp.local_n;
+                h_face[(size_t)i] = dp.face_id;
+                h_pdata[(size_t)i] = dp.px;
+                h_pdata[(size_t)(rt->point_count + i)] = dp.py;
+                h_pdata[(size_t)(2ull * rt->point_count + i)] = dp.pz;
+                h_pdata[(size_t)(3ull * rt->point_count + i)] = dp.base_u.x;
+                h_pdata[(size_t)(4ull * rt->point_count + i)] = dp.base_u.y;
+                h_pdata[(size_t)(5ull * rt->point_count + i)] = dp.base_u.z;
+                h_pdata[(size_t)(6ull * rt->point_count + i)] = dp.sigma;
             }
-            rt->point_cell.upload();
-            rt->point_face.upload();
-            rt->point_data.upload();
-            rt->point_cell.release_host();
-            rt->point_face.release_host();
-            rt->point_data.release_host();
+            rt->point_cell = gpu::Buffer<ulong>(device, rt->point_count, 1u, gpu::Init::none);
+            rt->point_face = gpu::Buffer<uchar>(device, rt->point_count, 1u, gpu::Init::none);
+            rt->point_data = gpu::Buffer<float>(device, rt->point_count, 7u, gpu::Init::none);
+            rt->mode_data = gpu::Buffer<float>(device, rt->mode_stride, 10u, gpu::Init::none);
+            rt->active_modes = gpu::Buffer<float>(device, rt->mode_stride, 9u, gpu::Init::none);
+            rt->point_cell.copy_from(h_cell.data());
+            rt->point_face.copy_from(h_face.data());
+            rt->point_data.copy_from(h_pdata.data());
+            rt->mode_data.copy_from(mode_data.data());
 
-            for (ulong m = 0ull; m < rt->mode_stride; ++m) {
-                rt->mode_data[m] = mode_data[(size_t)m];
-                rt->mode_data[rt->mode_stride + m] = mode_data[(size_t)(mode_stride + m)];
-                rt->mode_data[2ull * rt->mode_stride + m] = mode_data[(size_t)(2ull * mode_stride + m)];
-                rt->mode_data[3ull * rt->mode_stride + m] = mode_data[(size_t)(3ull * mode_stride + m)];
-                rt->mode_data[4ull * rt->mode_stride + m] = mode_data[(size_t)(4ull * mode_stride + m)];
-                rt->mode_data[5ull * rt->mode_stride + m] = mode_data[(size_t)(5ull * mode_stride + m)];
-                rt->mode_data[6ull * rt->mode_stride + m] = mode_data[(size_t)(6ull * mode_stride + m)];
-                rt->mode_data[7ull * rt->mode_stride + m] = mode_data[(size_t)(7ull * mode_stride + m)];
-                rt->mode_data[8ull * rt->mode_stride + m] = mode_data[(size_t)(8ull * mode_stride + m)];
-                rt->mode_data[9ull * rt->mode_stride + m] = mode_data[(size_t)(9ull * mode_stride + m)];
-            }
-            rt->mode_data.upload();
-            rt->mode_data.release_host();
-
-            rt->kernel_apply = gpu::Launch(device, "vk_inlet_apply", rt->point_count).push(
+            rt->kernel_prepare = gpu::Launch(device, "vk_inlet_prepare_modes", rt->mode_stride).push(
                 (uint)0u, 0.0f, 0.0f, 0.0f,
+                rt->mode_stride,
+                rt->mode_data, rt->active_modes
+            );
+            rt->kernel_apply = gpu::Launch(device, "vk_inlet_apply", rt->point_count).block(256u).push(
                 rt->point_count,
                 rt->mode_count,
                 rt->mode_stride,
-                rt->point_cell, rt->point_face, rt->point_data, rt->mode_data,
+                rt->point_cell, rt->point_face, rt->point_data, rt->active_modes,
                 solver.local(local_domain).fields().velocity
             );
 
@@ -862,6 +901,11 @@ private:
     std::vector<std::unique_ptr<DomainRuntime>> domains_;
     bool active_ = false;
     double last_applied_time_ = -std::numeric_limits<double>::infinity();
+    bool has_applied_params_ = false;
+    uint last_use_interp_ = 0u;
+    float last_t0_ = 0.0f;
+    float last_t1_ = 0.0f;
+    float last_alpha_ = 0.0f;
 };
 
 VonKarmanInletUpdater::VonKarmanInletUpdater(const VkInletRuntimeConfig& cfg)

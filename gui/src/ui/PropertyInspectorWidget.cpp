@@ -1,7 +1,9 @@
 #include "PropertyInspectorWidget.hpp"
 
 #include "ui/Dialogs.hpp"
+#include "viz/ColorLegendSystem.hpp"
 #include "viz/ColorMapCatalog.hpp"
+#include "viz/FieldFunctionEngine.hpp"
 
 #include <QCheckBox>
 #include <QColorDialog>
@@ -13,12 +15,15 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLineEdit>
+#include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSpinBox>
 #include <QStyleOptionComboBox>
 #include <QStylePainter>
+#include <QToolButton>
 #include <QUuid>
 #include <QVBoxLayout>
 
@@ -46,12 +51,12 @@ protected:
     }
 };
 
-// Crisp STAR-CCM+ / StreamCenter+ section band inside the 2-column property grid.
+// Calm, flat STAR-CCM+ 2602 section band inside the 2-column property grid.
 class PropertySectionBanner final : public QWidget {
 public:
     explicit PropertySectionBanner(const QString& title, QWidget* parent = nullptr)
         : QWidget(parent), title_(title) {
-        setMinimumHeight(23);
+        setMinimumHeight(21);
     }
 
 protected:
@@ -59,26 +64,66 @@ protected:
         QPainter p(this);
         const QPalette pal = palette();
         const QColor base = pal.color(QPalette::Base);
-        const QColor hi = pal.color(QPalette::Highlight);
         const bool dark = base.lightnessF() < 0.45;
-        QColor bg = QColor::fromRgbF(
-            base.redF() * (dark ? 0.86 : 0.94) + hi.redF() * (dark ? 0.14 : 0.06),
-            base.greenF() * (dark ? 0.86 : 0.94) + hi.greenF() * (dark ? 0.14 : 0.06),
-            base.blueF() * (dark ? 0.86 : 0.94) + hi.blueF() * (dark ? 0.14 : 0.06));
+        const QColor bg = dark ? QColor(28, 39, 52) : QColor(230, 230, 230);
+        const QColor line = dark ? QColor(44, 58, 74) : QColor(210, 210, 210);
+        const QColor arrowCol = dark ? QColor(168, 184, 198) : QColor(82, 92, 100);
+
         p.fillRect(rect(), bg);
-        // Subtle 2px vertical accent mark on the left edge
-        p.fillRect(QRect(0, 3, 2, height() - 6), hi);
+        p.setPen(line);
+        p.drawLine(0, 0, width() - 1, 0);
+        p.drawLine(0, height() - 1, width() - 1, height() - 1);
+
+        // Compact downward disclosure triangle matching STAR-CCM+ 2602 section bars
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+        p.setBrush(arrowCol);
+        const qreal cy = height() * 0.5;
+        QPainterPath tri;
+        tri.moveTo(6.0, cy - 2.0);
+        tri.lineTo(12.0, cy - 2.0);
+        tri.lineTo(9.0, cy + 2.2);
+        tri.closeSubpath();
+        p.drawPath(tri);
+
         QFont f = font();
-        f.setBold(true);
-        if (f.pixelSize() > 1) f.setPixelSize(qMax(10, f.pixelSize() - 1));
-        else f.setPointSizeF(qMax(8.5, f.pointSizeF() - 0.5));
+        f.setWeight(QFont::Normal);
         p.setFont(f);
         p.setPen(pal.color(QPalette::Text));
-        p.drawText(rect().adjusted(8, 0, -6, 0), Qt::AlignVCenter | Qt::AlignLeft, title_);
+        p.drawText(rect().adjusted(16, 0, -6, 0), Qt::AlignVCenter | Qt::AlignLeft, title_);
     }
 
 private:
     QString title_;
+};
+
+// Authentic STAR-CCM+ flat inline picker text with clean right-elision & exact 6px inset.
+class ElidedPickerTextButton final : public QToolButton {
+public:
+    explicit ElidedPickerTextButton(const QString& text, QWidget* parent = nullptr)
+        : QToolButton(parent), displayText_(text) {
+        setObjectName(QStringLiteral("property_picker_text"));
+        setAutoRaise(true);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        setCursor(Qt::PointingHandCursor);
+        setToolTip(text);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        if (underMouse() || isDown()) {
+            p.fillRect(rect(), palette().color(QPalette::AlternateBase));
+        }
+        p.setPen(palette().color(QPalette::Text));
+        p.setFont(font());
+        const QRect tr = rect().adjusted(6, 0, -4, 0);
+        const QString elided = fontMetrics().elidedText(displayText_, Qt::ElideRight, qMax(10, tr.width()));
+        p.drawText(tr, Qt::AlignVCenter | Qt::AlignLeft, elided);
+    }
+
+private:
+    QString displayText_;
 };
 
 // Scientific-notation-capable precision numeric editor (like StreamCenter+'s PrecisionNumericLineEdit).
@@ -169,38 +214,6 @@ private:
     double lastValid_ = 0.0;
 };
 
-// StreamCenter+-style ColorMapComboBox that paints the live gradient bar in its closed state too.
-class ColorMapComboBox final : public QComboBox {
-public:
-    explicit ColorMapComboBox(QWidget* parent = nullptr) : QComboBox(parent) {
-        setItemDelegate(new ColorMapItemDelegate(this));
-    }
-
-protected:
-    void paintEvent(QPaintEvent*) override {
-        QStylePainter painter(this);
-        QStyleOptionComboBox opt;
-        initStyleOption(&opt);
-        opt.currentText.clear();
-        opt.currentIcon = QIcon();
-        painter.drawComplexControl(QStyle::CC_ComboBox, opt);
-
-        const QRect field = style()->subControlRect(QStyle::CC_ComboBox, &opt, QStyle::SC_ComboBoxEditField, this);
-        const int barW = qMin(42, qMax(24, field.width() / 3));
-        const int barH = qMin(10, qMax(6, field.height() - 8));
-        const QRect barRect(field.right() - barW - 2, field.center().y() - barH / 2, barW, barH);
-        const QRect textRect = field.adjusted(2, 0, -(barW + 8), 0);
-
-        const QString name = currentText();
-        painter.setPen(palette().color(isEnabled() ? QPalette::Active : QPalette::Disabled, QPalette::Text));
-        painter.drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft,
-                         fontMetrics().elidedText(name, Qt::ElideRight, textRect.width()));
-
-        const QPixmap swatch = ColorMapCatalog::instance().previewPixmap(name, barW, barH);
-        painter.drawPixmap(barRect.topLeft(), swatch);
-    }
-};
-
 // StreamCenter+-style 13px circular color swatch icon with subtle rim.
 QIcon makeCircularColorIcon(const QColor& c) {
     QPixmap pm(26, 26);
@@ -271,26 +284,84 @@ PropertyInspectorWidget::PropertyInspectorWidget(QWidget* parent)
     grid_ = new QTableWidget(0, 2, this);
     grid_->setObjectName(QStringLiteral("property_grid"));
     grid_->setHorizontalHeaderLabels({QStringLiteral("Property"), QStringLiteral("Value")});
+    grid_->horizontalHeader()->setVisible(false);
     grid_->verticalHeader()->setVisible(false);
-    grid_->verticalHeader()->setDefaultSectionSize(24);
+    grid_->verticalHeader()->setDefaultSectionSize(22);
     grid_->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     grid_->horizontalHeader()->setStretchLastSection(true);
     grid_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
-    grid_->horizontalHeader()->setFixedHeight(23);
-    grid_->setColumnWidth(0, 152);
-    grid_->setAlternatingRowColors(true);
+    grid_->setColumnWidth(0, 144);
+    grid_->setAlternatingRowColors(false);
     grid_->setSelectionMode(QAbstractItemView::NoSelection);
     grid_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     grid_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     grid_->setTextElideMode(Qt::ElideRight);
     grid_->setShowGrid(true);
+    grid_->viewport()->setMouseTracking(true);
+    grid_->viewport()->installEventFilter(this);
     root->addWidget(grid_, 1);
+}
+
+bool PropertyInspectorWidget::eventFilter(QObject* watched, QEvent* event) {
+    if (grid_ && watched == grid_->viewport()) {
+        if (event->type() == QEvent::MouseMove) {
+            auto* me = static_cast<QMouseEvent*>(event);
+            const int x = static_cast<int>(me->position().x());
+            if (resizingSplit_) {
+                const int maxW = qMax(100, grid_->viewport()->width() - 90);
+                const int nextW = qBound(84, resizeStartCol0_ + (x - resizeStartX_), maxW);
+                grid_->setColumnWidth(0, nextW);
+                return true;
+            }
+            const int splitX = grid_->columnWidth(0);
+            if (std::abs(x - splitX) <= 3) {
+                grid_->viewport()->setCursor(Qt::SplitHCursor);
+            } else if (grid_->viewport()->cursor().shape() == Qt::SplitHCursor) {
+                grid_->viewport()->unsetCursor();
+            }
+        } else if (event->type() == QEvent::MouseButtonPress) {
+            auto* me = static_cast<QMouseEvent*>(event);
+            if (me->button() == Qt::LeftButton) {
+                const int x = static_cast<int>(me->position().x());
+                const int splitX = grid_->columnWidth(0);
+                if (std::abs(x - splitX) <= 3) {
+                    resizingSplit_ = true;
+                    resizeStartX_ = x;
+                    resizeStartCol0_ = splitX;
+                    return true;
+                }
+            }
+        } else if (event->type() == QEvent::MouseButtonRelease) {
+            if (resizingSplit_) {
+                resizingSplit_ = false;
+                grid_->viewport()->unsetCursor();
+                return true;
+            }
+        } else if (event->type() == QEvent::Leave && !resizingSplit_) {
+            grid_->viewport()->unsetCursor();
+        }
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void PropertyInspectorWidget::setContextData(const QVector<LoadedFieldInfo>& fields,
                                              const QVector<DiscoveredPlugin>& plugins) {
     availableFields_ = fields;
     discoveredPlugins_ = plugins;
+}
+
+void PropertyInspectorWidget::setLiveTelemetry(const LiveTelemetry& sample) {
+    lastTelemetry_ = sample;
+    hasLiveTelemetry_ = true;
+}
+
+void PropertyInspectorWidget::clearLiveTelemetry() {
+    hasLiveTelemetry_ = false;
+    lastTelemetry_ = LiveTelemetry{};
+}
+
+void PropertyInspectorWidget::setCheckpointInfo(const CheckpointInfo& info) {
+    checkpointInfo_ = info;
 }
 
 void PropertyInspectorWidget::resetGrid(const QString& title) {
@@ -302,7 +373,7 @@ void PropertyInspectorWidget::resetGrid(const QString& title) {
 int PropertyInspectorWidget::appendRow(const QString& label, QWidget* editor) {
     const int row = grid_->rowCount();
     grid_->insertRow(row);
-    grid_->setRowHeight(row, 24);
+    grid_->setRowHeight(row, 22);
     auto* item = new QTableWidgetItem(label);
     item->setFlags(Qt::ItemIsEnabled);
     item->setToolTip(label);
@@ -316,7 +387,7 @@ int PropertyInspectorWidget::appendRow(const QString& label, QWidget* editor) {
 void PropertyInspectorWidget::addSection(const QString& sectionTitle) {
     const int row = grid_->rowCount();
     grid_->insertRow(row);
-    grid_->setRowHeight(row, 23);
+    grid_->setRowHeight(row, 21);
     grid_->setSpan(row, 0, 1, 2);
     grid_->setCellWidget(row, 0, new PropertySectionBanner(sectionTitle, grid_));
 }
@@ -344,14 +415,15 @@ void PropertyInspectorWidget::addBool(const QString& label, bool value, std::fun
     auto* host = new QWidget();
     auto* h = new QHBoxLayout(host);
     h->setContentsMargins(6, 0, 4, 0);
-    h->setSpacing(6);
-    auto* chk = new QCheckBox(value ? QStringLiteral("Enabled") : QStringLiteral("Disabled"), host);
+    h->setSpacing(0);
+    auto* chk = new QCheckBox(host);
     chk->setChecked(value);
     chk->setCursor(Qt::PointingHandCursor);
-    h->addWidget(chk);
+    chk->setToolTip(value ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
+    h->addWidget(chk, 0, Qt::AlignVCenter);
     h->addStretch(1);
     connect(chk, &QCheckBox::toggled, this, [chk, onChanged](bool on) {
-        chk->setText(on ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
+        chk->setToolTip(on ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
         onChanged(on);
     });
     appendRow(label, host);
@@ -377,10 +449,21 @@ void PropertyInspectorWidget::addEditableCombo(const QString& label, const QStri
     cb->addItems(items);
     cb->setCurrentText(currentText);
     cb->setToolTip(currentText);
-    connect(cb, &QComboBox::currentTextChanged, this, [cb, onChanged](const QString& t) {
-        cb->setToolTip(t);
-        onChanged(t.trimmed());
-    });
+    auto lastCommitted = std::make_shared<QString>(currentText.trimmed());
+    auto commitValue = [cb, lastCommitted, onChanged](const QString& raw) {
+        const QString trimmed = raw.trimmed();
+        cb->setToolTip(trimmed);
+        if (trimmed.isEmpty() || trimmed == *lastCommitted) return;
+        *lastCommitted = trimmed;
+        onChanged(trimmed);
+    };
+    connect(cb, &QComboBox::textActivated, this, commitValue);
+    if (auto* le = cb->lineEdit()) {
+        connect(le, &QLineEdit::textChanged, cb, [cb](const QString& t) { cb->setToolTip(t); });
+        connect(le, &QLineEdit::editingFinished, this, [le, commitValue]() {
+            commitValue(le->text());
+        });
+    }
     appendRow(label, cb);
 }
 
@@ -510,20 +593,23 @@ void PropertyInspectorWidget::addUint3(const QString& label, const std::array<st
 void PropertyInspectorWidget::addFile(const QString& label, const QString& path, const QString& filter, std::function<void(const QString&)> onChanged) {
     auto* host = new QWidget();
     auto* h = new QHBoxLayout(host);
-    h->setContentsMargins(0, 1, 3, 1);
-    h->setSpacing(3);
+    h->setContentsMargins(0, 0, 2, 0);
+    h->setSpacing(2);
     auto* edit = new QLineEdit(path, host);
     edit->setToolTip(path);
-    auto* btn = new QPushButton(QStringLiteral("..."), host);
-    btn->setObjectName(QStringLiteral("property_action_btn"));
-    btn->setFixedSize(24, 19);
+    auto* btn = new QToolButton(host);
+    btn->setObjectName(QStringLiteral("property_ellipsis_btn"));
+    btn->setText(QStringLiteral("..."));
+    btn->setFixedSize(19, 19);
+    btn->setAutoRaise(true);
     btn->setCursor(Qt::PointingHandCursor);
+    btn->setToolTip(QStringLiteral("Browse..."));
     h->addWidget(edit, 1);
-    h->addWidget(btn);
+    h->addWidget(btn, 0, Qt::AlignVCenter);
     connect(edit, &QLineEdit::editingFinished, this, [edit, path, onChanged]() {
         if (edit->text().trimmed() != path) onChanged(edit->text().trimmed());
     });
-    connect(btn, &QPushButton::clicked, this, [this, edit, filter, onChanged]() {
+    connect(btn, &QToolButton::clicked, this, [this, edit, filter, onChanged]() {
         const QString p = QFileDialog::getOpenFileName(this, QStringLiteral("Select File"), edit->text(), filter);
         if (!p.isEmpty()) {
             edit->setText(p);
@@ -548,44 +634,91 @@ void PropertyInspectorWidget::addColor(const QString& label, const QColor& color
 }
 
 void PropertyInspectorWidget::addColorMap(const QString& label, const QString& currentMap, std::function<void(const QString&)> onChanged) {
-    auto* cb = new ColorMapComboBox();
+    auto* host = new QWidget();
+    auto* h = new QHBoxLayout(host);
+    h->setContentsMargins(0, 0, 2, 0);
+    h->setSpacing(1);
+
+    auto* cb = new ColorMapComboBox(host);
     cb->setFocusPolicy(Qt::StrongFocus);
     cb->installEventFilter(new NoWheelGuard(cb));
-    cb->addItems(ColorMapCatalog::instance().names());
-    cb->setCurrentText(currentMap);
-    cb->setToolTip(currentMap);
-    connect(cb, &QComboBox::currentTextChanged, this, [cb, onChanged](const QString& cm) {
+    cb->populateFromCatalog(currentMap, true);
+    cb->setToolTip(cb->currentText());
+    cb->setProperty("previousColorMap", cb->currentText());
+
+    auto* editBtn = new QToolButton(host);
+    editBtn->setObjectName(QStringLiteral("property_ellipsis_btn"));
+    editBtn->setText(QStringLiteral("..."));
+    editBtn->setAutoRaise(true);
+    editBtn->setCursor(Qt::PointingHandCursor);
+    editBtn->setFixedSize(19, 19);
+    editBtn->setToolTip(QStringLiteral("Edit Color Map..."));
+
+    h->addWidget(cb, 1);
+    h->addWidget(editBtn, 0, Qt::AlignVCenter);
+
+    connect(cb, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, cb, onChanged](int idx) {
+        if (cb->isImportActionIndex(idx)) {
+            const QString prev = cb->property("previousColorMap").toString();
+            cb->populateFromCatalog(prev, true);
+            emit importColorMapRequested();
+            return;
+        }
+        const QString cm = cb->itemText(idx);
+        cb->setProperty("previousColorMap", cm);
         cb->setToolTip(cm);
         onChanged(cm);
     });
-    appendRow(label, cb);
+    connect(editBtn, &QToolButton::clicked, this, [this, cb]() {
+        emit editColorMapsRequested(cb->property("previousColorMap").toString());
+    });
+
+    appendRow(label, host);
 }
 
-void PropertyInspectorWidget::addAction(const QString& label, const QString& buttonText, std::function<void()> onClick) {
+void PropertyInspectorWidget::addPicker(const QString& label,
+                                        const QString& displayText,
+                                        const QString& tooltip,
+                                        std::function<void()> onTrigger) {
     auto* host = new QWidget();
     auto* h = new QHBoxLayout(host);
-    h->setContentsMargins(4, 2, 4, 2);
-    h->setSpacing(0);
-    QString safeText = buttonText;
-    safeText.replace(QStringLiteral("&"), QStringLiteral("&&"));
-    auto* btn = new QPushButton(safeText, host);
-    btn->setObjectName(QStringLiteral("property_action_btn"));
-    btn->setCursor(Qt::PointingHandCursor);
-    h->addWidget(btn, 1);
-    connect(btn, &QPushButton::clicked, this, [onClick]() { onClick(); });
+    h->setContentsMargins(0, 0, 2, 0);
+    h->setSpacing(1);
+
+    auto* textBtn = new ElidedPickerTextButton(displayText, host);
+    if (!tooltip.isEmpty()) textBtn->setToolTip(tooltip);
+
+    auto* dotsBtn = new QToolButton(host);
+    dotsBtn->setObjectName(QStringLiteral("property_ellipsis_btn"));
+    dotsBtn->setText(QStringLiteral("..."));
+    dotsBtn->setAutoRaise(true);
+    dotsBtn->setFixedSize(19, 19);
+    dotsBtn->setCursor(Qt::PointingHandCursor);
+    dotsBtn->setToolTip(tooltip.isEmpty() ? displayText : tooltip);
+
+    h->addWidget(textBtn, 1);
+    h->addWidget(dotsBtn, 0, Qt::AlignVCenter);
+
+    connect(textBtn, &QToolButton::clicked, this, [onTrigger]() { onTrigger(); });
+    connect(dotsBtn, &QToolButton::clicked, this, [onTrigger]() { onTrigger(); });
     appendRow(label, host);
 }
 
 QStringList PropertyInspectorWidget::allFieldFunctionNames() const {
     QStringList out;
     for (const auto& f : availableFields_) out << f.name;
-    for (const QString& builtin : {QStringLiteral("velocity"),
-                                   QStringLiteral("Vorticity"),
-                                   QStringLiteral("Q-Criterion"),
-                                   QStringLiteral("Divergence"),
-                                   QStringLiteral("rho"),
-                                   QStringLiteral("temperature")}) {
-        if (!out.contains(builtin, Qt::CaseInsensitive)) out << builtin;
+    for (const QString& native : {QStringLiteral("velocity"),
+                                  QStringLiteral("rho"),
+                                  QStringLiteral("temperature")}) {
+        if (!out.contains(native, Qt::CaseInsensitive)) out << native;
+    }
+    for (const QString& derived : FieldFunctionEngine::builtinDerivedFieldNames()) {
+        if (!out.contains(derived, Qt::CaseInsensitive)) out << derived;
+    }
+    for (const auto& uf : model_.fieldFunctions) {
+        if (!uf.name.trimmed().isEmpty() && !out.contains(uf.name, Qt::CaseInsensitive)) {
+            out << uf.name;
+        }
     }
     return out;
 }
@@ -625,13 +758,43 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
     const QString velUnit = si ? QStringLiteral("m/s") : QStringLiteral("lu/ts");
     const QString timeUnit = si ? QStringLiteral("s") : QStringLiteral("ts");
 
+    auto clampInt = [](std::uint64_t v, int lo, int hi) -> int {
+        const std::uint64_t hiU = (hi > 0) ? static_cast<std::uint64_t>(hi) : 0ULL;
+        const std::uint64_t loU = (lo > 0) ? static_cast<std::uint64_t>(lo) : 0ULL;
+        return static_cast<int>(std::clamp<std::uint64_t>(v, loU, hiU));
+    };
+
+    if (nodeKey == QStringLiteral("reports.root")) {
+        resetGrid(QStringLiteral("Reports"));
+        addSection(QStringLiteral("Engineering Reports Summary"));
+        addReadOnly(QStringLiteral("Defined Reports"), QString::number(model_.reports.size()));
+        int evaluatedCount = 0;
+        for (const auto& r : model_.reports) {
+            if (r.hasEvaluated) ++evaluatedCount;
+        }
+        addReadOnly(QStringLiteral("Evaluated Reports"), QString::number(evaluatedCount));
+        addReadOnly(QStringLiteral("Aero Reference Area"),
+                    model_.deck.aero_ref_area > 0.0
+                        ? QStringLiteral("%1 %2").arg(model_.deck.aero_ref_area, 0, 'g', 5).arg(si ? QStringLiteral("m^2") : QStringLiteral("lu^2"))
+                        : QStringLiteral("Auto from Geometry"));
+        for (const auto& r : model_.reports) {
+            addReadOnly(r.name,
+                        r.hasEvaluated
+                            ? QStringLiteral("%1 %2").arg(r.lastValue, 0, 'g', 6).arg(r.lastUnit).trimmed()
+                            : QStringLiteral("Not evaluated"));
+        }
+        return;
+    }
+
     if (nodeKey == QStringLiteral("sim.root") || nodeKey == QStringLiteral("reports.diagnostics") ||
-        nodeKey == QStringLiteral("reports.root") || nodeKey.isEmpty()) {
+        nodeKey.isEmpty()) {
         resetGrid(QStringLiteral("Simulation Diagnostics"));
         addSection(QStringLiteral("Case"));
         addText(QStringLiteral("Case Name"), QString::fromStdString(model_.deck.case_name), [this, commit](const QString& v) {
+            const QString trimmed = v.trimmed();
+            if (trimmed.isEmpty()) return;
             SimulationModel next = model_;
-            next.deck.case_name = v.trimmed().toStdString();
+            next.deck.case_name = trimmed.toStdString();
             commit(next, QStringLiteral("Rename Case"), false);
         });
         addText(QStringLiteral("Notes"), model_.notes, [this, commit](const QString& v) {
@@ -655,6 +818,16 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addReadOnly(QStringLiteral("Lattice Mach Number"), QString::number(d.mach, 'f', 4));
         addReadOnly(QStringLiteral("Reynolds Number"), QString::number(d.reynolds, 'g', 5));
         addReadOnly(QStringLiteral("Est. VRAM / GPU"), QStringLiteral("%1 MiB (%2 GPU rank(s))").arg(d.estimatedVramMiBPerGpu, 0, 'f', 1).arg(d.totalGpus));
+        if (checkpointInfo_.valid) {
+            addReadOnly(QStringLiteral("Restart Checkpoint"),
+                        QStringLiteral("Step %1 (t = %2 %3) - Resumable")
+                            .arg(static_cast<qulonglong>(checkpointInfo_.step))
+                            .arg(checkpointInfo_.timeS, 0, 'g', 5)
+                            .arg(timeUnit),
+                        QColor("#01698d"));
+        } else {
+            addReadOnly(QStringLiteral("Restart Checkpoint"), QStringLiteral("None"));
+        }
         if (!d.warnings.isEmpty()) {
             addSection(QStringLiteral("Warnings"));
             for (int i = 0; i < d.warnings.size(); ++i) {
@@ -667,7 +840,13 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
     if (nodeKey == QStringLiteral("continua.models") || nodeKey == QStringLiteral("continua.physics_root")) {
         resetGrid(QStringLiteral("Physics 1 - Models"));
         addSection(QStringLiteral("Model Selection"));
-        addAction(QStringLiteral("Physics Models"), QStringLiteral("Select Models..."), [this]() { emit selectModelsRequested(); });
+        const QString modelSummary = QStringLiteral("%1, %2, %3")
+            .arg(model_.deck.velocity_set == Momentum_Lattice::Q27 ? QStringLiteral("D3Q27") : QStringLiteral("D3Q19"),
+                 model_.deck.collision == Collision_Operator::TRT ? QStringLiteral("TRT")
+                     : (model_.deck.collision == Collision_Operator::MRT ? QStringLiteral("MRT") : QStringLiteral("SRT")),
+                 model_.deck.sgs.enabled ? QStringLiteral("LES") : QStringLiteral("Laminar"));
+        addPicker(QStringLiteral("Physics Models"), modelSummary, QStringLiteral("Select Physics Models..."),
+                  [this]() { emit selectModelsRequested(); });
         addSection(QStringLiteral("Active Models"));
         addReadOnly(QStringLiteral("Space"), QStringLiteral("Three Dimensional"));
         addReadOnly(QStringLiteral("Time"), QStringLiteral("Explicit Unsteady LBM"));
@@ -676,7 +855,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                     model_.deck.collision == Collision_Operator::TRT ? QStringLiteral("TRT")
                     : (model_.deck.collision == Collision_Operator::MRT ? QStringLiteral("MRT") : QStringLiteral("SRT")));
         addReadOnly(QStringLiteral("DDF Storage"), model_.deck.ddf_storage == DDF_Storage::FP32 ? QStringLiteral("FP32") : (model_.deck.ddf_storage == DDF_Storage::FP16S ? QStringLiteral("FP16S") : QStringLiteral("FP16C")));
-        addReadOnly(QStringLiteral("Unit System"), si ? QStringLiteral("Physical (SI)") : QStringLiteral("Lattice"));
+        addReadOnly(QStringLiteral("Unit System"), si ? QStringLiteral("SI (Metric)") : QStringLiteral("Lattice"));
         addReadOnly(QStringLiteral("Viscous Regime"), model_.deck.sgs.enabled ? QStringLiteral("Smagorinsky-Lilly LES") : QStringLiteral("Laminar"));
         addReadOnly(QStringLiteral("Wall Treatment"), model_.deck.wall_model.enabled ? QStringLiteral("Equilibrium Wall Model") : QStringLiteral("No-Slip"));
         addReadOnly(QStringLiteral("Immersed Boundary"), model_.deck.surface_ibm.enabled ? QStringLiteral("SurfaceIBM") : QStringLiteral("Voxelized"));
@@ -688,7 +867,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
     if (nodeKey == QStringLiteral("continua.units")) {
         resetGrid(QStringLiteral("Reference Values & Units"));
         addSection(QStringLiteral("Unit System & Reference Scales"));
-        addCombo(QStringLiteral("Unit Mode"), {QStringLiteral("si"), QStringLiteral("lattice")}, si ? 0 : 1, [this, commit](int idx) {
+        addCombo(QStringLiteral("Unit Mode"), {QStringLiteral("SI (Metric)"), QStringLiteral("Lattice")}, si ? 0 : 1, [this, commit](int idx) {
             SimulationModel next = model_;
             next.deck.unit_mode = (idx == 0) ? coollbm::generic::UnitMode::SI : coollbm::generic::UnitMode::Lattice;
             commit(next, QStringLiteral("Change Unit Mode"), true);
@@ -837,29 +1016,29 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
     if (nodeKey == QStringLiteral("continua.physics") || nodeKey == QStringLiteral("continua.thermal")) {
         resetGrid(QStringLiteral("Fluid & Thermal Properties"));
         addSection(QStringLiteral("Fluid Properties"));
-        addDouble(QStringLiteral("Kinematic Viscosity nu"), model_.deck.kinematic_viscosity, 1e-9, 100.0, 7, 1e-5, si ? QStringLiteral("m^2/s") : QStringLiteral("lu^2/ts"), [this, commit](double v) {
+        addDouble(QStringLiteral("Kinematic Viscosity"), model_.deck.kinematic_viscosity, 1e-9, 100.0, 7, 1e-5, si ? QStringLiteral("m^2/s") : QStringLiteral("lu^2/ts"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.kinematic_viscosity = v; commit(next, QStringLiteral("Edit Viscosity"), false);
         });
-        addDouble(QStringLiteral("Thermal Diffusivity alpha"), model_.deck.thermal_diffusivity, 1e-9, 100.0, 7, 1e-5, si ? QStringLiteral("m^2/s") : QStringLiteral("lu^2/ts"), [this, commit](double v) {
+        addDouble(QStringLiteral("Thermal Diffusivity"), model_.deck.thermal_diffusivity, 1e-9, 100.0, 7, 1e-5, si ? QStringLiteral("m^2/s") : QStringLiteral("lu^2/ts"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.thermal_diffusivity = v; commit(next, QStringLiteral("Edit Diffusivity"), false);
         });
-        addVec3(QStringLiteral("Body Force (fx, fy, fz)"), model_.deck.body_force, 6, [this, commit](auto v) {
+        addVec3(QStringLiteral("Body Force"), model_.deck.body_force, 6, [this, commit](auto v) {
             SimulationModel next = model_; next.deck.body_force = v; commit(next, QStringLiteral("Edit Body Force"), false);
         });
-        addVec3(QStringLiteral("Coriolis Rotation (wx, wy, wz)"), model_.deck.rotation, 6, [this, commit](auto v) {
+        addVec3(QStringLiteral("Coriolis Rotation"), model_.deck.rotation, 6, [this, commit](auto v) {
             SimulationModel next = model_; next.deck.rotation = v; commit(next, QStringLiteral("Edit Coriolis Rotation"), false);
         });
         addSection(QStringLiteral("Buoyancy & Thermal"));
-        addBool(QStringLiteral("Thermal Energy Enabled"), model_.deck.thermal_enabled, [this, commit](bool on) {
+        addBool(QStringLiteral("Thermal Energy"), model_.deck.thermal_enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.thermal_enabled = on; commit(next, QStringLiteral("Toggle Thermal"), false);
         });
         addBool(QStringLiteral("Boussinesq Buoyancy"), model_.deck.buoyancy, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.buoyancy = on; if (on) next.deck.thermal_enabled = true; commit(next, QStringLiteral("Toggle Buoyancy"), false);
         });
-        addVec3(QStringLiteral("Gravity (gx, gy, gz)"), model_.deck.gravity, 5, [this, commit](auto v) {
+        addVec3(QStringLiteral("Gravity"), model_.deck.gravity, 5, [this, commit](auto v) {
             SimulationModel next = model_; next.deck.gravity = v; commit(next, QStringLiteral("Edit Gravity"), false);
         });
-        addDouble(QStringLiteral("Thermal Expansion beta"), model_.deck.thermal_expansion, 0.0, 10.0, 6, 1e-4, QStringLiteral("1/K"), [this, commit](double v) {
+        addDouble(QStringLiteral("Thermal Expansion"), model_.deck.thermal_expansion, 0.0, 10.0, 6, 1e-4, QStringLiteral("1/K"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.thermal_expansion = v; commit(next, QStringLiteral("Edit Thermal Expansion"), false);
         });
         return;
@@ -883,7 +1062,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addDouble(QStringLiteral("Fixed Eddy Viscosity (-1=Auto)"), model_.deck.sgs.fixed_eddy_viscosity, -1.0, 10.0, 5, 0.01, QString(), [this, commit](double v) {
             SimulationModel next = model_; next.deck.sgs.fixed_eddy_viscosity = static_cast<float>(v); commit(next, QStringLiteral("Edit Fixed nu_t"), false);
         });
-        addInt(QStringLiteral("Diagnostics Interval"), static_cast<int>(model_.deck.sgs_diagnostics_interval), 0, 10000000, QStringLiteral("steps"), [this, commit](int v) {
+        addInt(QStringLiteral("Diagnostics Interval"), clampInt(model_.deck.sgs_diagnostics_interval, 0, 10000000), 0, 10000000, QStringLiteral("steps"), [this, commit](int v) {
             SimulationModel next = model_; next.deck.sgs_diagnostics_interval = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit SGS Diagnostics Interval"), false);
         });
         return;
@@ -910,7 +1089,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addDouble(QStringLiteral("Molecular Viscosity"), model_.deck.wall_model.molecular_nu_m2_s, 1e-8, 1.0, 7, 1e-6, QStringLiteral("m^2/s"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.wall_model.molecular_nu_m2_s = static_cast<float>(v); commit(next, QStringLiteral("Edit Wall nu"), false);
         });
-        addInt(QStringLiteral("Near-Wall SGS Layers"), static_cast<int>(model_.deck.wall_model.sgs_layers), 0, 32, QStringLiteral("cells"), [this, commit](int v) {
+        addInt(QStringLiteral("Near-Wall SGS Layers"), clampInt(model_.deck.wall_model.sgs_layers, 0, 32), 0, 32, QStringLiteral("cells"), [this, commit](int v) {
             SimulationModel next = model_; next.deck.wall_model.sgs_layers = static_cast<std::uint32_t>(v); commit(next, QStringLiteral("Edit Wall SGS Layers"), false);
         });
         addBool(QStringLiteral("Apply to SurfaceIBM"), model_.deck.wall_model.surface_ibm, [this, commit](bool on) {
@@ -938,7 +1117,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addDouble(QStringLiteral("Marker Spacing"), model_.deck.surface_ibm.marker_spacing_lu, 0.2, 4.0, 3, 0.05, QStringLiteral("lu"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.surface_ibm.marker_spacing_lu = static_cast<float>(v); commit(next, QStringLiteral("Edit IBM Marker Spacing"), false);
         });
-        addInt(QStringLiteral("Forcing Iterations"), static_cast<int>(model_.deck.surface_ibm.forcing_iterations), 1, 64, QString(), [this, commit](int v) {
+        addInt(QStringLiteral("Forcing Iterations"), clampInt(model_.deck.surface_ibm.forcing_iterations, 1, 64), 1, 64, QString(), [this, commit](int v) {
             SimulationModel next = model_; next.deck.surface_ibm.forcing_iterations = static_cast<unsigned>(v); commit(next, QStringLiteral("Edit IBM Forcing Iters"), false);
         });
         addDouble(QStringLiteral("Relaxation"), model_.deck.surface_ibm.relaxation, 0.05, 2.0, 3, 0.05, QString(), [this, commit](double v) {
@@ -959,7 +1138,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addBool(QStringLiteral("Strict Geometry"), model_.deck.surface_ibm.strict_geometry, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.surface_ibm.strict_geometry = on; commit(next, QStringLiteral("Toggle Strict IBM Geometry"), false);
         });
-        addInt(QStringLiteral("Diagnostics Interval"), static_cast<int>(model_.deck.surface_ibm.diagnostics_interval), 0, 10000000, QStringLiteral("steps"), [this, commit](int v) {
+        addInt(QStringLiteral("Diagnostics Interval"), clampInt(model_.deck.surface_ibm.diagnostics_interval, 0, 10000000), 0, 10000000, QStringLiteral("steps"), [this, commit](int v) {
             SimulationModel next = model_; next.deck.surface_ibm.diagnostics_interval = static_cast<unsigned>(v); commit(next, QStringLiteral("Edit IBM Diag Interval"), false);
         });
         return;
@@ -986,12 +1165,14 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("geom.root") || nodeKey == QStringLiteral("geom.parts")) {
         resetGrid(QStringLiteral("Geometry Parts"));
-        addSection(QStringLiteral("Create / Import"));
-        addAction(QStringLiteral("New Block"), QStringLiteral("Add Box..."), [this]() { emit addGeometryRequested(QStringLiteral("Box")); });
-        addAction(QStringLiteral("New Sphere"), QStringLiteral("Add Sphere..."), [this]() { emit addGeometryRequested(QStringLiteral("Sphere")); });
-        addAction(QStringLiteral("New Cylinder"), QStringLiteral("Add Cylinder..."), [this]() { emit addGeometryRequested(QStringLiteral("Cylinder")); });
-        addAction(QStringLiteral("Surface Mesh"), QStringLiteral("Import STL..."), [this]() { emit addGeometryRequested(QStringLiteral("Stl")); });
-        addReadOnly(QStringLiteral("Part Count"), QString::number(model_.deck.geometries.size()));
+        addSection(QStringLiteral("Summary"));
+        addReadOnly(QStringLiteral("Solid & Surface Parts"), QString::number(model_.deck.geometries.size()));
+        int ibmCount = 0;
+        for (const auto& g : model_.deck.geometries) if (g.surface_ibm) ++ibmCount;
+        addReadOnly(QStringLiteral("SurfaceIBM Parts"), QString::number(ibmCount));
+        addPicker(QStringLiteral("Surface Mesh"), QStringLiteral("Import STL..."),
+                  QStringLiteral("Import surface mesh into Geometry Parts"),
+                  [this]() { emit addGeometryRequested(QStringLiteral("Stl")); });
         return;
     }
 
@@ -1002,7 +1183,9 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
             resetGrid(QString::fromStdString(g.name));
             addSection(QStringLiteral("Geometry Part"));
             addText(QStringLiteral("Name"), QString::fromStdString(g.name), [this, idx, commit](const QString& v) {
-                SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].name = v.trimmed().toStdString();
+                const QString trimmed = v.trimmed();
+                if (trimmed.isEmpty()) return;
+                SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].name = trimmed.toStdString();
                 commit(next, QStringLiteral("Rename Part"), true);
             });
             addBool(QStringLiteral("SurfaceIBM"), g.surface_ibm, [this, idx, commit](bool on) {
@@ -1073,6 +1256,31 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                     SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].scale = v; commit(next, QStringLiteral("Scale STL"), true);
                 });
             }
+            addVec3(QStringLiteral("Rotate XYZ (deg)"), g.rotate_deg, 2, [this, idx, commit](auto v) {
+                SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].rotate_deg = v; commit(next, QStringLiteral("Rotate Part"), true);
+            });
+
+            if (g.kind == coollbm::generic::GeometryKind::Stl && !g.file.empty()) {
+                addSection(QStringLiteral("STL Mesh Quality"));
+                std::filesystem::path p(g.file);
+                if (!p.is_absolute() && !model_.deck.base_dir.empty()) p = model_.deck.base_dir / p;
+                const StlMeshQuality mq = VtkSceneWidget::inspectStlMesh(QString::fromStdString(p.generic_string()));
+                if (mq.valid) {
+                    addReadOnly(QStringLiteral("Triangles / Vertices"),
+                                QStringLiteral("%1 tris / %2 pts").arg(mq.triangles).arg(mq.points));
+                    addReadOnly(QStringLiteral("Raw Bounds X"), QStringLiteral("[%1, %2]").arg(mq.bounds[0], 0, 'g', 4).arg(mq.bounds[1], 0, 'g', 4));
+                    addReadOnly(QStringLiteral("Raw Bounds Y"), QStringLiteral("[%1, %2]").arg(mq.bounds[2], 0, 'g', 4).arg(mq.bounds[3], 0, 'g', 4));
+                    addReadOnly(QStringLiteral("Raw Bounds Z"), QStringLiteral("[%1, %2]").arg(mq.bounds[4], 0, 'g', 4).arg(mq.bounds[5], 0, 'g', 4));
+                    const bool watertight = (mq.openEdges == 0 && mq.nonManifoldEdges == 0);
+                    addReadOnly(QStringLiteral("Watertight Check"),
+                                watertight
+                                    ? QStringLiteral("Watertight (0 open edges)")
+                                    : QStringLiteral("%1 open edge(s), %2 non-manifold").arg(mq.openEdges).arg(mq.nonManifoldEdges),
+                                watertight ? QColor("#1f8b4c") : QColor("#b86b00"));
+                } else {
+                    addReadOnly(QStringLiteral("Mesh Status"), mq.error, QColor("#c43d3d"));
+                }
+            }
 
             addSection(QStringLiteral("Motion & Thermal"));
             addVec3(QStringLiteral("Velocity (u, v, w)"), g.velocity, 5, [this, idx, commit](auto v) {
@@ -1084,7 +1292,6 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
             addOptionalDouble(QStringLiteral("Surface Temperature"), g.temperature, model_.deck.reference_temperature, 0.0, 1e5, 2, QStringLiteral("K"), [this, idx, commit](auto opt) {
                 SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].temperature = opt; commit(next, QStringLiteral("Edit Part Temperature"), false);
             });
-            addAction(QStringLiteral("Remove Part"), QStringLiteral("Delete"), [this, idx]() { emit removeGeometryRequested(idx); });
         }
         return;
     }
@@ -1188,7 +1395,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addInt(QStringLiteral("Fourier Modes"), model_.deck.vk_inlet.nmodes, 8, coollbm::bc::k_vk_nmodes_max, QString(), [this, commit](int v) {
             SimulationModel next = model_; next.deck.vk_inlet.nmodes = v; commit(next, QStringLiteral("Edit VK Modes"), false);
         });
-        addInt(QStringLiteral("Random Seed"), static_cast<int>(model_.deck.vk_inlet.seed), 0, 2147483647, QString(), [this, commit](int v) {
+        addInt(QStringLiteral("Random Seed"), clampInt(model_.deck.vk_inlet.seed, 0, 2147483647), 0, 2147483647, QString(), [this, commit](int v) {
             SimulationModel next = model_; next.deck.vk_inlet.seed = static_cast<coollbm::core::ulong>(v); commit(next, QStringLiteral("Edit VK Seed"), false);
         });
         addInt(QStringLiteral("Update Stride"), model_.deck.vk_inlet.update_stride, 1, 1000, QStringLiteral("steps"), [this, commit](int v) {
@@ -1227,14 +1434,22 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         return;
     }
 
-    if (nodeKey == QStringLiteral("solver.time") || nodeKey == QStringLiteral("solver.root") || nodeKey == QStringLiteral("stopping.root")) {
+    if (nodeKey == QStringLiteral("solver.time") || nodeKey == QStringLiteral("solver.root") ||
+        nodeKey == QStringLiteral("stopping.root") || nodeKey == QStringLiteral("stopping.criteria")) {
         resetGrid(QStringLiteral("Time Marching & Stopping Criteria"));
-        addSection(QStringLiteral("Time Marching & Stopping Criteria"));
+        addSection(QStringLiteral("Time Marching & Duration"));
         addCombo(QStringLiteral("Stopping Mode"), {QStringLiteral("Maximum Steps"), QStringLiteral("Maximum Physical Time")},
                  model_.deck.has_steps ? 0 : 1, [this, commit](int idx) {
                      SimulationModel next = model_;
                      next.deck.has_steps = (idx == 0);
                      next.deck.has_duration = (idx == 1);
+                     if (next.deck.has_duration && !(next.deck.duration > 0.0)) {
+                         const SimulationDiagnostics d = next.computeDiagnostics();
+                         next.deck.duration = std::max(1.0e-3, static_cast<double>(std::max<std::uint64_t>(1u, d.steps)) * std::max(1.0e-9, d.dt));
+                     }
+                     if (next.deck.has_steps && next.deck.steps == 0u) {
+                         next.deck.steps = std::max<std::uint64_t>(1u, next.deck.resolved_steps);
+                     }
                      commit(next, QStringLiteral("Change Stopping Criterion"), false);
                  });
         addInt(QStringLiteral("Maximum Steps"),
@@ -1247,6 +1462,16 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
             SimulationModel next = model_; next.deck.duration = v; next.deck.has_duration = true; next.deck.has_steps = false;
             commit(next, QStringLiteral("Edit Physical Duration"), false);
         });
+        addSection(QStringLiteral("Physical Convergence & Divergence Guard"));
+        addOptionalDouble(QStringLiteral("Residual |du| Target"), model_.deck.stop_residual_u, 1.0e-5, 1.0e-12, 1.0, 8, QString(), [this, commit](auto opt) {
+            SimulationModel next = model_; next.deck.stop_residual_u = opt; commit(next, QStringLiteral("Edit Residual Target"), false);
+        });
+        addInt(QStringLiteral("Convergence Patience"), static_cast<int>(model_.deck.stop_residual_patience), 1, 1000, QStringLiteral("samples"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.stop_residual_patience = static_cast<std::uint32_t>(v); commit(next, QStringLiteral("Edit Convergence Patience"), false);
+        });
+        addDouble(QStringLiteral("Max Mach Guard (0=Off)"), model_.deck.stop_max_mach_guard, 0.0, 2.0, 3, 0.05, QString(), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.stop_max_mach_guard = v; commit(next, QStringLiteral("Edit Max Mach Guard"), false);
+        });
         return;
     }
 
@@ -1256,14 +1481,14 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addBool(QStringLiteral("Enabled"), model_.deck.statistics_enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.statistics_enabled = on; commit(next, QStringLiteral("Toggle Statistics"), false);
         });
-        addInt(QStringLiteral("Start Step"), static_cast<int>(model_.deck.statistics_start_step), 0, 2000000000, QStringLiteral("steps"), [this, commit](int v) {
+        addInt(QStringLiteral("Start Step"), clampInt(model_.deck.statistics_start_step, 0, 2000000000), 0, 2000000000, QStringLiteral("steps"), [this, commit](int v) {
             SimulationModel next = model_; next.deck.statistics_start_step = static_cast<std::uint64_t>(v); next.deck.has_statistics_start_step = (v > 0);
             commit(next, QStringLiteral("Edit Statistics Start Step"), false);
         });
-        addInt(QStringLiteral("Window Steps"), static_cast<int>(model_.deck.statistics_window_steps), 0, 2000000000, QStringLiteral("steps"), [this, commit](int v) {
+        addInt(QStringLiteral("Window Steps"), clampInt(model_.deck.statistics_window_steps, 0, 2000000000), 0, 2000000000, QStringLiteral("steps"), [this, commit](int v) {
             SimulationModel next = model_; next.deck.statistics_window_steps = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Statistics Window"), false);
         });
-        addInt(QStringLiteral("Sampling Stride"), static_cast<int>(model_.deck.statistics_stride), 1, 100000, QStringLiteral("steps"), [this, commit](int v) {
+        addInt(QStringLiteral("Sampling Stride"), clampInt(model_.deck.statistics_stride, 1, 100000), 1, 100000, QStringLiteral("steps"), [this, commit](int v) {
             SimulationModel next = model_; next.deck.statistics_stride = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Statistics Stride"), false);
         });
         addBool(QStringLiteral("Turbulent Kinetic Energy (TKE)"), model_.deck.statistics_turbulence.tke, [this, commit](bool on) {
@@ -1337,37 +1562,70 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addText(QStringLiteral("Filename Prefix"), QString::fromStdString(model_.deck.output_prefix), [this, commit](const QString& v) {
             SimulationModel next = model_; next.deck.output_prefix = v.trimmed().toStdString(); commit(next, QStringLiteral("Edit Output Prefix"), false);
         });
-        addBool(QStringLiteral("Legacy VTK (.vtk)"), model_.deck.output_vtk, [this, commit](bool on) {
-            SimulationModel next = model_; next.deck.output_vtk = on; commit(next, QStringLiteral("Toggle VTK Output"), false);
+        addBool(QStringLiteral("Standard 3D Field"), model_.deck.output_vtk, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.output_vtk = on; commit(next, QStringLiteral("Toggle Standard Field Output"), false);
         });
-        addBool(QStringLiteral("VTKHDF (.vtkhdf)"), model_.deck.output_vtkhdf, [this, commit](bool on) {
-            SimulationModel next = model_; next.deck.output_vtkhdf = on; commit(next, QStringLiteral("Toggle VTKHDF Output"), false);
+        addBool(QStringLiteral("Compressed 3D Field"), model_.deck.output_vtkhdf, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.output_vtkhdf = on; commit(next, QStringLiteral("Toggle Compressed Field Output"), false);
         });
-        addBool(QStringLiteral("NetCDF (.nc)"), model_.deck.output_netcdf, [this, commit](bool on) {
+        addBool(QStringLiteral("NetCDF Grid"), model_.deck.output_netcdf, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.output_netcdf = on; commit(next, QStringLiteral("Toggle NetCDF Output"), false);
         });
-        addBool(QStringLiteral("Raw VTK"), model_.deck.output_raw_vtk, [this, commit](bool on) {
-            SimulationModel next = model_; next.deck.output_raw_vtk = on; commit(next, QStringLiteral("Toggle Raw VTK"), false);
+        addBool(QStringLiteral("Raw Binary Field"), model_.deck.output_raw_vtk, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.output_raw_vtk = on; commit(next, QStringLiteral("Toggle Raw Field Output"), false);
         });
-        addInt(QStringLiteral("Unsteady Interval"), static_cast<int>(model_.deck.unsteady_interval), 0, 100000000, QStringLiteral("steps"), [this, commit](int v) {
+        addInt(QStringLiteral("Unsteady Interval"), clampInt(model_.deck.unsteady_interval, 0, 100000000), 0, 100000000, QStringLiteral("steps"), [this, commit](int v) {
             SimulationModel next = model_; next.deck.unsteady_interval = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Unsteady Interval"), false);
         });
-        addInt(QStringLiteral("Unsteady Start Step"), static_cast<int>(model_.deck.unsteady_start_step), 0, 100000000, QStringLiteral("steps"), [this, commit](int v) {
+        addInt(QStringLiteral("Unsteady Start Step"), clampInt(model_.deck.unsteady_start_step, 0, 100000000), 0, 100000000, QStringLiteral("steps"), [this, commit](int v) {
             SimulationModel next = model_; next.deck.unsteady_start_step = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Unsteady Start"), false);
+        });
+
+        addSection(QStringLiteral("3D Bounding Box Output"));
+        addBool(QStringLiteral("Restrict to 3D Box"), model_.deck.output_clip_enabled, [this, commit](bool on) {
+            SimulationModel next = model_;
+            next.deck.output_clip_enabled = on;
+            if (on && (next.deck.output_clip_max[0] <= next.deck.output_clip_min[0] ||
+                       next.deck.output_clip_max[1] <= next.deck.output_clip_min[1] ||
+                       next.deck.output_clip_max[2] <= next.deck.output_clip_min[2])) {
+                const SimulationDiagnostics d = next.computeDiagnostics();
+                next.deck.output_clip_min = next.deck.origin;
+                next.deck.output_clip_max = {
+                    next.deck.origin[0] + d.grid[0] * d.dx,
+                    next.deck.origin[1] + d.grid[1] * d.dx,
+                    next.deck.origin[2] + d.grid[2] * d.dx
+                };
+            }
+            commit(next, QStringLiteral("Toggle 3D Output Box"), false);
+        });
+        addVec3(QStringLiteral("Box Min"), model_.deck.output_clip_min, 5, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.output_clip_min = v; commit(next, QStringLiteral("Edit Output Box Min"), false);
+        });
+        addVec3(QStringLiteral("Box Max"), model_.deck.output_clip_max, 5, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.output_clip_max = v; commit(next, QStringLiteral("Edit Output Box Max"), false);
+        });
+        addInt(QStringLiteral("Output Stride"), static_cast<int>(qMax<std::uint32_t>(1u, model_.deck.output_stride)), 1, 32, QStringLiteral("cells"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.output_stride = static_cast<std::uint32_t>(v); commit(next, QStringLiteral("Edit Output Stride"), false);
+        });
+
+        addSection(QStringLiteral("Periodic Rolling Auto-Checkpoint"));
+        addInt(QStringLiteral("Interval (Steps, 0=Off)"), static_cast<int>(qMin<std::uint64_t>(model_.deck.checkpoint_interval_steps, 100000000ULL)), 0, 100000000, QStringLiteral("steps"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.checkpoint_interval_steps = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Auto-Checkpoint Steps"), false);
+        });
+        addDouble(QStringLiteral("Interval (Minutes, 0=Off)"), model_.deck.checkpoint_interval_minutes, 0.0, 1440.0, 1, 5.0, QStringLiteral("min"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.checkpoint_interval_minutes = v; commit(next, QStringLiteral("Edit Auto-Checkpoint Minutes"), false);
+        });
+        addInt(QStringLiteral("Rolling Keep Count"), static_cast<int>(qBound<std::uint32_t>(1u, model_.deck.checkpoint_keep_count, 16u)), 1, 16, QStringLiteral("files"), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.checkpoint_keep_count = static_cast<std::uint32_t>(v); commit(next, QStringLiteral("Edit Checkpoint Keep Count"), false);
         });
         return;
     }
 
     if (nodeKey == QStringLiteral("derived.root")) {
         resetGrid(QStringLiteral("Derived Parts"));
-        addSection(QStringLiteral("Create Derived Part"));
-        addAction(QStringLiteral("Section"), QStringLiteral("New Plane Section"), [this]() { emit addDerivedPartRequested(QStringLiteral("Plane Section")); });
-        addAction(QStringLiteral("Clip"), QStringLiteral("New Clip"), [this]() { emit addDerivedPartRequested(QStringLiteral("Clip")); });
-        addAction(QStringLiteral("Threshold"), QStringLiteral("New Box Threshold"), [this]() { emit addDerivedPartRequested(QStringLiteral("Box Threshold")); });
-        addAction(QStringLiteral("Isosurface"), QStringLiteral("New Isosurface"), [this]() { emit addDerivedPartRequested(QStringLiteral("Isosurface")); });
-        addAction(QStringLiteral("Streamline"), QStringLiteral("New Streamline"), [this]() { emit addDerivedPartRequested(QStringLiteral("Streamline")); });
-        addAction(QStringLiteral("Point Probe"), QStringLiteral("New Point Probe"), [this]() { emit addProbeRequested(false); });
-        addAction(QStringLiteral("Line Probe"), QStringLiteral("New Line Probe"), [this]() { emit addProbeRequested(true); });
+        addSection(QStringLiteral("Summary"));
+        addReadOnly(QStringLiteral("Extracted Parts"), QString::number(model_.derivedParts.size()));
+        addReadOnly(QStringLiteral("Probes"), QString::number(model_.deck.probes.size()));
         return;
     }
 
@@ -1378,8 +1636,10 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
             resetGrid(dp->name);
             addSection(derivedPartKindName(dp->kind));
             addText(QStringLiteral("Name"), dp->name, [this, id, commit](const QString& v) {
+                const QString trimmed = v.trimmed();
+                if (trimmed.isEmpty()) return;
                 SimulationModel next = model_;
-                if (auto* p = next.findDerivedPart(id)) p->name = v.trimmed();
+                if (auto* p = next.findDerivedPart(id)) p->name = trimmed;
                 commit(next, QStringLiteral("Rename Derived Part"), true);
             });
             if (dp->kind == DerivedPartKind::PlaneSection || dp->kind == DerivedPartKind::Clip) {
@@ -1404,6 +1664,9 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                 });
                 addVec3(QStringLiteral("Box Max"), dp->boxMax, 5, [this, id, commit](auto v) {
                     SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->boxMax = v; commit(next, QStringLiteral("Edit Box Max"), true);
+                });
+                addBool(QStringLiteral("Interactive 3D Box Gizmo"), dp->interactiveBox, [this, id, commit](bool on) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->interactiveBox = on; commit(next, QStringLiteral("Toggle Box Gizmo"), true);
                 });
             } else if (dp->kind == DerivedPartKind::Isosurface) {
                 addEditableCombo(QStringLiteral("Scalar Field Function"), allFieldFunctionNames(), dp->isoField, [this, id, commit](const QString& f) {
@@ -1450,8 +1713,10 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                 addDouble(QStringLiteral("Max Propagation (0=Auto)"), dp->maxPropagation, 0.0, 1e6, 4, 0.5, lenUnit, [this, id, commit](double v) {
                     SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->maxPropagation = v; commit(next, QStringLiteral("Edit Max Propagation"), true);
                 });
+                addBool(QStringLiteral("Interactive 3D Seed Line"), dp->interactiveLine, [this, id, commit](bool on) {
+                    SimulationModel next = model_; if (auto* p = next.findDerivedPart(id)) p->interactiveLine = on; commit(next, QStringLiteral("Toggle Line Gizmo"), true);
+                });
             }
-            addAction(QStringLiteral("Delete Part"), QStringLiteral("Delete"), [this, id]() { emit removeDerivedPartRequested(id); });
         }
         return;
     }
@@ -1463,7 +1728,9 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
             resetGrid(QString::fromStdString(pr.name));
             addSection(pr.is_line ? QStringLiteral("Line Probe") : QStringLiteral("Point Probe"));
             addText(QStringLiteral("Name"), QString::fromStdString(pr.name), [this, idx, commit](const QString& v) {
-                SimulationModel next = model_; next.deck.probes[static_cast<std::size_t>(idx)].name = v.trimmed().toStdString(); commit(next, QStringLiteral("Rename Probe"), true);
+                const QString trimmed = v.trimmed();
+                if (trimmed.isEmpty()) return;
+                SimulationModel next = model_; next.deck.probes[static_cast<std::size_t>(idx)].name = trimmed.toStdString(); commit(next, QStringLiteral("Rename Probe"), true);
             });
             if (!pr.is_line) {
                 addVec3(QStringLiteral("Position"), pr.position, 5, [this, idx, commit](auto v) {
@@ -1476,25 +1743,21 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                 addVec3(QStringLiteral("End"), pr.end, 5, [this, idx, commit](auto v) {
                     SimulationModel next = model_; next.deck.probes[static_cast<std::size_t>(idx)].end = v; commit(next, QStringLiteral("Move Line Probe End"), true);
                 });
-                addInt(QStringLiteral("Sample Points"), static_cast<int>(pr.count), 2, 4096, QString(), [this, idx, commit](int v) {
+                addInt(QStringLiteral("Sample Points"), clampInt(pr.count, 2, 4096), 2, 4096, QString(), [this, idx, commit](int v) {
                     SimulationModel next = model_; next.deck.probes[static_cast<std::size_t>(idx)].count = static_cast<std::uint32_t>(v); commit(next, QStringLiteral("Edit Probe Count"), false);
                 });
             }
-            addInt(QStringLiteral("Sampling Interval"), static_cast<int>(pr.interval), 1, 10000000, QStringLiteral("steps"), [this, idx, commit](int v) {
+            addInt(QStringLiteral("Sampling Interval"), clampInt(pr.interval, 1, 10000000), 1, 10000000, QStringLiteral("steps"), [this, idx, commit](int v) {
                 SimulationModel next = model_; next.deck.probes[static_cast<std::size_t>(idx)].interval = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Probe Interval"), false);
             });
-            addAction(QStringLiteral("Remove Probe"), QStringLiteral("Delete"), [this, idx]() { emit removeProbeRequested(idx); });
         }
         return;
     }
 
     if (nodeKey == QStringLiteral("scenes.root")) {
         resetGrid(QStringLiteral("Scenes"));
-        addSection(QStringLiteral("Create Scene"));
-        addAction(QStringLiteral("Geometry"), QStringLiteral("New Geometry Scene"), [this]() { emit newSceneRequested(QStringLiteral("Geometry")); });
-        addAction(QStringLiteral("Scalar"), QStringLiteral("New Scalar Scene"), [this]() { emit newSceneRequested(QStringLiteral("Scalar")); });
-        addAction(QStringLiteral("Vector"), QStringLiteral("New Vector Scene"), [this]() { emit newSceneRequested(QStringLiteral("Vector")); });
-        addAction(QStringLiteral("Empty"), QStringLiteral("New Empty Scene"), [this]() { emit newSceneRequested(QStringLiteral("Empty")); });
+        addSection(QStringLiteral("Summary"));
+        addReadOnly(QStringLiteral("Scene Count"), QString::number(model_.scenes.size()));
         return;
     }
 
@@ -1505,16 +1768,13 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
             resetGrid(sc->name);
             addSection(QStringLiteral("Scene"));
             addText(QStringLiteral("Name"), sc->name, [this, scId, commit](const QString& v) {
-                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->name = v.trimmed(); commit(next, QStringLiteral("Rename Scene"), false);
+                const QString trimmed = v.trimmed();
+                if (trimmed.isEmpty()) return;
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->name = trimmed; commit(next, QStringLiteral("Rename Scene"), false);
             });
-            addAction(QStringLiteral("Viewport"), QStringLiteral("Open / Focus Scene Tab"), [this, scId]() { emit openSceneRequested(scId); });
-            addSection(QStringLiteral("Add Displayer"));
-            for (const QString& dk : {QStringLiteral("Outline"), QStringLiteral("Geometry"), QStringLiteral("Scalar"),
-                                      QStringLiteral("Vector"), QStringLiteral("Streamline"), QStringLiteral("Surface LIC"),
-                                      QStringLiteral("Volume"), QStringLiteral("Particle")}) {
-                addAction(dk, QStringLiteral("Add %1 Displayer").arg(dk), [this, scId, dk]() { emit addDisplayerRequested(scId, dk); });
-            }
-            addAction(QStringLiteral("Remove Scene"), QStringLiteral("Delete Scene"), [this, scId]() { emit deleteSceneRequested(scId); });
+            addReadOnly(QStringLiteral("Displayers"), QString::number(sc->displayers.size()));
+            addReadOnly(QStringLiteral("Orientation Axes"), sc->attributes.showOrientationAxes ? QStringLiteral("Visible") : QStringLiteral("Hidden"));
+            addReadOnly(QStringLiteral("Coordinate Axes"), sc->attributes.showCoordinateGrid ? QStringLiteral("Visible") : QStringLiteral("Hidden"));
         }
         return;
     }
@@ -1524,7 +1784,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         const auto* sc = model_.findScene(scId);
         if (sc) {
             resetGrid(sc->name + QStringLiteral(" / Attributes"));
-            addSection(QStringLiteral("Background & Viewport"));
+            addSection(QStringLiteral("Background & Axes"));
             addBool(QStringLiteral("Gradient Background"), sc->attributes.useGradientBackground, [this, scId, commit](bool on) {
                 SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.useGradientBackground = on; commit(next, QStringLiteral("Toggle Gradient Background"), true);
             });
@@ -1535,28 +1795,31 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                 SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.backgroundBottom = c; commit(next, QStringLiteral("Edit Background Bottom"), true);
             });
             addBool(QStringLiteral("Orientation Axes"), sc->attributes.showOrientationAxes, [this, scId, commit](bool on) {
-                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.showOrientationAxes = on; commit(next, QStringLiteral("Toggle Axes"), true);
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.showOrientationAxes = on; commit(next, QStringLiteral("Toggle Orientation Axes"), true);
             });
-            addSection(QStringLiteral("Lighting & PBR"));
+            addBool(QStringLiteral("Coordinate Axes"), sc->attributes.showCoordinateGrid, [this, scId, commit](bool on) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.showCoordinateGrid = on; commit(next, QStringLiteral("Toggle Coordinate Axes"), true);
+            });
+            addSection(QStringLiteral("Lighting & Surface"));
             const QStringList rigs = {QStringLiteral("Headlight"), QStringLiteral("SceneLight"), QStringLiteral("Directional")};
-            addCombo(QStringLiteral("Lighting Rig"), rigs, qMax(0, rigs.indexOf(sc->attributes.lightingMode)), [this, scId, rigs, commit](int idx) {
-                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.lightingMode = rigs[idx]; commit(next, QStringLiteral("Change Lighting Rig"), true);
+            addCombo(QStringLiteral("Lighting Mode"), rigs, qMax(0, rigs.indexOf(sc->attributes.lightingMode)), [this, scId, rigs, commit](int idx) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.lightingMode = rigs[idx]; commit(next, QStringLiteral("Change Lighting Mode"), true);
             });
-            addDouble(QStringLiteral("PBR Metallic"), sc->attributes.pbrMetallic, 0.0, 1.0, 2, 0.05, QString(), [this, scId, commit](double v) {
+            addDouble(QStringLiteral("Metallic"), sc->attributes.pbrMetallic, 0.0, 1.0, 2, 0.05, QString(), [this, scId, commit](double v) {
                 SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.pbrMetallic = v; commit(next, QStringLiteral("Edit Metallic"), true);
             });
-            addDouble(QStringLiteral("PBR Roughness"), sc->attributes.pbrRoughness, 0.05, 1.0, 2, 0.05, QString(), [this, scId, commit](double v) {
+            addDouble(QStringLiteral("Roughness"), sc->attributes.pbrRoughness, 0.05, 1.0, 2, 0.05, QString(), [this, scId, commit](double v) {
                 SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.pbrRoughness = v; commit(next, QStringLiteral("Edit Roughness"), true);
             });
-            addSection(QStringLiteral("Ray Tracing (OSPRay + OIDN)"));
-            addBool(QStringLiteral("Enable OSPRay Pathtracer"), sc->attributes.osprayEnabled, [this, scId, commit](bool on) {
-                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.osprayEnabled = on; commit(next, QStringLiteral("Toggle OSPRay"), true);
+            addSection(QStringLiteral("Ray Tracing"));
+            addBool(QStringLiteral("Enable Ray Tracing"), sc->attributes.osprayEnabled, [this, scId, commit](bool on) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.osprayEnabled = on; commit(next, QStringLiteral("Toggle Ray Tracing"), true);
             });
             addInt(QStringLiteral("Samples Per Pixel"), sc->attributes.ospraySamples, 1, 128, QString(), [this, scId, commit](int v) {
-                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.ospraySamples = v; commit(next, QStringLiteral("Edit OSPRay SPP"), true);
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.ospraySamples = v; commit(next, QStringLiteral("Edit Ray Tracing Samples"), true);
             });
-            addBool(QStringLiteral("Intel OIDN Denoiser"), sc->attributes.osprayDenoiser, [this, scId, commit](bool on) {
-                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.osprayDenoiser = on; commit(next, QStringLiteral("Toggle OIDN"), true);
+            addBool(QStringLiteral("Image Denoising"), sc->attributes.osprayDenoiser, [this, scId, commit](bool on) {
+                SimulationModel next = model_; if (auto* s = next.findScene(scId)) s->attributes.osprayDenoiser = on; commit(next, QStringLiteral("Toggle Image Denoising"), true);
             });
         }
         return;
@@ -1576,9 +1839,11 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
             resetGrid(disp->name);
             addSection(displayerKindName(disp->kind) + QStringLiteral(" Displayer"));
             addText(QStringLiteral("Name"), disp->name, [this, scId, dId, commit](const QString& v) {
+                const QString trimmed = v.trimmed();
+                if (trimmed.isEmpty()) return;
                 SimulationModel next = model_;
                 if (auto* s = next.findScene(scId)) {
-                    for (auto& d : s->displayers) if (d.id == dId) d.name = v.trimmed();
+                    for (auto& d : s->displayers) if (d.id == dId) d.name = trimmed;
                 }
                 commit(next, QStringLiteral("Rename Displayer"), false);
             });
@@ -1589,16 +1854,19 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                 }
                 commit(next, QStringLiteral("Toggle Displayer"), true);
             });
-            addAction(QStringLiteral("Parts"), formatPartRefsSummary(disp->partRefs), [this, scId, dId, refs = disp->partRefs, commit]() {
-                PartPickerDialog dlg(model_, refs, this);
-                if (dlg.exec() == QDialog::Accepted) {
-                    SimulationModel next = model_;
-                    if (auto* s = next.findScene(scId)) {
-                        for (auto& d : s->displayers) if (d.id == dId) d.partRefs = dlg.selectedPartRefs();
-                    }
-                    commit(next, QStringLiteral("Select Displayer Parts"), true);
-                }
-            });
+            addPicker(QStringLiteral("Parts"),
+                      formatPartRefsSummary(disp->partRefs),
+                      QStringLiteral("Select parts assigned to this displayer..."),
+                      [this, scId, dId, refs = disp->partRefs, commit]() {
+                          PartPickerDialog dlg(model_, refs, this);
+                          if (dlg.exec() == QDialog::Accepted) {
+                              SimulationModel next = model_;
+                              if (auto* s = next.findScene(scId)) {
+                                  for (auto& d : s->displayers) if (d.id == dId) d.partRefs = dlg.selectedPartRefs();
+                              }
+                              commit(next, QStringLiteral("Select Displayer Parts"), true);
+                          }
+                      });
             addCombo(QStringLiteral("Representation"),
                      {QStringLiteral("Surface"), QStringLiteral("Wireframe"), QStringLiteral("Surface With Edges"), QStringLiteral("Points")},
                      static_cast<int>(disp->representation), [this, scId, dId, commit](int idx) {
@@ -1617,10 +1885,15 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
             });
 
             if (disp->kind == DisplayerKind::Geometry) {
-                addBool(QStringLiteral("Color By Boundary Type"), disp->colorByBoundaryType, [this, scId, dId, commit](bool on) {
+                addBool(QStringLiteral("Color By Boundary"), disp->colorByBoundaryType, [this, scId, dId, commit](bool on) {
                     SimulationModel next = model_;
                     if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.colorByBoundaryType = on;
                     commit(next, QStringLiteral("Toggle Boundary Color"), true);
+                });
+                addBool(QStringLiteral("Show Probes"), disp->showProbes, [this, scId, dId, commit](bool on) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.showProbes = on;
+                    commit(next, QStringLiteral("Toggle Probe Markers"), true);
                 });
                 addColor(QStringLiteral("Solid Color"), disp->solidColor, [this, scId, dId, commit](const QColor& c) {
                     SimulationModel next = model_;
@@ -1650,11 +1923,27 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                     if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.invertColorMap = on;
                     commit(next, QStringLiteral("Invert Color Map"), true);
                 });
-                addBool(QStringLiteral("Auto Range"), disp->autoRange, [this, scId, dId, commit](bool on) {
-                    SimulationModel next = model_;
-                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.autoRange = on;
-                    commit(next, QStringLiteral("Toggle Auto Range"), true);
-                });
+                addCombo(QStringLiteral("Range Mode"),
+                         {QStringLiteral("Automatic (Min-Max)"),
+                          QStringLiteral("Percentile (1% - 99%)"),
+                          QStringLiteral("Percentile (2% - 98%)"),
+                          QStringLiteral("User Specified")},
+                         disp->autoRange ? 0 : 3,
+                         [this, scId, dId, commit](int idx) {
+                             if (idx == 0) {
+                                 SimulationModel next = model_;
+                                 if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.autoRange = true;
+                                 commit(next, QStringLiteral("Reset Auto Range"), true);
+                             } else if (idx == 1) {
+                                 emit applyPercentileRangeRequested(scId, dId, 1.0, 99.0);
+                             } else if (idx == 2) {
+                                 emit applyPercentileRangeRequested(scId, dId, 2.0, 98.0);
+                             } else if (idx == 3) {
+                                 SimulationModel next = model_;
+                                 if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.autoRange = false;
+                                 commit(next, QStringLiteral("Set User Range"), true);
+                             }
+                         });
                 addDouble(QStringLiteral("Min"), disp->rangeMin, -1e9, 1e9, 4, 0.1, QString(), [this, scId, dId, commit](double v) {
                     SimulationModel next = model_;
                     if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) { d.rangeMin = v; d.autoRange = false; }
@@ -1675,11 +1964,40 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                     if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.contourLevels = v;
                     commit(next, QStringLiteral("Edit Contour Levels"), true);
                 });
+
+                addSection(QStringLiteral("Color Legend"));
                 addBool(QStringLiteral("Show Color Bar"), disp->showColorBar, [this, scId, dId, commit](bool on) {
                     SimulationModel next = model_;
                     if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.showColorBar = on;
                     commit(next, QStringLiteral("Toggle Color Bar"), true);
                 });
+                addCombo(QStringLiteral("Orientation"),
+                         {QStringLiteral("Vertical"), QStringLiteral("Horizontal")},
+                         canonicalLegendOrientation(disp->legend.orientation) == QStringLiteral("Horizontal") ? 1 : 0,
+                         [this, scId, dId, commit](int idx) {
+                             SimulationModel next = model_;
+                             if (auto* s = next.findScene(scId)) {
+                                 for (auto& d : s->displayers) {
+                                     if (d.id == dId) {
+                                         d.legend.autoOrient = false;
+                                         d.legend.orientation = (idx == 1) ? QStringLiteral("Horizontal") : QStringLiteral("Vertical");
+                                     }
+                                 }
+                             }
+                             commit(next, QStringLiteral("Change Legend Orientation"), true);
+                         });
+                addBool(QStringLiteral("Reverse Legend"), disp->legend.reverseLegend, [this, scId, dId, commit](bool on) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.legend.reverseLegend = on;
+                    commit(next, QStringLiteral("Reverse Legend"), true);
+                });
+                const QString legSummary = QStringLiteral("%1, %2 labels")
+                    .arg(canonicalLegendOrientation(disp->legend.orientation))
+                    .arg(disp->legend.labelCount);
+                addPicker(QStringLiteral("Legend Format"),
+                          legSummary,
+                          QStringLiteral("Edit Color Legend Properties..."),
+                          [this, scId, dId]() { emit editDisplayerLegendRequested(scId, dId); });
 
                 if (disp->kind == DisplayerKind::Vector) {
                     addDouble(QStringLiteral("Glyph Scale"), disp->glyphScale, 0.05, 50.0, 2, 0.1, QString(), [this, scId, dId, commit](double v) {
@@ -1709,7 +2027,159 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                     });
                 }
             }
-            addAction(QStringLiteral("Delete Displayer"), QStringLiteral("Delete"), [this, scId, dId]() { emit removeDisplayerRequested(scId, dId); });
+        }
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("reports.aero")) {
+        resetGrid(QStringLiteral("Aerodynamic Reference"));
+        addSection(QStringLiteral("Force & Moment Coefficient Reference"));
+        addDouble(QStringLiteral("Reference Area (0=Auto)"), model_.deck.aero_ref_area, 0.0, 1e9, 5, 0.1,
+                  si ? QStringLiteral("m^2") : QStringLiteral("lu^2"), [this, commit](double v) {
+                      SimulationModel next = model_; next.deck.aero_ref_area = v; commit(next, QStringLiteral("Edit Aero Ref Area"), false);
+                  });
+        addDouble(QStringLiteral("Reference Length (0=Auto)"), model_.deck.aero_ref_length, 0.0, 1e6, 5, 0.1, lenUnit, [this, commit](double v) {
+            SimulationModel next = model_; next.deck.aero_ref_length = v; commit(next, QStringLiteral("Edit Aero Ref Length"), false);
+        });
+        addVec3(QStringLiteral("Flow (Drag) Direction"), model_.deck.aero_flow_dir, 3, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.aero_flow_dir = v; commit(next, QStringLiteral("Edit Flow Direction"), false);
+        });
+        addVec3(QStringLiteral("Lift Direction"), model_.deck.aero_lift_dir, 3, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.aero_lift_dir = v; commit(next, QStringLiteral("Edit Lift Direction"), false);
+        });
+        addVec3(QStringLiteral("Moment Center"), model_.deck.aero_moment_center, 4, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.aero_moment_center = v; commit(next, QStringLiteral("Edit Moment Center"), false);
+        });
+        return;
+    }
+
+    if (nodeKey.startsWith(QStringLiteral("report.item:"))) {
+        const QString rid = nodeKey.mid(12);
+        const auto* rpt = model_.findReport(rid);
+        if (rpt) {
+            resetGrid(rpt->name);
+            addSection(reportKindName(rpt->kind));
+            addText(QStringLiteral("Name"), rpt->name, [this, rid, commit](const QString& v) {
+                const QString trimmed = v.trimmed();
+                if (trimmed.isEmpty()) return;
+                SimulationModel next = model_; if (auto* r = next.findReport(rid)) r->name = trimmed; commit(next, QStringLiteral("Rename Report"), false);
+            });
+            addCombo(QStringLiteral("Report Type"),
+                     {QStringLiteral("Surface Average"), QStringLiteral("Surface Integral"), QStringLiteral("Mass Flow Rate"),
+                      QStringLiteral("Volume Average"), QStringLiteral("Volume Min/Max"), QStringLiteral("Force Coefficients")},
+                     static_cast<int>(rpt->kind), [this, rid, commit](int idx) {
+                         SimulationModel next = model_;
+                         if (auto* r = next.findReport(rid)) {
+                             r->kind = static_cast<ReportKind>(idx);
+                             r->hasEvaluated = false;
+                             r->lastDetail.clear();
+                         }
+                         commit(next, QStringLiteral("Change Report Type"), false);
+                     });
+            QStringList partOptions = {
+                QStringLiteral("domain_volume"),
+                QStringLiteral("domain_surface"),
+                QStringLiteral("boundary:west"),
+                QStringLiteral("boundary:east"),
+                QStringLiteral("boundary:south"),
+                QStringLiteral("boundary:north"),
+                QStringLiteral("boundary:bottom"),
+                QStringLiteral("boundary:top")
+            };
+            for (const auto& dp : model_.derivedParts) {
+                partOptions << (QStringLiteral("derived:") + dp.id);
+            }
+            addEditableCombo(QStringLiteral("Target Part"), partOptions, rpt->partRef, [this, rid, commit](const QString& p) {
+                SimulationModel next = model_;
+                if (auto* r = next.findReport(rid)) {
+                    r->partRef = p.trimmed();
+                    r->hasEvaluated = false;
+                    r->lastDetail.clear();
+                }
+                commit(next, QStringLiteral("Change Report Part"), false);
+            });
+            if (rpt->kind != ReportKind::MassFlowRate && rpt->kind != ReportKind::ForceCoefficients) {
+                addEditableCombo(QStringLiteral("Field Function"), allFieldFunctionNames(), rpt->fieldFunction, [this, rid, commit](const QString& f) {
+                    SimulationModel next = model_;
+                    if (auto* r = next.findReport(rid)) {
+                        r->fieldFunction = f;
+                        r->hasEvaluated = false;
+                        r->lastDetail.clear();
+                    }
+                    commit(next, QStringLiteral("Change Report Field"), false);
+                });
+                addCombo(QStringLiteral("Component"), {QStringLiteral("Magnitude"), QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")},
+                         qBound(0, rpt->component + 1, 3), [this, rid, commit](int idx) {
+                             SimulationModel next = model_;
+                             if (auto* r = next.findReport(rid)) {
+                                 r->component = idx - 1;
+                                 r->hasEvaluated = false;
+                                 r->lastDetail.clear();
+                             }
+                             commit(next, QStringLiteral("Change Report Component"), false);
+                         });
+            }
+            addSection(QStringLiteral("Evaluation"));
+            addPicker(QStringLiteral("Evaluate"), QStringLiteral("Evaluate Report Now"),
+                      QStringLiteral("Evaluate this engineering report on the active loaded solution"),
+                      [this, rid]() { emit evaluateReportRequested(rid); });
+            addReadOnly(QStringLiteral("Value"),
+                        rpt->hasEvaluated
+                            ? QStringLiteral("%1 %2").arg(rpt->lastValue, 0, 'g', 6).arg(rpt->lastUnit).trimmed()
+                            : QStringLiteral("Not evaluated"),
+                        rpt->hasEvaluated ? QColor("#01698d") : QColor());
+            if (!rpt->lastDetail.isEmpty()) {
+                addReadOnly(QStringLiteral("Summary"), rpt->lastDetail);
+            }
+        }
+        return;
+    }
+
+    if (nodeKey.startsWith(QStringLiteral("fieldfn.item:"))) {
+        const QString fid = nodeKey.mid(13);
+        const auto* fn = model_.findFieldFunction(fid);
+        if (fn) {
+            resetGrid(fn->name);
+            addSection(QStringLiteral("Custom Field Function"));
+            addText(QStringLiteral("Name"), fn->name, [this, fid, commit](const QString& v) {
+                const QString trimmed = v.trimmed();
+                if (trimmed.isEmpty()) return;
+                SimulationModel next = model_;
+                if (auto* f = next.findFieldFunction(fid)) {
+                    const QString oldName = f->name;
+                    f->name = trimmed;
+                    if (oldName.compare(trimmed, Qt::CaseInsensitive) != 0) {
+                        for (auto& sc : next.scenes) {
+                            for (auto& d : sc.displayers) {
+                                if (d.fieldFunction.compare(oldName, Qt::CaseInsensitive) == 0) d.fieldFunction = trimmed;
+                            }
+                        }
+                        for (auto& dp : next.derivedParts) {
+                            if (dp.isoField.compare(oldName, Qt::CaseInsensitive) == 0) dp.isoField = trimmed;
+                            if (dp.vectorField.compare(oldName, Qt::CaseInsensitive) == 0) dp.vectorField = trimmed;
+                        }
+                        for (auto& pl : next.plots) {
+                            if (pl.xyFieldFunction.compare(oldName, Qt::CaseInsensitive) == 0) pl.xyFieldFunction = trimmed;
+                        }
+                        for (auto& r : next.reports) {
+                            if (r.fieldFunction.compare(oldName, Qt::CaseInsensitive) == 0) {
+                                r.fieldFunction = trimmed;
+                                r.hasEvaluated = false;
+                            }
+                        }
+                    }
+                }
+                commit(next, QStringLiteral("Rename Field Function"), true);
+            });
+            addText(QStringLiteral("Expression"), fn->expression, [this, fid, commit](const QString& v) {
+                SimulationModel next = model_; if (auto* f = next.findFieldFunction(fid)) f->expression = v.trimmed(); commit(next, QStringLiteral("Edit Field Expression"), true);
+            });
+            addText(QStringLiteral("Unit"), fn->unit, [this, fid, commit](const QString& v) {
+                SimulationModel next = model_; if (auto* f = next.findFieldFunction(fid)) f->unit = v.trimmed(); commit(next, QStringLiteral("Edit Field Unit"), true);
+            });
+            addPicker(QStringLiteral("Expression Editor"), QStringLiteral("Open Full Editor..."),
+                      QStringLiteral("Edit mathematical expression with live validation"),
+                      [this, fid]() { emit editFieldFunctionRequested(fid); });
         }
         return;
     }
@@ -1721,27 +2191,79 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
             resetGrid(pl->name);
             addSection(plotKindName(pl->kind));
             addText(QStringLiteral("Title"), pl->name, [this, pid, commit](const QString& v) {
-                SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->name = v.trimmed(); commit(next, QStringLiteral("Rename Plot"), false);
+                const QString trimmed = v.trimmed();
+                if (trimmed.isEmpty()) return;
+                SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->name = trimmed; commit(next, QStringLiteral("Rename Plot"), false);
             });
-            addBool(QStringLiteral("Log10 Y-Axis"), pl->logScaleY, [this, pid, commit](bool on) {
+            addBool(QStringLiteral("Logarithmic Y-Axis"), pl->logScaleY, [this, pid, commit](bool on) {
                 SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->logScaleY = on; commit(next, QStringLiteral("Toggle Log Y"), false);
             });
-            addAction(QStringLiteral("Display"), QStringLiteral("Open Plot Tab"), [this, pid]() { emit openPlotRequested(pid); });
+            if (pl->kind == PlotKind::Forces) {
+                addCombo(QStringLiteral("Display Mode"), {QStringLiteral("Forces (Fx, Fy, Fz)"), QStringLiteral("Coefficients (Cd, Cl, Cs)")},
+                         pl->forceCoefficientMode ? 1 : 0, [this, pid, commit](int idx) {
+                             SimulationModel next = model_;
+                             if (auto* p = next.findPlot(pid)) p->forceCoefficientMode = (idx == 1);
+                             commit(next, QStringLiteral("Change Force Plot Mode"), false);
+                         });
+            }
+            if (pl->kind == PlotKind::XYProfile) {
+                addSection(QStringLiteral("Spatial Line Profile Sampling"));
+                addEditableCombo(QStringLiteral("Field Function"), allFieldFunctionNames(), pl->xyFieldFunction, [this, pid, commit](const QString& f) {
+                    SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->xyFieldFunction = f; commit(next, QStringLiteral("Change XY Plot Field"), false);
+                });
+                addCombo(QStringLiteral("Component"), {QStringLiteral("Magnitude"), QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")},
+                         qBound(0, pl->xyComponent + 1, 3), [this, pid, commit](int idx) {
+                             SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->xyComponent = idx - 1; commit(next, QStringLiteral("Change XY Plot Component"), false);
+                         });
+                addCombo(QStringLiteral("X-Axis Coordinate"), {QStringLiteral("Arc Length"), QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")},
+                         qBound(0, pl->xyAxisMode, 3), [this, pid, commit](int idx) {
+                             SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->xyAxisMode = idx; commit(next, QStringLiteral("Change XY Axis Mode"), false);
+                         });
+                addVec3(QStringLiteral("Start (x, y, z)"), pl->xyStart, 4, [this, pid, commit](auto v) {
+                    SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->xyStart = v; commit(next, QStringLiteral("Edit XY Line Start"), false);
+                });
+                addVec3(QStringLiteral("End (x, y, z)"), pl->xyEnd, 4, [this, pid, commit](auto v) {
+                    SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->xyEnd = v; commit(next, QStringLiteral("Edit XY Line End"), false);
+                });
+                addInt(QStringLiteral("Samples"), pl->xySamples, 4, 2048, QString(), [this, pid, commit](int v) {
+                    SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->xySamples = v; commit(next, QStringLiteral("Edit XY Sample Count"), false);
+                });
+            }
+            addText(QStringLiteral("X-Axis Title"), pl->xAxisTitle, [this, pid, commit](const QString& v) {
+                SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->xAxisTitle = v; commit(next, QStringLiteral("Edit Plot X-Axis"), false);
+            });
+            addText(QStringLiteral("Y-Axis Title"), pl->yAxisTitle, [this, pid, commit](const QString& v) {
+                SimulationModel next = model_; if (auto* p = next.findPlot(pid)) p->yAxisTitle = v; commit(next, QStringLiteral("Edit Plot Y-Axis"), false);
+            });
         }
         return;
     }
 
     if (nodeKey == QStringLiteral("tools.fieldfunctions")) {
         resetGrid(QStringLiteral("Field Functions"));
-        addSection(QStringLiteral("Solver Output Fields"));
+        addSection(QStringLiteral("Primary Fields"));
         addReadOnly(QStringLiteral("velocity"), QStringLiteral("Vector [u, v, w] (Magnitude, X, Y, Z)"));
-        addReadOnly(QStringLiteral("rho"), QStringLiteral("Scalar fluid density"));
-        addReadOnly(QStringLiteral("temperature"), QStringLiteral("Scalar temperature (when Thermal enabled)"));
+        addReadOnly(QStringLiteral("rho"), QStringLiteral("Fluid density"));
+        addReadOnly(QStringLiteral("temperature"), QStringLiteral("Fluid temperature (when Thermal enabled)"));
         addReadOnly(QStringLiteral("flags"), QStringLiteral("Cell classification mask"));
-        addSection(QStringLiteral("Derived Field Functions (On-the-Fly VTK)"));
-        addReadOnly(QStringLiteral("Vorticity"), QStringLiteral("Curl(u) vector & magnitude via vtkGradientFilter"));
-        addReadOnly(QStringLiteral("Q-Criterion"), QStringLiteral("Second invariant Q of velocity gradient tensor"));
-        addReadOnly(QStringLiteral("Divergence"), QStringLiteral("Div(u) compressibility check"));
+        addSection(QStringLiteral("Built-in Physical Derived Fields"));
+        addReadOnly(QStringLiteral("Static Pressure"), QStringLiteral("p = cs^2 * (rho - rho_ref)"));
+        addReadOnly(QStringLiteral("Pressure Coefficient"), QStringLiteral("Cp = p / (0.5 * rho_ref * U_ref^2)"));
+        addReadOnly(QStringLiteral("Total Pressure"), QStringLiteral("p0 = p + 0.5 * rho * |u|^2"));
+        addReadOnly(QStringLiteral("Local Mach"), QStringLiteral("Ma = |u| / cs"));
+        addReadOnly(QStringLiteral("Vorticity"), QStringLiteral("Velocity curl (vector & magnitude)"));
+        addReadOnly(QStringLiteral("Q-Criterion"), QStringLiteral("Second invariant of velocity gradient"));
+        addReadOnly(QStringLiteral("Lambda2"), QStringLiteral("Jeong-Hussain middle eigenvalue of S^2 + Omega^2"));
+        addReadOnly(QStringLiteral("Strain Rate"), QStringLiteral("|S| = sqrt(2 * S_ij * S_ij)"));
+        addReadOnly(QStringLiteral("Divergence"), QStringLiteral("Velocity divergence"));
+        addReadOnly(QStringLiteral("Velocity Fluctuation"), QStringLiteral("u' = u - u_avg (requires time-average field)"));
+        addSection(QStringLiteral("Custom User Field Functions (%1)").arg(model_.fieldFunctions.size()));
+        addPicker(QStringLiteral("Create"), QStringLiteral("New Custom Field Function..."),
+                  QStringLiteral("Define a custom mathematical expression field function"),
+                  [this]() { emit addFieldFunctionRequested(); });
+        for (const auto& fn : model_.fieldFunctions) {
+            addReadOnly(fn.name, fn.expression + (fn.unit.isEmpty() ? QString() : QStringLiteral(" [%1]").arg(fn.unit)));
+        }
         return;
     }
 
@@ -1749,29 +2271,50 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         resetGrid(QStringLiteral("Color Maps"));
         addSection(QStringLiteral("Catalog"));
         addReadOnly(QStringLiteral("Available Maps"), QString::number(ColorMapCatalog::instance().names().size()));
-        addAction(QStringLiteral("External Catalog"), QStringLiteral("Import ParaView ColorMaps.json..."), [this]() { emit importColorMapRequested(); });
+        addPicker(QStringLiteral("Color Map Editor"), QStringLiteral("Manage & Edit"),
+                  QStringLiteral("Open Color Map Editor..."),
+                  [this]() { emit editColorMapsRequested(QString()); });
+        addPicker(QStringLiteral("External Catalog"), QStringLiteral("Import Color Maps"),
+                  QStringLiteral("Import color map definitions..."),
+                  [this]() { emit importColorMapRequested(); });
         return;
     }
 
     if (nodeKey == QStringLiteral("tools.views") || nodeKey.startsWith(QStringLiteral("scene.view:"))) {
         resetGrid(QStringLiteral("Camera Views"));
         addSection(QStringLiteral("Saved Views"));
-        addAction(QStringLiteral("Capture Active"), QStringLiteral("Save Current Camera View"), [this]() {
-            emit captureCameraPresetRequested(QStringLiteral("View %1").arg(model_.cameraPresets.size() + 1));
-        });
+        addPicker(QStringLiteral("Capture Active"), QStringLiteral("Save Current View"),
+                  QStringLiteral("Save active scene camera view"),
+                  [this]() { emit captureCameraPresetRequested(QStringLiteral("View %1").arg(model_.cameraPresets.size() + 1)); });
         for (int i = 0; i < model_.cameraPresets.size(); ++i) {
-            addAction(model_.cameraPresets[i].name, QStringLiteral("Restore"), [this, i]() { emit applyCameraPresetRequested(i); });
+            addPicker(model_.cameraPresets[i].name, QStringLiteral("Restore View"),
+                      QStringLiteral("Apply saved camera view"),
+                      [this, i]() { emit applyCameraPresetRequested(i); });
         }
         return;
     }
 
+    if (nodeKey == QStringLiteral("tools.coords") || nodeKey == QStringLiteral("tools.coords.lab")) {
+        resetGrid(QStringLiteral("Laboratory Coordinate System"));
+        addSection(QStringLiteral("Cartesian Reference Frame"));
+        addReadOnly(QStringLiteral("Type"), QStringLiteral("Cartesian (Right-Handed)"));
+        addReadOnly(QStringLiteral("Origin"), formatVec3(model_.deck.origin, 5));
+        addReadOnly(QStringLiteral("Length Unit"), lenUnit);
+        addReadOnly(QStringLiteral("X Axis"), QStringLiteral("[1, 0, 0]"));
+        addReadOnly(QStringLiteral("Y Axis"), QStringLiteral("[0, 1, 0]"));
+        addReadOnly(QStringLiteral("Z Axis"), QStringLiteral("[0, 0, 1]"));
+        return;
+    }
+
     if (nodeKey == QStringLiteral("tools.plugins")) {
-        resetGrid(QStringLiteral("Plugins & StreamCenter+"));
-        addSection(QStringLiteral("SCP-SolverSDK / CoolLBM Discovery"));
-        addAction(QStringLiteral("Plugin Scan"), QStringLiteral("Rescan Directories"), [this]() { emit discoverPluginsRequested(); });
+        resetGrid(QStringLiteral("External Tools"));
+        addSection(QStringLiteral("Tool Discovery"));
+        addPicker(QStringLiteral("Discovery"), QStringLiteral("Rescan Directories"),
+                  QStringLiteral("Scan configured directories for external tools"),
+                  [this]() { emit discoverPluginsRequested(); });
         addReadOnly(QStringLiteral("Discovered Tools"), QString::number(discoveredPlugins_.size()));
         for (const auto& pl : discoveredPlugins_) {
-            addAction(pl.name, QStringLiteral("Run (%1)").arg(pl.category), [this, pl]() {
+            addPicker(pl.name, pl.category, QStringLiteral("Run %1").arg(pl.name), [this, pl]() {
                 PluginJobSpec job;
                 job.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
                 job.name = pl.name;
@@ -1785,32 +2328,43 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
     }
 
     if (nodeKey == QStringLiteral("tools.batch")) {
-        resetGrid(QStringLiteral("Design Manager (Parametric Sweep)"));
-        addSection(QStringLiteral("Queue (%1 case(s))").arg(model_.batchCases.size()));
+        resetGrid(QStringLiteral("Design Manager"));
+        addSection(QStringLiteral("Sweep Queue (%1 case(s))").arg(model_.batchCases.size()));
+        addPicker(QStringLiteral("Design Workspace"), QStringLiteral("Open Design Manager Tab"),
+                  QStringLiteral("Open full parameter matrix, sensitivity plot, and summary table"),
+                  [this]() { emit openToolTabRequested(QStringLiteral("tools.batch")); });
         for (const auto& b : model_.batchCases) {
             addReadOnly(b.name, QStringLiteral("%1 = %2 (%3)").arg(b.parameterKey, b.parameterValue, b.status));
         }
-        addAction(QStringLiteral("Add Design Point"), QStringLiteral("+ Add Viscosity Sweep Point"), [this, commit]() {
-            SimulationModel next = model_;
-            ParametricRunItem item;
-            item.id = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
-            item.name = QStringLiteral("Design_%1").arg(next.batchCases.size() + 1);
-            item.parameterKey = QStringLiteral("physics.kinematic_viscosity");
-            item.parameterValue = QString::number(model_.deck.kinematic_viscosity * (0.5 + 0.5 * (next.batchCases.size() + 1)), 'g', 5);
-            next.batchCases.append(item);
-            commit(next, QStringLiteral("Add Design Point"), false);
-        });
-        addAction(QStringLiteral("Execute"), QStringLiteral("Run Parametric Study"), [this]() { emit runParametricBatchRequested(); });
+        addPicker(QStringLiteral("Design Points"), QStringLiteral("Add Viscosity Sweep Point"),
+                  QStringLiteral("Append a new design point to the sweep queue"),
+                  [this, commit]() {
+                      SimulationModel next = model_;
+                      ParametricRunItem item;
+                      item.id = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+                      item.name = QStringLiteral("Design_%1").arg(next.batchCases.size() + 1);
+                      item.parameterKey = QStringLiteral("physics.kinematic_viscosity");
+                      item.parameterValue = QString::number(model_.deck.kinematic_viscosity * (0.5 + 0.5 * (next.batchCases.size() + 1)), 'g', 5);
+                      next.batchCases.append(item);
+                      commit(next, QStringLiteral("Add Design Point"), false);
+                  });
+        addPicker(QStringLiteral("Execution"), QStringLiteral("Run Parametric Study"),
+                  QStringLiteral("Execute all enabled design points"),
+                  [this]() { emit runParametricBatchRequested(); });
         return;
     }
 
     if (nodeKey == QStringLiteral("tools.tables") || nodeKey == QStringLiteral("tools.toml") || nodeKey == QStringLiteral("tools.hpc")) {
         resetGrid(nodeKey == QStringLiteral("tools.tables") ? QStringLiteral("Tables")
-                                                            : (nodeKey == QStringLiteral("tools.toml") ? QStringLiteral("Deck Source (.coollbm)") : QStringLiteral("HPC Export")));
+                                                            : (nodeKey == QStringLiteral("tools.toml") ? QStringLiteral("Case Input") : QStringLiteral("Cluster Export")));
         if (nodeKey == QStringLiteral("tools.hpc")) {
-            addAction(QStringLiteral("Cluster Bundle"), QStringLiteral("Export Slurm / PBS / MPI Bundle..."), [this]() { emit exportHpcRequested(); });
+            addPicker(QStringLiteral("Cluster Package"), QStringLiteral("Export Job Bundle..."),
+                      QStringLiteral("Export cluster job scripts and input package"),
+                      [this]() { emit exportHpcRequested(); });
         } else {
-            addAction(QStringLiteral("Workspace Tab"), QStringLiteral("Open Tab"), [this, nodeKey]() { emit openToolTabRequested(nodeKey); });
+            addPicker(QStringLiteral("Workspace"), QStringLiteral("Open in Editor"),
+                      QStringLiteral("Open workspace tab"),
+                      [this, nodeKey]() { emit openToolTabRequested(nodeKey); });
         }
         return;
     }
@@ -1820,7 +2374,6 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addSection(QStringLiteral("Mesh Refinement"));
         addReadOnly(QStringLiteral("Vertical Grid Nesting"), model_.deck.nesting_enabled ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
         addReadOnly(QStringLiteral("Z Interfaces"), QString::number(model_.deck.nesting_z_interfaces.size()));
-        addAction(QStringLiteral("Add Part"), QStringLiteral("+ Import STL Surface Mesh..."), [this]() { emit addGeometryRequested(QStringLiteral("Stl")); });
         return;
     }
 
@@ -1832,7 +2385,9 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addReadOnly(QStringLiteral("Mesh 1"), QStringLiteral("%1 x %2 x %3 (%4 cells)")
                                                    .arg(diag.grid[0]).arg(diag.grid[1]).arg(diag.grid[2])
                                                    .arg(static_cast<qulonglong>(diag.totalNestedCells)));
-        addAction(QStringLiteral("Physics 1"), QStringLiteral("Select Models..."), [this]() { emit selectModelsRequested(); });
+        addPicker(QStringLiteral("Physics Models"), QStringLiteral("Select Models"),
+                  QStringLiteral("Configure active physics models..."),
+                  [this]() { emit selectModelsRequested(); });
         return;
     }
 
@@ -1867,25 +2422,73 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
 
     if (nodeKey == QStringLiteral("monitors.root") || nodeKey == QStringLiteral("plots.root")) {
         resetGrid(nodeKey == QStringLiteral("monitors.root") ? QStringLiteral("Monitors") : QStringLiteral("Plots"));
-        addSection(QStringLiteral("Configured Plots (%1)").arg(model_.plots.size()));
-        for (const auto& pl : model_.plots) {
-            addAction(pl.name, QStringLiteral("Open Plot"), [this, id = pl.id]() { emit openPlotRequested(id); });
+        addSection(QStringLiteral("Summary"));
+        addReadOnly(QStringLiteral("Configured Plots"), QString::number(model_.plots.size()));
+        addReadOnly(QStringLiteral("Probe Monitors"), QString::number(model_.deck.probes.size()));
+        if (nodeKey == QStringLiteral("monitors.root") && hasLiveTelemetry_) {
+            const auto& t = lastTelemetry_;
+            addSection(QStringLiteral("Live Solution Monitors"));
+            addReadOnly(QStringLiteral("Step"), QStringLiteral("%1 / %2")
+                                                    .arg(static_cast<qulonglong>(t.step))
+                                                    .arg(static_cast<qulonglong>(t.totalSteps)));
+            addReadOnly(QStringLiteral("Physical Time"), QStringLiteral("%1 %2").arg(t.timeS, 0, 'g', 6).arg(timeUnit));
+            addReadOnly(QStringLiteral("Velocity (Mean / Max)"),
+                        QStringLiteral("%1 / %2 %3").arg(t.meanU, 0, 'g', 4).arg(t.maxU, 0, 'g', 4).arg(velUnit));
+            addReadOnly(QStringLiteral("Velocity RMS"),
+                        QStringLiteral("%1 %2").arg(t.rmsU, 0, 'g', 4).arg(velUnit));
+            addReadOnly(QStringLiteral("Residual |du|"), QString::number(t.residualU, 'e', 3));
+            addReadOnly(QStringLiteral("Residual |drho|"), QString::number(t.residualRho, 'e', 3));
+            addReadOnly(QStringLiteral("Residual |dEk|"), QString::number(t.residualKe, 'e', 3));
+            addReadOnly(QStringLiteral("Kinetic Energy"),
+                        QStringLiteral("%1 %2").arg(t.kineticEnergy, 0, 'g', 5).arg(si ? QStringLiteral("J") : QStringLiteral("lbm")));
+            addReadOnly(QStringLiteral("Specific KE"),
+                        QStringLiteral("%1 %2").arg(t.meanKineticEnergy, 0, 'g', 5).arg(si ? QStringLiteral("J/kg") : QStringLiteral("lbm")));
+            addReadOnly(QStringLiteral("Fluid Mass"),
+                        QStringLiteral("%1 %2").arg(t.fluidMass, 0, 'g', 5).arg(si ? QStringLiteral("kg") : QStringLiteral("lbm")));
+            addReadOnly(QStringLiteral("Density Dev. RMS"), QString::number(t.rhoDevRms, 'e', 3));
+            if (t.hasForces) {
+                addSection(QStringLiteral("Aerodynamic Forces & Torques"));
+                addReadOnly(QStringLiteral("Force [Fx, Fy, Fz]"),
+                            QStringLiteral("[%1, %2, %3] %4")
+                                .arg(t.forceX, 0, 'g', 4)
+                                .arg(t.forceY, 0, 'g', 4)
+                                .arg(t.forceZ, 0, 'g', 4)
+                                .arg(si ? QStringLiteral("N") : QStringLiteral("lbm")));
+                addReadOnly(QStringLiteral("Force Magnitude |F|"),
+                            QStringLiteral("%1 %2").arg(t.forceMag, 0, 'g', 5).arg(si ? QStringLiteral("N") : QStringLiteral("lbm")));
+                addReadOnly(QStringLiteral("Torque [Tx, Ty, Tz]"),
+                            QStringLiteral("[%1, %2, %3] %4")
+                                .arg(t.torqueX, 0, 'g', 4)
+                                .arg(t.torqueY, 0, 'g', 4)
+                                .arg(t.torqueZ, 0, 'g', 4)
+                                .arg(si ? QStringLiteral("N*m") : QStringLiteral("lbm")));
+                addReadOnly(QStringLiteral("IBM Slip RMS"), QString::number(t.ibmRmsSlip, 'e', 3));
+            }
+            if (t.hasTemperature) {
+                addSection(QStringLiteral("Thermal Monitors"));
+                addReadOnly(QStringLiteral("Temperature (Min/Mean/Max)"),
+                            QStringLiteral("%1 / %2 / %3 K")
+                                .arg(t.minTemp, 0, 'f', 2)
+                                .arg(t.meanTemp, 0, 'f', 2)
+                                .arg(t.maxTemp, 0, 'f', 2));
+                addReadOnly(QStringLiteral("Thermal Energy"), QString::number(t.thermalEnergy, 'g', 5));
+            }
+            if (t.hasSgs) {
+                addSection(QStringLiteral("Turbulence (SGS)"));
+                addReadOnly(QStringLiteral("Mean / Max nu_t/nu"),
+                            QStringLiteral("%1 / %2").arg(t.meanNuTRatio, 0, 'g', 4).arg(t.maxNuTRatio, 0, 'g', 4));
+            }
         }
-        addSection(QStringLiteral("Probe Monitors (%1)").arg(model_.deck.probes.size()));
-        addAction(QStringLiteral("Point Probe"), QStringLiteral("+ New Point Probe"), [this]() { emit addProbeRequested(false); });
-        addAction(QStringLiteral("Line Probe"), QStringLiteral("+ New Line Probe"), [this]() { emit addProbeRequested(true); });
         return;
     }
 
     if (nodeKey == QStringLiteral("tools.root")) {
         resetGrid(QStringLiteral("Tools"));
-        addReadOnly(QStringLiteral("Color Maps"), QStringLiteral("%1 loaded").arg(ColorMapCatalog::instance().names().size()));
+        addSection(QStringLiteral("Workspace Tools"));
+        addReadOnly(QStringLiteral("Coordinate Systems"), QStringLiteral("Laboratory"));
+        addReadOnly(QStringLiteral("Color Maps"), QString::number(ColorMapCatalog::instance().names().size()));
         addReadOnly(QStringLiteral("Saved Views"), QString::number(model_.cameraPresets.size()));
         addReadOnly(QStringLiteral("Design Points"), QString::number(model_.batchCases.size()));
-        addReadOnly(QStringLiteral("Discovered Plugins"), QString::number(discoveredPlugins_.size()));
-        addAction(QStringLiteral("Data Tables"), QStringLiteral("Open Tables Tab"), [this]() { emit openToolTabRequested(QStringLiteral("tools.tables")); });
-        addAction(QStringLiteral("Deck Source"), QStringLiteral("Open .coollbm Tab"), [this]() { emit openToolTabRequested(QStringLiteral("tools.toml")); });
-        addAction(QStringLiteral("HPC Export"), QStringLiteral("Export Cluster Bundle..."), [this]() { emit exportHpcRequested(); });
         return;
     }
 

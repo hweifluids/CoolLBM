@@ -93,6 +93,7 @@ std::uint64_t runtime_reserve_bytes(const std::uint64_t total_bytes) {
 
 DeviceState::~DeviceState() {
 	if(context==nullptr) return;
+	invalidate_current_context();
 	cuCtxSetCurrent(context);
 	if(module!=nullptr) cuModuleUnload(module);
 	if(halo.ready!=nullptr) cuEventDestroy(halo.ready);
@@ -104,6 +105,7 @@ DeviceState::~DeviceState() {
 	if(halo.copy_stream!=nullptr) cuStreamDestroy(halo.copy_stream);
 	if(stream!=nullptr) cuStreamDestroy(stream);
 	cuDevicePrimaryCtxRelease(properties.handle);
+	invalidate_current_context();
 }
 
 CUdeviceptr DeviceState::allocate(const std::uint64_t bytes) {

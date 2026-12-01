@@ -2,12 +2,17 @@
 
 #include "app/VectorIcons.hpp"
 
+#include <QEvent>
+#include <QFileInfo>
 #include <QHBoxLayout>
+#include <QInputDialog>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
 #include <QSet>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 namespace coollbm::gui {
@@ -16,13 +21,14 @@ namespace {
 constexpr int kRoleNodeKey = Qt::UserRole + 1;
 constexpr int kRoleSceneId = Qt::UserRole + 2;
 constexpr int kRoleDisplayerId = Qt::UserRole + 3;
+constexpr int kRoleDisplayerHasLegend = Qt::UserRole + 4;
 } // namespace
 
 OutlineTreeWidget::OutlineTreeWidget(QWidget* parent)
     : QTreeWidget(parent) {
     setObjectName(QStringLiteral("simulation_tree"));
     setHeaderHidden(true);
-    setIndentation(20);
+    setIndentation(18);
     setAnimated(false);
     setUniformRowHeights(true);
     setRootIsDecorated(true);
@@ -51,7 +57,9 @@ void OutlineTreeWidget::drawBranches(QPainter* painter, const QRect& rect, const
     painter->save();
     painter->fillRect(rect, palette().color(QPalette::Base));
     painter->setRenderHint(QPainter::Antialiasing, false);
-    painter->setPen(QPen(guideColor_, 1.0));
+    QColor softGuide = guideColor_;
+    softGuide.setAlpha(135);
+    painter->setPen(QPen(softGuide, 1.0));
 
     QVector<bool> ancestorHasSibling;
     for (QModelIndex anc = index.parent(); anc.isValid(); anc = anc.parent()) {
@@ -79,13 +87,13 @@ void OutlineTreeWidget::drawBranches(QPainter* painter, const QRect& rect, const
         const qreal cx = rect.right() - indentation() / 2.0;
         QPainterPath arrow;
         if (isExpanded(index)) {
-            arrow.moveTo(cx - 3.6, centerY - 1.8);
-            arrow.lineTo(cx + 3.6, centerY - 1.8);
-            arrow.lineTo(cx, centerY + 2.8);
+            arrow.moveTo(cx - 3.2, centerY - 1.5);
+            arrow.lineTo(cx + 3.2, centerY - 1.5);
+            arrow.lineTo(cx, centerY + 2.5);
         } else {
-            arrow.moveTo(cx - 1.8, centerY - 3.6);
-            arrow.lineTo(cx - 1.8, centerY + 3.6);
-            arrow.lineTo(cx + 2.8, centerY);
+            arrow.moveTo(cx - 1.5, centerY - 3.2);
+            arrow.lineTo(cx - 1.5, centerY + 3.2);
+            arrow.lineTo(cx + 2.5, centerY);
         }
         arrow.closeSubpath();
         painter->drawPath(arrow);
@@ -102,6 +110,12 @@ void ContentSelectionTreeDelegate::setSelectionStyle(const QColor& bg, const QCo
     selText_ = text;
 }
 
+QSize ContentSelectionTreeDelegate::sizeHint(const QStyleOptionViewItem& option, const QModelIndex& index) const {
+    QSize s = QStyledItemDelegate::sizeHint(option, index);
+    s.setHeight(20);
+    return s;
+}
+
 void ContentSelectionTreeDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const {
     QStyleOptionViewItem opt = option;
     initStyleOption(&opt, index);
@@ -112,10 +126,11 @@ void ContentSelectionTreeDelegate::paint(QPainter* painter, const QStyleOptionVi
     const bool selected = (opt.state & QStyle::State_Selected);
     const bool hovered = (opt.state & QStyle::State_MouseOver);
     const QRect r = opt.rect;
-    int x = r.left() + 3;
+    int x = r.left() + 2;
 
     const QVariant checkVar = index.data(Qt::CheckStateRole);
-    if (checkVar.isValid()) {
+    const bool hasCheck = checkVar.isValid();
+    if (hasCheck) {
         const QRect cr(x, r.center().y() - 6, 12, 12);
         const bool checked = (static_cast<Qt::CheckState>(checkVar.toInt()) == Qt::Checked);
         painter->setPen(QPen(checked ? selBorder_ : opt.palette.mid().color(), 1.1));
@@ -129,18 +144,27 @@ void ContentSelectionTreeDelegate::paint(QPainter* painter, const QStyleOptionVi
         x += 16;
     }
 
-    const int iconW = opt.icon.isNull() ? 0 : 17;
-    const int textW = opt.fontMetrics.horizontalAdvance(opt.text);
-    const int pillW = qMin(r.right() - x - 2, iconW + textW + 10);
-    const QRectF pillRect(x - 3, r.top() + 1.0, qMax(20, pillW), r.height() - 2.0);
+    const int contentStart = x;
+    int iconAdvance = 0;
+    if (!opt.icon.isNull()) {
+        iconAdvance = 18;
+    } else {
+        iconAdvance = 2;
+    }
+    const int availTextW = qMax(10, r.right() - (contentStart + iconAdvance + 6));
+    const QString elided = opt.fontMetrics.elidedText(opt.text, Qt::ElideRight, availTextW);
+    const int textW = opt.fontMetrics.horizontalAdvance(elided);
 
+    // Authentic STAR-CCM+ 2602 content-hugging soft highlight (leaves trailing whitespace clean)
+    const int pillRight = qMin(r.right() - 2, contentStart + iconAdvance + textW + 8);
+    const QRectF pillRect(contentStart - 1, r.top() + 1.0, qMax(20, pillRight - (contentStart - 1)), r.height() - 2.0);
     if (selected) {
-        painter->setPen(QPen(selBorder_, 1.0));
+        painter->setPen(Qt::NoPen);
         painter->setBrush(selBg_);
         painter->drawRoundedRect(pillRect, 2.0, 2.0);
     } else if (hovered) {
         QColor h = selBg_;
-        h.setAlpha(120);
+        h.setAlpha(110);
         painter->setPen(Qt::NoPen);
         painter->setBrush(h);
         painter->drawRoundedRect(pillRect, 2.0, 2.0);
@@ -148,15 +172,13 @@ void ContentSelectionTreeDelegate::paint(QPainter* painter, const QStyleOptionVi
 
     if (!opt.icon.isNull()) {
         const QPixmap pm = opt.icon.pixmap(14, 14, QIcon::Normal);
-        painter->drawPixmap(x + 1, r.center().y() - pm.height() / 2, pm);
-        x += 17;
+        painter->drawPixmap(contentStart + 2, r.center().y() - pm.height() / 2, pm);
     }
 
     painter->setPen(selected ? selText_ : opt.palette.text().color());
     painter->setFont(opt.font);
-    painter->drawText(QRect(x + 2, r.top(), r.right() - x - 4, r.height()),
-                      Qt::AlignVCenter | Qt::AlignLeft,
-                      opt.text);
+    const QRect textRect(contentStart + iconAdvance + 1, r.top(), availTextW, r.height());
+    painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft, elided);
     painter->restore();
 }
 
@@ -169,19 +191,167 @@ SimulationTreeWidget::SimulationTreeWidget(QWidget* parent)
     auto* hdr = new QWidget(this);
     hdr->setObjectName(QStringLiteral("panel_header"));
     auto* hl = new QHBoxLayout(hdr);
-    hl->setContentsMargins(6, 0, 6, 0);
+    hl->setContentsMargins(6, 0, 4, 0);
     auto* titleLbl = new QLabel(QStringLiteral("Simulation"), hdr);
     titleLbl->setObjectName(QStringLiteral("panel_title"));
     hl->addWidget(titleLbl, 1);
+    auto* findBtn = new QToolButton(hdr);
+    findBtn->setText(QStringLiteral("Filter"));
+    findBtn->setToolTip(QStringLiteral("Filter simulation tree (Ctrl+F)"));
+    findBtn->setAutoRaise(true);
+    findBtn->setFixedHeight(18);
+    hl->addWidget(findBtn);
     lay->addWidget(hdr);
 
+    searchBar_ = new QWidget(this);
+    auto* sbLay = new QHBoxLayout(searchBar_);
+    sbLay->setContentsMargins(4, 3, 4, 3);
+    sbLay->setSpacing(4);
+    searchEdit_ = new QLineEdit(searchBar_);
+    searchEdit_->setPlaceholderText(QStringLiteral("Filter tree nodes... (Esc to close)"));
+    searchEdit_->setClearButtonEnabled(true);
+    searchEdit_->setMinimumHeight(24);
+    searchEdit_->installEventFilter(this);
+    sbLay->addWidget(searchEdit_, 1);
+    searchBar_->setVisible(false);
+    lay->addWidget(searchBar_);
+
     tree_ = new OutlineTreeWidget(this);
+    tree_->installEventFilter(this);
     lay->addWidget(tree_, 1);
 
+    connect(findBtn, &QToolButton::clicked, this, &SimulationTreeWidget::showSearchFilter);
+    connect(searchEdit_, &QLineEdit::textChanged, this, &SimulationTreeWidget::applyFilterText);
     connect(tree_, &QTreeWidget::currentItemChanged, this, &SimulationTreeWidget::onCurrentItemChanged);
     connect(tree_, &QTreeWidget::itemDoubleClicked, this, &SimulationTreeWidget::onItemDoubleClicked);
     connect(tree_, &QTreeWidget::itemChanged, this, &SimulationTreeWidget::onItemChanged);
     connect(tree_, &QTreeWidget::customContextMenuRequested, this, &SimulationTreeWidget::onContextMenu);
+}
+
+void SimulationTreeWidget::showSearchFilter() {
+    if (!searchBar_ || !searchEdit_) return;
+    if (searchBar_->isVisible() && searchEdit_->hasFocus()) {
+        searchEdit_->clear();
+        searchBar_->setVisible(false);
+        tree_->setFocus();
+        return;
+    }
+    searchBar_->setVisible(true);
+    searchEdit_->setFocus();
+    searchEdit_->selectAll();
+}
+
+bool SimulationTreeWidget::filterRecursive(QTreeWidgetItem* item, const QString& needle) {
+    if (!item) return false;
+    bool childMatched = false;
+    for (int i = 0; i < item->childCount(); ++i) {
+        if (filterRecursive(item->child(i), needle)) childMatched = true;
+    }
+    const bool selfMatched = needle.isEmpty() || item->text(0).contains(needle, Qt::CaseInsensitive);
+    const bool show = selfMatched || childMatched;
+    item->setHidden(!show);
+    if (!needle.isEmpty() && childMatched) {
+        item->setExpanded(true);
+    }
+    return show;
+}
+
+void SimulationTreeWidget::applyFilterText(const QString& text) {
+    const QString needle = text.trimmed();
+    for (int i = 0; i < tree_->topLevelItemCount(); ++i) {
+        filterRecursive(tree_->topLevelItem(i), needle);
+    }
+}
+
+void SimulationTreeWidget::promptRenameSelected() {
+    auto* cur = tree_->currentItem();
+    if (!cur) return;
+    const QString key = cur->data(0, kRoleNodeKey).toString();
+    const bool renamable = key.startsWith(QStringLiteral("scene.item:")) ||
+                           key.startsWith(QStringLiteral("displayer.item:")) ||
+                           key.startsWith(QStringLiteral("derived.item:")) ||
+                           key.startsWith(QStringLiteral("plot.item:")) ||
+                           key.startsWith(QStringLiteral("geom.item:")) ||
+                           key.startsWith(QStringLiteral("probes.item:")) ||
+                           key.startsWith(QStringLiteral("report.item:")) ||
+                           key.startsWith(QStringLiteral("fieldfn.item:"));
+    if (!renamable) return;
+    bool ok = false;
+    const QString baseLabel = cur->text(0).section(QStringLiteral(" ["), 0, 0).section(QStringLiteral(" = "), 0, 0);
+    const QString next = QInputDialog::getText(
+        this, QStringLiteral("Rename Item"), QStringLiteral("New Name:"), QLineEdit::Normal, baseLabel, &ok).trimmed();
+    if (ok && !next.isEmpty()) {
+        emit nodeRenamed(key, next);
+    }
+}
+
+bool SimulationTreeWidget::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == searchEdit_ && event->type() == QEvent::KeyPress) {
+        auto* ke = static_cast<QKeyEvent*>(event);
+        if (ke->key() == Qt::Key_Escape) {
+            searchEdit_->clear();
+            searchBar_->setVisible(false);
+            tree_->setFocus();
+            return true;
+        }
+    }
+    if (watched == tree_ && event->type() == QEvent::KeyPress) {
+        auto* ke = static_cast<QKeyEvent*>(event);
+        if ((ke->modifiers() & Qt::ControlModifier) && ke->key() == Qt::Key_F) {
+            showSearchFilter();
+            return true;
+        }
+        if (ke->key() == Qt::Key_F2) {
+            promptRenameSelected();
+            return true;
+        }
+        if (ke->key() == Qt::Key_Delete) {
+            const QString key = selectedNodeKey();
+            if (key.startsWith(QStringLiteral("geom.item:"))) {
+                emit removeGeometryRequested(key.mid(10).toInt());
+                return true;
+            }
+            if (key.startsWith(QStringLiteral("derived.item:"))) {
+                emit removeDerivedPartRequested(key.mid(13));
+                return true;
+            }
+            if (key.startsWith(QStringLiteral("probes.item:"))) {
+                emit removeProbeRequested(key.mid(12).toInt());
+                return true;
+            }
+            if (key.startsWith(QStringLiteral("report.item:"))) {
+                emit removeReportRequested(key.mid(12));
+                return true;
+            }
+            if (key.startsWith(QStringLiteral("fieldfn.item:"))) {
+                emit removeFieldFunctionRequested(key.mid(13));
+                return true;
+            }
+            if (key.startsWith(QStringLiteral("displayer.item:"))) {
+                if (auto* cur = tree_->currentItem()) {
+                    emit removeDisplayerRequested(cur->data(0, kRoleSceneId).toString(),
+                                                  cur->data(0, kRoleDisplayerId).toString());
+                    return true;
+                }
+            }
+            if (key.startsWith(QStringLiteral("scene.item:"))) {
+                emit deleteSceneRequested(key.mid(11));
+                return true;
+            }
+            if (key.startsWith(QStringLiteral("plot.item:"))) {
+                const QString pid = key.mid(10);
+                if (pid != QStringLiteral("plot_residuals") &&
+                    pid != QStringLiteral("plot_forces") &&
+                    pid != QStringLiteral("plot_energy") &&
+                    pid != QStringLiteral("plot_performance") &&
+                    pid != QStringLiteral("plot_probes")) {
+                    emit deletePlotRequested(pid);
+                    return true;
+                }
+            }
+        }
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void SimulationTreeWidget::applyTheme(ThemeMode mode) {
@@ -247,8 +417,20 @@ void SimulationTreeWidget::rebuildFromModel(const SimulationModel& model, const 
     makeNode(partsNode, QStringLiteral("Fluid Domain"), QStringLiteral("continua.domain"), ic(GlyphId::Mesh));
     for (int i = 0; i < static_cast<int>(model.deck.geometries.size()); ++i) {
         const auto& g = model.deck.geometries[static_cast<std::size_t>(i)];
-        const QString name = g.name.empty() ? QStringLiteral("Part %1").arg(i + 1) : QString::fromStdString(g.name);
-        makeNode(partsNode, name, QStringLiteral("geom.item:%1").arg(i), ic(GlyphId::Geometry));
+        QString name = g.name.empty() ? QStringLiteral("Part %1").arg(i + 1) : QString::fromStdString(g.name);
+        bool stlMissing = false;
+        if (g.kind == coollbm::generic::GeometryKind::Stl) {
+            std::filesystem::path p(g.file);
+            if (!p.is_absolute() && !model.deck.base_dir.empty()) p = model.deck.base_dir / p;
+            if (g.file.empty() || !QFileInfo::exists(QString::fromStdString(p.generic_string()))) {
+                stlMissing = true;
+                name += QStringLiteral(" [Missing STL]");
+            }
+        }
+        auto* gItem = makeNode(partsNode, name, QStringLiteral("geom.item:%1").arg(i), ic(GlyphId::Geometry));
+        if (stlMissing) {
+            gItem->setToolTip(0, QStringLiteral("Warning: STL mesh file could not be found on disk."));
+        }
     }
     auto* opsNode = makeNode(geomRoot, QStringLiteral("Operations"), QStringLiteral("geom.ops"), ic(GlyphId::Solver));
     makeNode(opsNode, QStringLiteral("Vertical Grid Nesting"), QStringLiteral("continua.nesting"), ic(GlyphId::Mesh));
@@ -338,15 +520,48 @@ void SimulationTreeWidget::rebuildFromModel(const SimulationModel& model, const 
     auto* stopRoot = makeNode(simRoot, QStringLiteral("Stopping Criteria"), QStringLiteral("stopping.root"), ic(GlyphId::Stop));
     makeNode(stopRoot, QStringLiteral("Maximum Steps"), QStringLiteral("solver.time"), ic(GlyphId::Solver));
     makeNode(stopRoot, QStringLiteral("Maximum Physical Time"), QStringLiteral("solver.time"), ic(GlyphId::TimeSlider));
+    makeNode(stopRoot, QStringLiteral("Convergence & Divergence Guard"), QStringLiteral("stopping.criteria"), ic(GlyphId::Stop));
 
     // 7. Reports
+    const SimulationDiagnostics diag = model.computeDiagnostics();
     auto* repRoot = makeNode(simRoot, QStringLiteral("Reports"), QStringLiteral("reports.root"), ic(GlyphId::Validate));
-    makeNode(repRoot, QStringLiteral("Simulation Diagnostics"), QStringLiteral("reports.diagnostics"), ic(GlyphId::Validate));
+    QString diagLabel = QStringLiteral("Simulation Diagnostics");
+    if (!diag.valid) {
+        diagLabel += QStringLiteral(" [Error]");
+    } else if (!diag.warnings.isEmpty()) {
+        diagLabel += QStringLiteral(" [%1 Warning%2]").arg(diag.warnings.size()).arg(diag.warnings.size() > 1 ? QStringLiteral("s") : QString());
+    }
+    auto* diagItem = makeNode(repRoot, diagLabel, QStringLiteral("reports.diagnostics"), ic(GlyphId::Validate));
+    if (!diag.valid) {
+        diagItem->setToolTip(0, diag.errorMessage);
+    } else if (!diag.warnings.isEmpty()) {
+        diagItem->setToolTip(0, diag.warnings.join('\n'));
+    }
+    makeNode(repRoot, QStringLiteral("Aerodynamic Reference"), QStringLiteral("reports.aero"), ic(GlyphId::Monitor));
+    for (const auto& rpt : model.reports) {
+        const QString lbl = rpt.hasEvaluated
+            ? QStringLiteral("%1 = %2 %3").arg(rpt.name).arg(rpt.lastValue, 0, 'g', 5).arg(rpt.lastUnit).trimmed()
+            : rpt.name;
+        auto* rItem = makeNode(repRoot, lbl, QStringLiteral("report.item:%1").arg(rpt.id), ic(GlyphId::Validate));
+        if (!rpt.lastDetail.isEmpty()) rItem->setToolTip(0, rpt.lastDetail);
+    }
 
     // 8. Monitors
     auto* monRoot = makeNode(simRoot, QStringLiteral("Monitors"), QStringLiteral("monitors.root"), ic(GlyphId::Monitor));
-    makeNode(monRoot, QStringLiteral("Residuals"), QStringLiteral("plot.item:plot_residuals"), ic(GlyphId::Monitor));
-    makeNode(monRoot, QStringLiteral("Solver Performance"), QStringLiteral("plot.item:plot_performance"), ic(GlyphId::Monitor));
+    auto plotTitleOr = [&](const QString& pid, const QString& fallback) {
+        if (const auto* pl = model.findPlot(pid); pl && !pl->name.trimmed().isEmpty()) {
+            return pl->name;
+        }
+        return fallback;
+    };
+    makeNode(monRoot, plotTitleOr(QStringLiteral("plot_residuals"), QStringLiteral("Residuals")),
+             QStringLiteral("plot.item:plot_residuals"), ic(GlyphId::Monitor));
+    makeNode(monRoot, plotTitleOr(QStringLiteral("plot_forces"), QStringLiteral("Aerodynamic Forces")),
+             QStringLiteral("plot.item:plot_forces"), ic(GlyphId::Monitor));
+    makeNode(monRoot, plotTitleOr(QStringLiteral("plot_energy"), QStringLiteral("Energy & Mass")),
+             QStringLiteral("plot.item:plot_energy"), ic(GlyphId::Monitor));
+    makeNode(monRoot, plotTitleOr(QStringLiteral("plot_performance"), QStringLiteral("Solver Performance")),
+             QStringLiteral("plot.item:plot_performance"), ic(GlyphId::Monitor));
     for (int i = 0; i < static_cast<int>(model.deck.probes.size()); ++i) {
         const auto& pr = model.deck.probes[static_cast<std::size_t>(i)];
         makeNode(monRoot, QString::fromStdString(pr.name), QStringLiteral("probes.item:%1").arg(i), ic(GlyphId::Probe));
@@ -381,21 +596,26 @@ void SimulationTreeWidget::rebuildFromModel(const SimulationModel& model, const 
             dNode->setCheckState(0, d.visible ? Qt::Checked : Qt::Unchecked);
             dNode->setData(0, kRoleSceneId, sc.id);
             dNode->setData(0, kRoleDisplayerId, d.id);
+            dNode->setData(0, kRoleDisplayerHasLegend,
+                           d.kind != DisplayerKind::Outline && d.kind != DisplayerKind::Geometry);
         }
         makeNode(scNode, QStringLiteral("Attributes"), QStringLiteral("scene.attrs:%1").arg(sc.id), ic(GlyphId::Settings));
         makeNode(scNode, QStringLiteral("Current View"), QStringLiteral("scene.view:%1").arg(sc.id), ic(GlyphId::CameraAxis));
     }
 
-    // 11. Tools
+    // 11. Tools (authentic STAR-CCM+ Tools hierarchy — zero internal file/plugin leaks)
     auto* toolsRoot = makeNode(simRoot, QStringLiteral("Tools"), QStringLiteral("tools.root"), ic(GlyphId::Settings));
+    auto* coordsNode = makeNode(toolsRoot, QStringLiteral("Coordinate Systems"), QStringLiteral("tools.coords"), ic(GlyphId::CameraAxis));
+    makeNode(coordsNode, QStringLiteral("Laboratory"), QStringLiteral("tools.coords.lab"), ic(GlyphId::CameraAxis));
     makeNode(toolsRoot, QStringLiteral("Color Maps"), QStringLiteral("tools.colormaps"), ic(GlyphId::Scene));
-    makeNode(toolsRoot, QStringLiteral("Field Functions"), QStringLiteral("tools.fieldfunctions"), ic(GlyphId::Physics));
+    auto* ffToolsNode = makeNode(toolsRoot, QStringLiteral("Field Functions"), QStringLiteral("tools.fieldfunctions"), ic(GlyphId::Physics));
+    for (const auto& fn : model.fieldFunctions) {
+        auto* fnItem = makeNode(ffToolsNode, fn.name, QStringLiteral("fieldfn.item:%1").arg(fn.id), ic(GlyphId::Physics));
+        fnItem->setToolTip(0, QStringLiteral("%1 = %2").arg(fn.name, fn.expression));
+    }
     makeNode(toolsRoot, QStringLiteral("Tables"), QStringLiteral("tools.tables"), ic(GlyphId::Spreadsheet));
     makeNode(toolsRoot, QStringLiteral("Views"), QStringLiteral("tools.views"), ic(GlyphId::CameraAxis));
     makeNode(toolsRoot, QStringLiteral("Design Manager"), QStringLiteral("tools.batch"), ic(GlyphId::BatchQueue));
-    makeNode(toolsRoot, QStringLiteral("Plugins & StreamCenter+"), QStringLiteral("tools.plugins"), ic(GlyphId::Plugin));
-    makeNode(toolsRoot, QStringLiteral("HPC Export"), QStringLiteral("tools.hpc"), ic(GlyphId::HpcExport));
-    makeNode(toolsRoot, QStringLiteral("Deck Source (.coollbm)"), QStringLiteral("tools.toml"), ic(GlyphId::Settings));
 
     if (!initializedExpansion_) {
         simRoot->setExpanded(true);
@@ -418,8 +638,11 @@ void SimulationTreeWidget::rebuildFromModel(const SimulationModel& model, const 
         simRoot->setExpanded(true);
     }
 
-    rebuilding_ = false;
+    if (searchEdit_ && !searchEdit_->text().trimmed().isEmpty()) {
+        applyFilterText(searchEdit_->text());
+    }
     selectNodeByKey(keyToKeep.isEmpty() ? QStringLiteral("reports.diagnostics") : keyToKeep);
+    rebuilding_ = false;
 }
 
 QString SimulationTreeWidget::selectedNodeKey() const {
@@ -429,7 +652,7 @@ QString SimulationTreeWidget::selectedNodeKey() const {
 
 QTreeWidgetItem* SimulationTreeWidget::findItemByKey(QTreeWidgetItem* root, const QString& key) const {
     if (!root) return nullptr;
-    if (root->data(0, kRoleNodeKey).toString() == key) return root;
+    if (!root->isHidden() && root->data(0, kRoleNodeKey).toString() == key) return root;
     for (int i = 0; i < root->childCount(); ++i) {
         if (auto* f = findItemByKey(root->child(i), key)) return f;
     }
@@ -493,7 +716,45 @@ void SimulationTreeWidget::onContextMenu(const QPoint& pos) {
     const QString key = item->data(0, kRoleNodeKey).toString();
     QMenu menu(this);
 
-    if (key == QStringLiteral("continua.models") || key == QStringLiteral("continua.physics_root")) {
+    if (key == QStringLiteral("sim.root") || key == QStringLiteral("reports.diagnostics")) {
+        menu.addAction(QStringLiteral("Check Simulation Setup"), this, &SimulationTreeWidget::validateSimulationRequested);
+        menu.addAction(QStringLiteral("Initialize && Preview Grid (Voxel Check)"), this, &SimulationTreeWidget::previewGridRequested);
+        menu.addSeparator();
+        menu.addAction(QStringLiteral("Restart from Step 0..."), this, &SimulationTreeWidget::restartFromZeroRequested);
+        menu.addAction(QStringLiteral("Clear Solution..."), this, &SimulationTreeWidget::clearSolutionRequested);
+    } else if (key == QStringLiteral("solver.root") || key == QStringLiteral("solver.time")) {
+        menu.addAction(QStringLiteral("Initialize && Preview Grid (Voxel Check)"), this, &SimulationTreeWidget::previewGridRequested);
+        menu.addSeparator();
+        menu.addAction(QStringLiteral("Restart from Step 0..."), this, &SimulationTreeWidget::restartFromZeroRequested);
+        menu.addAction(QStringLiteral("Clear Solution..."), this, &SimulationTreeWidget::clearSolutionRequested);
+    } else if (key == QStringLiteral("reports.root") || key.startsWith(QStringLiteral("report.item:"))) {
+        auto* nr = menu.addMenu(QStringLiteral("New Report"));
+        for (const QString& rk : {QStringLiteral("Surface Average"),
+                                  QStringLiteral("Surface Integral"),
+                                  QStringLiteral("Mass Flow Rate"),
+                                  QStringLiteral("Volume Average"),
+                                  QStringLiteral("Volume Min/Max"),
+                                  QStringLiteral("Force Coefficients")}) {
+            nr->addAction(rk, this, [this, rk]() { emit addReportRequested(rk); });
+        }
+        menu.addAction(QStringLiteral("Evaluate All Reports"), this, &SimulationTreeWidget::evaluateAllReportsRequested);
+        if (key.startsWith(QStringLiteral("report.item:"))) {
+            const QString rid = key.mid(12);
+            menu.addSeparator();
+            menu.addAction(QStringLiteral("Evaluate Now"), this, [this, rid]() { emit evaluateReportRequested(rid); });
+            menu.addAction(QStringLiteral("Rename..."), this, &SimulationTreeWidget::promptRenameSelected);
+            menu.addAction(QStringLiteral("Delete"), this, [this, rid]() { emit removeReportRequested(rid); });
+        }
+    } else if (key == QStringLiteral("tools.fieldfunctions") || key.startsWith(QStringLiteral("fieldfn.item:"))) {
+        menu.addAction(QStringLiteral("New Custom Field Function..."), this, &SimulationTreeWidget::addFieldFunctionRequested);
+        if (key.startsWith(QStringLiteral("fieldfn.item:"))) {
+            const QString fid = key.mid(13);
+            menu.addAction(QStringLiteral("Edit Expression..."), this, [this, fid]() { emit editFieldFunctionRequested(fid); });
+            menu.addAction(QStringLiteral("Delete"), this, [this, fid]() { emit removeFieldFunctionRequested(fid); });
+        }
+    } else if (key == QStringLiteral("tools.batch")) {
+        menu.addAction(QStringLiteral("Open Design Manager"), this, [this]() { emit openToolTabRequested(QStringLiteral("tools.batch")); });
+    } else if (key == QStringLiteral("continua.root") || key == QStringLiteral("continua.models") || key == QStringLiteral("continua.physics_root")) {
         menu.addAction(QStringLiteral("Select Models..."), this, &SimulationTreeWidget::selectModelsRequested);
     } else if (key == QStringLiteral("geom.root") || key == QStringLiteral("geom.parts") || key.startsWith(QStringLiteral("geom.item:"))) {
         auto* newSub = menu.addMenu(QStringLiteral("New Shape Part"));
@@ -524,16 +785,19 @@ void SimulationTreeWidget::onContextMenu(const QPoint& pos) {
         } else if (key.startsWith(QStringLiteral("probes.item:"))) {
             menu.addSeparator();
             const int idx = key.mid(12).toInt();
-            menu.addAction(QStringLiteral("Delete Probe"), this, [this, idx]() { emit removeProbeRequested(idx); });
+            menu.addAction(QStringLiteral("Delete"), this, [this, idx]() { emit removeProbeRequested(idx); });
         }
     } else if (key == QStringLiteral("scenes.root") || key.startsWith(QStringLiteral("scene.item:")) ||
-               key.startsWith(QStringLiteral("scene.displayers:")) || key.startsWith(QStringLiteral("displayer.item:"))) {
+               key.startsWith(QStringLiteral("scene.displayers:")) || key.startsWith(QStringLiteral("displayer.item:")) ||
+               key.startsWith(QStringLiteral("scene.view:"))) {
         if (key == QStringLiteral("scenes.root")) {
             auto* ns = menu.addMenu(QStringLiteral("New Scene"));
             ns->addAction(QStringLiteral("Geometry"), this, [this]() { emit newSceneRequested(QStringLiteral("Geometry")); });
             ns->addAction(QStringLiteral("Scalar"), this, [this]() { emit newSceneRequested(QStringLiteral("Scalar")); });
             ns->addAction(QStringLiteral("Vector"), this, [this]() { emit newSceneRequested(QStringLiteral("Vector")); });
             ns->addAction(QStringLiteral("Empty"), this, [this]() { emit newSceneRequested(QStringLiteral("Empty")); });
+            menu.addSeparator();
+            menu.addAction(QStringLiteral("Export Flow Field..."), this, &SimulationTreeWidget::exportFlowFieldRequested);
         } else if (key.startsWith(QStringLiteral("scene.item:"))) {
             const QString scId = key.mid(11);
             menu.addAction(QStringLiteral("Open"), this, [this, scId]() { emit openSceneRequested(scId); });
@@ -544,7 +808,11 @@ void SimulationTreeWidget::onContextMenu(const QPoint& pos) {
                 nd->addAction(dk, this, [this, scId, dk]() { emit addDisplayerRequested(scId, dk); });
             }
             menu.addSeparator();
-            menu.addAction(QStringLiteral("Delete Scene"), this, [this, scId]() { emit deleteSceneRequested(scId); });
+            menu.addAction(QStringLiteral("Reset View"), this, [this, scId]() { emit resetSceneCameraRequested(scId); });
+            menu.addAction(QStringLiteral("Save Image (PNG)..."), this, [this, scId]() { emit saveSceneImageRequested(scId); });
+            menu.addAction(QStringLiteral("Export Flow Field..."), this, &SimulationTreeWidget::exportFlowFieldRequested);
+            menu.addSeparator();
+            menu.addAction(QStringLiteral("Delete"), this, [this, scId]() { emit deleteSceneRequested(scId); });
         } else if (key.startsWith(QStringLiteral("scene.displayers:"))) {
             const QString scId = key.mid(17);
             auto* nd = menu.addMenu(QStringLiteral("New Displayer"));
@@ -553,25 +821,66 @@ void SimulationTreeWidget::onContextMenu(const QPoint& pos) {
                                       QStringLiteral("Volume"), QStringLiteral("Particle")}) {
                 nd->addAction(dk, this, [this, scId, dk]() { emit addDisplayerRequested(scId, dk); });
             }
+        } else if (key.startsWith(QStringLiteral("scene.view:"))) {
+            menu.addAction(QStringLiteral("Save Current View"), this, &SimulationTreeWidget::captureCameraPresetRequested);
         } else if (key.startsWith(QStringLiteral("displayer.item:"))) {
             const QString scId = item->data(0, kRoleSceneId).toString();
             const QString dId = item->data(0, kRoleDisplayerId).toString();
-            menu.addAction(QStringLiteral("Delete Displayer"), this, [this, scId, dId]() {
+            const bool isVis = (item->checkState(0) == Qt::Checked);
+            const bool hasLegend = item->data(0, kRoleDisplayerHasLegend).toBool();
+            menu.addAction(isVis ? QStringLiteral("Hide") : QStringLiteral("Show"), this, [this, scId, dId, isVis]() {
+                emit toggleDisplayerVisibilityRequested(scId, dId, !isVis);
+            });
+            menu.addAction(QStringLiteral("Select Parts..."), this, [this, scId, dId]() {
+                emit selectDisplayerPartsRequested(scId, dId);
+            });
+            if (hasLegend) {
+                menu.addAction(QStringLiteral("Edit Color Legend..."), this, [this, scId, dId]() {
+                    emit editDisplayerLegendRequested(scId, dId);
+                });
+            }
+            menu.addSeparator();
+            menu.addAction(QStringLiteral("Duplicate"), this, [this, scId, dId]() {
+                emit duplicateDisplayerRequested(scId, dId);
+            });
+            menu.addAction(QStringLiteral("Delete"), this, [this, scId, dId]() {
                 emit removeDisplayerRequested(scId, dId);
             });
         }
-    } else if (key == QStringLiteral("plots.root") || key.startsWith(QStringLiteral("plot.item:"))) {
-        auto* np = menu.addMenu(QStringLiteral("New Plot"));
-        np->addAction(QStringLiteral("Monitor Plot"), this, [this]() { emit newPlotRequested(QStringLiteral("Monitor Plot")); });
-        np->addAction(QStringLiteral("XY Plot (Line Profile)"), this, [this]() { emit newPlotRequested(QStringLiteral("XY Plot")); });
+    } else if (key == QStringLiteral("plots.root") || key == QStringLiteral("monitors.root") || key.startsWith(QStringLiteral("plot.item:"))) {
         if (key.startsWith(QStringLiteral("plot.item:"))) {
             const QString pid = key.mid(10);
             menu.addAction(QStringLiteral("Open"), this, [this, pid]() { emit openPlotRequested(pid); });
-            if (pid != QStringLiteral("plot_residuals") && pid != QStringLiteral("plot_performance") && pid != QStringLiteral("plot_probes")) {
+            menu.addSeparator();
+        }
+        auto* np = menu.addMenu(QStringLiteral("New Plot"));
+        np->addAction(QStringLiteral("Monitor Plot"), this, [this]() { emit newPlotRequested(QStringLiteral("Monitor Plot")); });
+        np->addAction(QStringLiteral("Aerodynamic Forces"), this, [this]() { emit newPlotRequested(QStringLiteral("Aerodynamic Forces")); });
+        np->addAction(QStringLiteral("Energy && Mass"), this, [this]() { emit newPlotRequested(QStringLiteral("Energy & Mass")); });
+        np->addAction(QStringLiteral("XY Plot (Line Profile)"), this, [this]() { emit newPlotRequested(QStringLiteral("XY Plot")); });
+        if (key == QStringLiteral("monitors.root")) {
+            auto* prSub = menu.addMenu(QStringLiteral("New Probe"));
+            prSub->addAction(QStringLiteral("Point Probe"), this, [this]() { emit addProbeRequested(false); });
+            prSub->addAction(QStringLiteral("Line Probe"), this, [this]() { emit addProbeRequested(true); });
+        }
+        if (key.startsWith(QStringLiteral("plot.item:"))) {
+            const QString pid = key.mid(10);
+            if (pid != QStringLiteral("plot_residuals") &&
+                pid != QStringLiteral("plot_forces") &&
+                pid != QStringLiteral("plot_energy") &&
+                pid != QStringLiteral("plot_performance") &&
+                pid != QStringLiteral("plot_probes")) {
                 menu.addSeparator();
-                menu.addAction(QStringLiteral("Delete Plot"), this, [this, pid]() { emit deletePlotRequested(pid); });
+                menu.addAction(QStringLiteral("Delete"), this, [this, pid]() { emit deletePlotRequested(pid); });
             }
         }
+    } else if (key == QStringLiteral("tools.colormaps")) {
+        menu.addAction(QStringLiteral("Edit Color Maps..."), this, &SimulationTreeWidget::editColorMapsRequested);
+        menu.addAction(QStringLiteral("Import Color Maps..."), this, &SimulationTreeWidget::importColorMapRequested);
+    } else if (key == QStringLiteral("tools.tables")) {
+        menu.addAction(QStringLiteral("Open Data Tables"), this, [this]() { emit openToolTabRequested(QStringLiteral("tools.tables")); });
+    } else if (key == QStringLiteral("tools.views")) {
+        menu.addAction(QStringLiteral("Save Current View"), this, &SimulationTreeWidget::captureCameraPresetRequested);
     }
 
     if (!menu.isEmpty()) {

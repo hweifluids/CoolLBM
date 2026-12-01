@@ -29,9 +29,10 @@ struct Physics {
 struct DeviceStatistics {
 	gpu::MirroredBuffer<float> mean_u, mean_rho, m2_u, mean_T;
 	gpu::Launch accumulate;
-	uint inverse_slot = 7u;
+	uint inverse_slot = 8u;
 	bool active = false;
 	bool temperature = false;
+	bool m2 = true;
 };
 
 // Velocities of a sparse set of cells gathered on the device.
@@ -40,6 +41,32 @@ struct ProbeSampler {
 	gpu::MirroredBuffer<float> velocity; // three components per probe
 	std::vector<ulong> slots;            // output slot of each probe
 	gpu::Launch gather;
+};
+
+// Lightweight GPU-reduced live field diagnostics (residuals, mass, kinetic & thermal energy).
+struct LiveFieldMetrics {
+	bool valid = false;
+	std::uint64_t fluid_cells = 0u;
+	double sum_rho = 0.0;
+	double sum_u_mag = 0.0;
+	double sum_u_sq = 0.0;
+	double sum_ke = 0.0;
+	double sum_rho_dev_sq = 0.0;
+	double max_u = 0.0;
+	bool has_temperature = false;
+	double sum_T = 0.0;
+	double sum_rho_T = 0.0;
+	double min_T = 0.0;
+	double max_T = 0.0;
+};
+
+struct LiveMetricsSampler {
+	gpu::MirroredBuffer<double> sums;    // 7 doubles
+	gpu::MirroredBuffer<uint> max_u2;    // 1 uint (float bits)
+	gpu::MirroredBuffer<int> temp_ext;   // 2 ints (ordered float bits)
+	gpu::MirroredBuffer<ulong> count;    // 1 ulong
+	gpu::Launch reduce;
+	bool initialized = false;
 };
 
 class Subdomain {
@@ -66,10 +93,13 @@ public:
 	ulong time() const { return t_.load(std::memory_order_acquire); }
 	void advance_clock(uint steps=1u);
 	void rewind_clock();
+	void set_clock(ulong step);
 
 	// Work queued on the device's compute stream.
+	void bake_flag_hints();
 	void initialize_fields();
 	void set_step_writes_macros(const bool write) { step_writes_macros_ = write; }
+	bool step_writes_macros() const { return step_writes_macros_; }
 	void stream_collide();
 	void refresh_macros(); // rho, u, T from the DDFs; skipped when already current
 	void temperature_outlet();
@@ -77,9 +107,11 @@ public:
 	void ibm_base_predictor(gpu::MirroredBuffer<ulong>& support, ulong count);
 	void start_subgrid_sample();
 	Subgrid_Statistics finish_subgrid_sample(); // waits for the device
+	void start_live_metrics_sample();
+	LiveFieldMetrics finish_live_metrics_sample(); // waits for the device
 	void synchronize() { device_.synchronize(); }
 
-	bool enable_statistics(bool include_temperature, uint later_mib);
+	bool enable_statistics(bool include_temperature, uint later_mib, bool include_m2=true);
 	void disable_statistics();
 	void reset_statistics();
 	void sample_statistics(float inverse_samples);
@@ -97,6 +129,7 @@ public:
 		const float3& rotation_center, const float3& linear_velocity, const float3& rotational_velocity);
 
 private:
+	Decomposition grid_;
 	Placement placement_;
 	FeatureSet features_;
 	const Physics& physics_;
@@ -110,6 +143,7 @@ private:
 	bool last_step_wrote_macros_ = true;
 	DeviceStatistics statistics_;
 	ProbeSampler probes_;
+	LiveMetricsSampler live_metrics_;
 };
 
 } // namespace coollbm::solver

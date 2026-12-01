@@ -12,14 +12,39 @@
 #include <stdexcept>
 #include <utility>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 namespace coollbm::surface_ibm {
 namespace {
+
+inline unsigned ctz64(const std::uint64_t word) noexcept {
+#if defined(_MSC_VER) && defined(_M_X64)
+    unsigned long idx = 0ul;
+    _BitScanForward64(&idx, word);
+    return static_cast<unsigned>(idx);
+#elif defined(__GNUC__) || defined(__clang__)
+    return static_cast<unsigned>(__builtin_ctzll(word));
+#else
+    unsigned idx = 0u;
+    std::uint64_t v = word;
+    while ((v & 1ull) == 0ull) { v >>= 1u; ++idx; }
+    return idx;
+#endif
+}
 
 constexpr std::uint64_t reduction_marker_chunk = 1u << 18u;
 constexpr float minimum_density = 1.0e-12f;
 constexpr float partition_tolerance = 2.0e-4f;
-static_assert(gpu::default_block_size == 64u,
-              "SurfaceIBM block reductions require 64 CUDA threads.");
+constexpr uint k_ibm_reduce_block = 256u;
+constexpr uint k_ibm_work_block = 128u;
+
+inline ulong ibm_reduce_threads(const ulong count) {
+    const ulong blocks = std::min<ulong>(
+        (count + (ulong)k_ibm_reduce_block - 1ull) / (ulong)k_ibm_reduce_block, 256ull);
+    return std::max<ulong>(blocks, 1ull) * (ulong)k_ibm_reduce_block;
+}
 
 bool finite3(const float3& value) {
     return std::isfinite(value.x) && std::isfinite(value.y) &&
@@ -211,53 +236,76 @@ std::vector<ulong> build_active_cells(
     if(use_bitmap) bitmap.assign((local_cell_count+63u)/64u, 0ull);
     else cells.reserve(maximum_support_count);
 
+    std::size_t min_word = bitmap.size();
+    std::size_t max_word = 0u;
     const auto add_cell = [&](const ulong cell) {
         if(use_bitmap) {
-            bitmap[(std::size_t)cell/64u] |=
-                1ull<<((std::size_t)cell%64u);
+            const std::size_t wi = (std::size_t)cell / 64u;
+            bitmap[wi] |= 1ull << ((std::size_t)cell & 63u);
+            if(wi < min_word) min_word = wi;
+            if(wi > max_word) max_word = wi;
         } else {
             cells.push_back(cell);
         }
     };
+    const ulong ext_x = (ulong)domain.extent(0u);
+    const ulong ext_y = (ulong)domain.extent(1u);
+    const int orig_x = domain.origin(0u);
+    const int orig_y = domain.origin(1u);
+    const int orig_z = domain.origin(2u);
     for(const std::uint64_t marker_index : marker_indices) {
         const Marker& marker = markers[(std::size_t)marker_index];
         const int cx = nearest_grid_coordinate(marker.position_lu.x);
         const int cy = nearest_grid_coordinate(marker.position_lu.y);
         const int cz = nearest_grid_coordinate(marker.position_lu.z);
+        const float wx[3] = {
+            roma3_phi_host(marker.position_lu.x - (float)(cx - 1)),
+            roma3_phi_host(marker.position_lu.x - (float)cx),
+            roma3_phi_host(marker.position_lu.x - (float)(cx + 1))
+        };
+        const float wy[3] = {
+            roma3_phi_host(marker.position_lu.y - (float)(cy - 1)),
+            roma3_phi_host(marker.position_lu.y - (float)cy),
+            roma3_phi_host(marker.position_lu.y - (float)(cy + 1))
+        };
+        const float wz[3] = {
+            roma3_phi_host(marker.position_lu.z - (float)(cz - 1)),
+            roma3_phi_host(marker.position_lu.z - (float)cz),
+            roma3_phi_host(marker.position_lu.z - (float)(cz + 1))
+        };
         for(int dz = -1; dz <= 1; ++dz) {
-            const int gz = cz+dz;
-            const float wz = roma3_phi_host(
-                marker.position_lu.z-(float)gz);
+            const int gz = cz + dz;
             if(gz < box.z0 || gz > box.z1) continue;
+            const float w_z = wz[dz + 1];
+            if(w_z == 0.0f) continue;
+            const ulong lz = (ulong)(gz - orig_z);
             for(int dy = -1; dy <= 1; ++dy) {
-                const int gy = cy+dy;
-                const float wy = roma3_phi_host(
-                    marker.position_lu.y-(float)gy);
+                const int gy = cy + dy;
                 if(gy < box.y0 || gy > box.y1) continue;
+                const float w_yz = wy[dy + 1] * w_z;
+                if(w_yz == 0.0f) continue;
+                const ulong row_base = ((ulong)(gy - orig_y) + lz * ext_y) * ext_x;
                 for(int dx = -1; dx <= 1; ++dx) {
-                    const int gx = cx+dx;
-                    const float w = roma3_phi_host(
-                        marker.position_lu.x-(float)gx)*wy*wz;
-                    if(w == 0.0f) continue;
+                    const int gx = cx + dx;
                     if(gx < box.x0 || gx > box.x1) continue;
-                    const ulong lx = (ulong)(gx-domain.origin(0u));
-                    const ulong ly = (ulong)(gy-domain.origin(1u));
-                    const ulong lz = (ulong)(gz-domain.origin(2u));
-                    add_cell(lx+(ly+lz*(ulong)domain.extent(1u))*
-                                 (ulong)domain.extent(0u));
+                    if(wx[dx + 1] * w_yz == 0.0f) continue;
+                    add_cell((ulong)(gx - orig_x) + row_base);
                 }
             }
         }
     }
     if(use_bitmap) {
-        for(std::size_t word_index = 0u; word_index < bitmap.size();
-            ++word_index) {
-            const std::uint64_t word = bitmap[word_index];
-            if(word==0ull) continue;
-            for(std::size_t bit = 0u; bit < 64u; ++bit) {
-                const std::size_t cell = 64u*word_index+bit;
-                if(cell>=local_cell_count) break;
-                if((word&(1ull<<bit))!=0ull) cells.push_back((ulong)cell);
+        if(min_word <= max_word && min_word < bitmap.size()) {
+            const std::size_t end_word = std::min(bitmap.size(), max_word + 1u);
+            for(std::size_t word_index = min_word; word_index < end_word; ++word_index) {
+                std::uint64_t word = bitmap[word_index];
+                while(word != 0ull) {
+                    const unsigned bit = ctz64(word);
+                    const std::size_t cell = 64u * word_index + bit;
+                    if(cell >= local_cell_count) break;
+                    cells.push_back((ulong)cell);
+                    word &= (word - 1ull);
+                }
             }
         }
     } else {
@@ -287,12 +335,12 @@ void verify_attach_preflight(
         (initialized ? 1ull : 0ull) |
         (already_attached ? 2ull : 0ull) |
         (storage_enabled ? 4ull : 0ull);
-    const MarkerSignature markers_signature = marker_signature(markers);
-    local[marker_count_word] = markers_signature.count;
-    local[marker_xor_word] = markers_signature.xor_hash;
-    local[marker_sum_word] = markers_signature.sum_hash;
 
     if(coollbm::mpi_is_distributed()) {
+        const MarkerSignature markers_signature = marker_signature(markers);
+        local[marker_count_word] = markers_signature.count;
+        local[marker_xor_word] = markers_signature.xor_hash;
+        local[marker_sum_word] = markers_signature.sum_hash;
         std::vector<std::array<std::uint64_t, 18>> all;
         try {
             all.resize((std::size_t)coollbm::mpi_size());
@@ -390,10 +438,12 @@ private:
         std::unique_ptr<gpu::MirroredBuffer<float>> normals;
         std::unique_ptr<gpu::MirroredBuffer<float>> wm_partial;
         std::unique_ptr<gpu::MirroredBuffer<float>> wm_force;
+        std::unique_ptr<gpu::Buffer<uint>> wm_valid_mask;
+        std::unique_ptr<gpu::Buffer<float>> wm_geom;
         gpu::Launch wm_partial_kernel;
         gpu::Launch wm_spread_kernel;
         gpu::Launch wm_device;
-        gpu::Launch wm_reduce_reaction;
+        gpu::Launch reduce_reaction;
         gpu::Launch reset_force;
         gpu::Launch mark_active;
         gpu::Launch interpolate_partial;
@@ -402,9 +452,77 @@ private:
         gpu::Launch apply_force_delta;
         gpu::Launch direct_forcing;
         gpu::Launch begin_device_step;
-        gpu::Launch reset_device_measure;
         gpu::Launch reduce_device_measure;
         gpu::Launch finish_device_iteration;
+
+        struct AsyncReadbackSlot {
+            float metrics[4] = {};
+            float reaction[6] = {};
+            uint control[3] = {};
+        };
+        AsyncReadbackSlot* async_slots = nullptr; // pinned host memory for 2 slots
+        CUevent async_events[2] = {nullptr, nullptr};
+        bool async_pending[2] = {false, false};
+        bool async_slot_wm[2] = {false, false};
+        uint async_next_slot = 0u;
+
+        ~DomainState() {
+            if(domain != nullptr) {
+                const gpu::Device& device = domain->device();
+                gpu::make_current(device.context());
+                for(int s = 0; s < 2; ++s) {
+                    if(async_events[s] != nullptr) {
+                        cuEventDestroy(async_events[s]);
+                        async_events[s] = nullptr;
+                    }
+                }
+                if(async_slots != nullptr) {
+                    cuMemFreeHost(async_slots);
+                    async_slots = nullptr;
+                }
+            }
+        }
+
+        void ensure_async_readback() {
+            if(async_slots != nullptr) return;
+            const gpu::Device& device = domain->device();
+            gpu::make_current(device.context());
+            void* ptr = nullptr;
+            gpu::check(cuMemHostAlloc(&ptr, 2u * sizeof(AsyncReadbackSlot), CU_MEMHOSTALLOC_PORTABLE),
+                "cuMemHostAlloc(SurfaceIBM async readback)");
+            async_slots = static_cast<AsyncReadbackSlot*>(ptr);
+            std::memset(async_slots, 0, 2u * sizeof(AsyncReadbackSlot));
+            for(int s = 0; s < 2; ++s) {
+                gpu::check(cuEventCreate(&async_events[s], CU_EVENT_DISABLE_TIMING),
+                    "cuEventCreate(SurfaceIBM async readback)");
+            }
+        }
+
+        void enqueue_async_readback(const uint slot, const bool is_wm) {
+            ensure_async_readback();
+            const gpu::Device& device = domain->device();
+            gpu::make_current(device.context());
+            CUstream stream = device.stream();
+            AsyncReadbackSlot& dst = async_slots[slot];
+            if(is_wm) {
+                if(wm_interior_count != 0ull) {
+                    gpu::check(cuMemcpyDtoHAsync(dst.reaction, reaction->address(), 6u * sizeof(float), stream),
+                        "cuMemcpyDtoHAsync(SurfaceIBM wm reaction)");
+                } else {
+                    std::memset(dst.reaction, 0, sizeof(dst.reaction));
+                }
+            } else {
+                gpu::check(cuMemcpyDtoHAsync(dst.metrics, metrics->address(), 4u * sizeof(float), stream),
+                    "cuMemcpyDtoHAsync(SurfaceIBM metrics)");
+                gpu::check(cuMemcpyDtoHAsync(dst.reaction, reaction->address(), 6u * sizeof(float), stream),
+                    "cuMemcpyDtoHAsync(SurfaceIBM reaction)");
+                gpu::check(cuMemcpyDtoHAsync(dst.control, iteration_control->address(), 3u * sizeof(uint), stream),
+                    "cuMemcpyDtoHAsync(SurfaceIBM control)");
+            }
+            gpu::check(cuEventRecord(async_events[slot], stream), "cuEventRecord(SurfaceIBM async readback)");
+            async_pending[slot] = true;
+            async_slot_wm[slot] = is_wm;
+        }
 
         DomainState(coollbm::solver::Subdomain& linked_domain,
                     const std::vector<Marker>& markers,
@@ -445,9 +563,6 @@ private:
             positions = std::make_unique<gpu::MirroredBuffer<float>>(
                 device, count, 3u,
                 gpu::HostMemory::pinned, 0.0f);
-            partial = std::make_unique<gpu::MirroredBuffer<float>>(
-                device, count, 6u,
-                gpu::HostMemory::pinned, 0.0f);
             fragment_force = std::make_unique<gpu::MirroredBuffer<float>>(
                 device, count, 3u,
                 gpu::HostMemory::pinned, 0.0f);
@@ -459,13 +574,18 @@ private:
                 (*positions)[2ull*count+fragment] = marker.position_lu.z;
             }
             positions->upload_async();
-            interpolate_partial = gpu::Launch(device, "surface_ibm_interpolate_partial", count).push(
-                *positions, domain->fields().velocity, domain->fields().density, *partial, count);
-            interpolate_coupling = gpu::Launch(device, "surface_ibm_interpolate_coupling", count).push(
-                *positions, domain->fields().ibm_force, *partial, count);
-            spread = gpu::Launch(device, "surface_ibm_spread", count).push(
-                *positions, *fragment_force,
-                domain->fields().ibm_force, count);
+            if(!wall_model) {
+                partial = std::make_unique<gpu::MirroredBuffer<float>>(
+                    device, count, 6u,
+                    gpu::HostMemory::pinned, 0.0f);
+                interpolate_partial = gpu::Launch(device, "surface_ibm_interpolate_partial", count).push(
+                    *positions, domain->fields().velocity, domain->fields().density, *partial, count);
+                interpolate_coupling = gpu::Launch(device, "surface_ibm_interpolate_coupling", count).push(
+                    *positions, domain->fields().ibm_force, *partial, count);
+                spread = gpu::Launch(device, "surface_ibm_spread", count).push(
+                    *positions, *fragment_force,
+                    domain->fields().ibm_force, count);
+            }
             if(wall_model) {
                 normals = std::make_unique<gpu::MirroredBuffer<float>>(
                     device, count, 3u,
@@ -516,7 +636,7 @@ private:
             const Config& config) {
             const ulong count = fragment_count();
             if(count == 0ull || count != (ulong)markers.size() ||
-               count != (ulong)coupling.size())
+               (!wall_model && count != (ulong)coupling.size()))
                 throw std::logic_error(
                     "SurfaceIBM device-direct path requires one fragment per marker.");
             for(ulong i = 0ull; i < count; ++i) {
@@ -531,60 +651,84 @@ private:
             marker_volume = std::make_unique<gpu::MirroredBuffer<float>>(
                 device, count, 1u,
                 gpu::HostMemory::pinned, 0.0f);
-            marker_coupling = std::make_unique<gpu::MirroredBuffer<float>>(
-                device, count, 1u,
-                gpu::HostMemory::pinned, 0.0f);
-            metrics = std::make_unique<gpu::MirroredBuffer<float>>(
-                device, 4ull, 1u,
-                gpu::HostMemory::pinned, 0.0f);
             reaction = std::make_unique<gpu::MirroredBuffer<float>>(
                 device, 6ull, 1u,
                 gpu::HostMemory::pinned, 0.0f);
+            if(!wall_model) {
+                partial = std::make_unique<gpu::MirroredBuffer<float>>(
+                    device, count, 8u, gpu::HostOnDemand{});
+                marker_coupling = std::make_unique<gpu::MirroredBuffer<float>>(
+                    device, count, 1u,
+                    gpu::HostMemory::pinned, 0.0f);
+                metrics = std::make_unique<gpu::MirroredBuffer<float>>(
+                    device, 4ull, 1u,
+                    gpu::HostMemory::pinned, 0.0f);
+            }
             for(ulong i = 0ull; i < count; ++i) {
                 const Marker& marker = markers[(std::size_t)i];
                 (*wall_velocity)[i] = marker.wall_velocity_lu.x;
                 (*wall_velocity)[count+i] = marker.wall_velocity_lu.y;
                 (*wall_velocity)[2ull*count+i] = marker.wall_velocity_lu.z;
-                (*marker_volume)[i] =
-                    marker.area_lu2*config.support_thickness_lu;
-                (*marker_coupling)[i] = coupling[(std::size_t)i];
+                const float volume = marker.area_lu2*config.support_thickness_lu;
+                (*marker_volume)[i] = volume;
+                if(!wall_model) {
+                    (*marker_coupling)[i] =
+                        2.0f * config.relaxation * volume / coupling[(std::size_t)i];
+                }
             }
             wall_velocity->upload_async();
             marker_volume->upload_async();
-            marker_coupling->upload_async();
-            metrics->upload_async();
             reaction->upload_async();
-            begin_device_step = gpu::Launch(device, "surface_ibm_begin_device_step", count).push(
-                *metrics, *reaction, *iteration_control,
-                *fragment_force, count);
-            reset_device_measure = gpu::Launch(device, "surface_ibm_reset_device_measure", 1ull).push(
-                *metrics, *iteration_control, (uint)0u);
-            // The block reduction is written for exactly 64 threads.
-            reduce_device_measure = gpu::Launch(
-                device, "surface_ibm_reduce_device_measure", count)
-                .block(gpu::default_block_size).push(
-                *positions, *partial, *fragment_force, *metrics, *reaction,
-                count, *iteration_control, (uint)0u);
-            finish_device_iteration = gpu::Launch(device, "surface_ibm_finish_device_iteration", 1ull).push(
-                *metrics, *iteration_control, config.residual_tolerance);
-            direct_forcing = gpu::Launch(device, "surface_ibm_direct_forcing_step", count).push(
-                *positions, *wall_velocity, *marker_volume, *marker_coupling,
-                domain->fields().velocity, domain->fields().density, domain->fields().ibm_force,
-                *partial, *fragment_force, *iteration_control, count,
-                config.relaxation, (uint)1u);
-            if(wall_model) {
+            if(!wall_model) {
+                marker_coupling->upload_async();
+                metrics->upload_async();
+                begin_device_step = gpu::Launch(device, "surface_ibm_begin_device_step", count).push(
+                    *metrics, *reaction, *iteration_control,
+                    *fragment_force, count);
+                reduce_device_measure = gpu::Launch(
+                    device, "surface_ibm_reduce_device_measure", ibm_reduce_threads(count))
+                    .block(k_ibm_reduce_block).push(
+                    *positions, *partial, *fragment_force, *metrics, *reaction,
+                    count, *iteration_control, (uint)0u);
+                reduce_reaction = gpu::Launch(
+                    device, "surface_ibm_reduce_reaction", ibm_reduce_threads(count))
+                    .block(k_ibm_reduce_block).push(
+                    *positions, *fragment_force, *reaction, count);
+                finish_device_iteration = gpu::Launch(device, "surface_ibm_finish_device_iteration", 1ull).push(
+                    *metrics, *iteration_control, config.residual_tolerance, (uint)0u);
+                direct_forcing = gpu::Launch(device, "surface_ibm_direct_forcing_step", count)
+                    .block(k_ibm_work_block).push(
+                    *positions, *wall_velocity, *marker_volume, *marker_coupling,
+                    domain->fields().velocity, domain->fields().density, domain->fields().ibm_force,
+                    *partial, *fragment_force, *iteration_control, count, (uint)1u);
+                apply_force_delta.bind(7u, (uint)1u);
+            } else {
                 wm_interior_count = count;
-                wm_device = gpu::Launch(device, "surface_ibm_wm_device", count).push(
+                wm_valid_mask = std::make_unique<gpu::Buffer<uint>>(device, count, 1u);
+                wm_geom = std::make_unique<gpu::Buffer<float>>(device, count, 2u);
+                wm_device = gpu::Launch(device, "surface_ibm_wm_device", count)
+                    .block(k_ibm_work_block).push(
                     *positions, *normals, *wall_velocity, *marker_volume,
-                    domain->fields().velocity, domain->fields().density, domain->fields().flags,
+                    *wm_valid_mask, *wm_geom,
+                    domain->fields().velocity, domain->fields().density,
                     domain->fields().ibm_force, *fragment_force,
                     count, 1.0f/config.support_thickness_lu);
-                wm_reduce_reaction = gpu::Launch(
-                    device, "surface_ibm_reduce_reaction", count)
-                    .block(gpu::default_block_size).push(
+                reduce_reaction = gpu::Launch(
+                    device, "surface_ibm_reduce_reaction", ibm_reduce_threads(count))
+                    .block(k_ibm_reduce_block).push(
                     *positions, *fragment_force, *reaction, count);
             }
-            apply_force_delta.bind(7u, (uint)1u);
+            ensure_async_readback();
+        }
+
+        void precompute_wm_stencil() {
+            if(!wall_model || wm_interior_count == 0ull || !wm_valid_mask || !wm_geom) return;
+            const gpu::Device& device = domain->device();
+            gpu::Launch(device, "surface_ibm_wm_precompute_stencil", wm_interior_count)
+                .block(k_ibm_work_block)
+                .push(*positions, *normals, domain->fields().flags,
+                      *wm_valid_mask, *wm_geom, wm_interior_count)
+                .submit();
         }
 
         void enable_multi_gpu_wall_model(
@@ -638,14 +782,19 @@ private:
                 wall_velocity->upload_async();
                 marker_volume->upload_async();
                 reaction->upload_async();
-                wm_device = gpu::Launch(device, "surface_ibm_wm_device", wm_interior_count).push(
+                wm_valid_mask = std::make_unique<gpu::Buffer<uint>>(device, wm_interior_count, 1u);
+                wm_geom = std::make_unique<gpu::Buffer<float>>(device, wm_interior_count, 2u);
+                precompute_wm_stencil();
+                wm_device = gpu::Launch(device, "surface_ibm_wm_device", wm_interior_count)
+                    .block(k_ibm_work_block).push(
                     *positions, *normals, *wall_velocity, *marker_volume,
-                    domain->fields().velocity, domain->fields().density, domain->fields().flags,
+                    *wm_valid_mask, *wm_geom,
+                    domain->fields().velocity, domain->fields().density,
                     domain->fields().ibm_force, *fragment_force,
                     wm_interior_count, 1.0f/config.support_thickness_lu);
-                wm_reduce_reaction = gpu::Launch(
-                    device, "surface_ibm_reduce_reaction", wm_interior_count)
-                    .block(gpu::default_block_size).push(
+                reduce_reaction = gpu::Launch(
+                    device, "surface_ibm_reduce_reaction", ibm_reduce_threads(wm_interior_count))
+                    .block(k_ibm_reduce_block).push(
                     *positions, *fragment_force, *reaction, wm_interior_count);
             }
 
@@ -697,7 +846,7 @@ private:
         }
 
         bool device_direct_enabled() const {
-            return direct_forcing.threads() != 0ull;
+            return direct_forcing.threads() != 0ull || wm_device.threads() != 0ull;
         }
 
         void release_device_direct_host_storage() {
@@ -726,42 +875,44 @@ private:
 
         // Wall-modelled surfaces: one exterior wall-stress pass replaces the
         // no-slip forcing iterations; then reduce the reaction.
-        void enqueue_device_wall_model_step() {
+        void enqueue_device_wall_model_step(const bool download_to_mirror = true) {
             if(wm_interior_count == 0ull) return;
             reaction->zero_device_async();
             wm_device.submit();
-            wm_reduce_reaction.submit();
-            reaction->download_async();
+            reduce_reaction.submit();
+            if(download_to_mirror) reaction->download_async();
         }
 
-        void enqueue_device_iterations(const unsigned count) {
-            for(unsigned iteration = 0u; iteration < count; ++iteration) {
-                // Build and apply one correction unconditionally while this
-                // iteration is active.  Convergence must be decided from the
-                // post-application velocity, not the stale pre-force slip.
-                direct_forcing.bind(12u, (uint)1u);
+        void enqueue_device_iterations(const unsigned count, const bool download_to_mirror = true) {
+            if(count == 0u) {
+                direct_forcing.bind(11u, (uint)0u);
                 direct_forcing.submit();
-                enqueue_apply_force_delta();
-
-                reset_device_measure.bind(2u, (uint)0u);
-                reset_device_measure.submit();
-                direct_forcing.bind(12u, (uint)2u);
-                direct_forcing.submit();
-                reduce_device_measure.bind(7u, (uint)0u);
+                reduce_device_measure.bind(7u, (uint)1u);
                 reduce_device_measure.submit();
-                finish_device_iteration.submit();
+            } else {
+                for(unsigned iteration = 0u; iteration < count; ++iteration) {
+                    // Iter 0 interpolates base predictor and spreads (mode=1);
+                    // later iterations spread cached df from prior mode=2 (mode=3).
+                    direct_forcing.bind(11u, iteration == 0u ? (uint)1u : (uint)3u);
+                    direct_forcing.submit();
+                    enqueue_apply_force_delta();
+
+                    direct_forcing.bind(11u, (uint)2u);
+                    direct_forcing.submit();
+                    reduce_device_measure.bind(7u, (uint)0u);
+                    reduce_device_measure.submit();
+                    finish_device_iteration.bind(3u, (iteration + 1u < count) ? (uint)1u : (uint)0u);
+                    finish_device_iteration.submit();
+                }
+                // The last active post-application reduction already left final
+                // metrics in metrics[0..3]; reduce cumulative reaction only.
+                reduce_reaction.submit();
             }
-            // The last active post-application pass already left final marker
-            // diagnostics in partial.  Re-reduce those values unconditionally
-            // to obtain final metrics and cumulative reaction without another
-            // marker interpolation stencil traversal.
-            reset_device_measure.bind(2u, (uint)1u);
-            reset_device_measure.submit();
-            reduce_device_measure.bind(7u, (uint)1u);
-            reduce_device_measure.submit();
-            metrics->download_async();
-            reaction->download_async();
-            iteration_control->download_async();
+            if(download_to_mirror) {
+                metrics->download_async();
+                reaction->download_async();
+                iteration_control->download_async();
+            }
         }
     };
 
@@ -781,8 +932,8 @@ private:
     std::vector<std::unique_ptr<DomainState>> domains_;
     Statistics statistics_;
     bool device_direct_ = false;
-    float3 device_reaction_force_{};
-    float3 device_reaction_torque_{};
+    mutable float3 device_reaction_force_{};
+    mutable float3 device_reaction_torque_{};
     bool nonconvergence_warned_ = false;
     // Wall-modelled immersed surfaces (portable path keeps per-marker state;
     // multi-GPU local runs keep interior markers on device and only reduce seam
@@ -845,70 +996,52 @@ private:
     }
 
     std::uint64_t clear_marker_support_solids() {
-        const auto visit_support = [&](const auto& visitor) {
-            for(const Marker& marker : markers_) {
-                const int cx = nearest_grid_coordinate(marker.position_lu.x);
-                const int cy = nearest_grid_coordinate(marker.position_lu.y);
-                const int cz = nearest_grid_coordinate(marker.position_lu.z);
-                for(int dz = -1; dz <= 1; ++dz) {
-                    const int z = cz+dz;
-                    if(config_.support_z_min >= 0 &&
-                       (z < config_.support_z_min || z > config_.support_z_max)) continue;
-                    const float wz = roma3_phi_host(
-                        marker.position_lu.z-(float)z);
-                    for(int dy = -1; dy <= 1; ++dy) {
-                        const int y = cy+dy;
-                        const float wy = roma3_phi_host(
-                            marker.position_lu.y-(float)y);
-                        for(int dx = -1; dx <= 1; ++dx) {
-                            const int x = cx+dx;
-                            const float w = roma3_phi_host(
-                                marker.position_lu.x-(float)x)*wy*wz;
-                            if(w == 0.0f) continue;
-                            const uint domain =
-                                global_domain_for_cell(x, y, z, solver_);
-                            if(!solver_.owns(domain)) continue;
-                            const std::uint64_t n = global_cell_index(
-                                x, y, z, solver_.grid().size(0u), solver_.grid().size(1u));
-                            visitor((ulong)n, solver_.flags()[(ulong)n]);
-                        }
-                    }
-                }
-            }
-        };
-
         std::uint64_t thermal_conflicts = 0u;
         std::uint64_t equilibrium_conflicts = 0u;
-        visit_support([&](const ulong, const uchar flag) {
-            if((flag&(CELL_SOLID|CELL_THERMAL))==(CELL_SOLID|CELL_THERMAL)) {
-                ++thermal_conflicts;
+        for(const auto& state : domains_) {
+            const ulong active_count = state->active_cell_count();
+            if(active_count == 0ull) continue;
+            uchar* const local_flags = state->domain->fields().flags.data();
+            const ulong* const active = state->active_cells->data();
+            for(ulong i = 0ull; i < active_count; ++i) {
+                const uchar flag = local_flags[active[i]];
+                if((flag & (CELL_SOLID | CELL_THERMAL)) == (CELL_SOLID | CELL_THERMAL)) {
+                    ++thermal_conflicts;
+                }
+                if((flag & CELL_EQUILIBRIUM) != 0u) ++equilibrium_conflicts;
             }
-            if((flag&CELL_EQUILIBRIUM)!=0u) ++equilibrium_conflicts;
-        });
+        }
         if(coollbm::mpi_is_distributed()) {
             coollbm::mpi_allreduce_sum_uint64(&thermal_conflicts, 1u);
             coollbm::mpi_allreduce_sum_uint64(&equilibrium_conflicts, 1u);
         }
-        if(thermal_conflicts!=0u) {
+        if(thermal_conflicts != 0u) {
             throw std::runtime_error(
                 "SurfaceIBM is hydrodynamic-only and cannot clear CELL_SOLID on "
                 "a CELL_SOLID|CELL_THERMAL solid-temperature wall. Disable the solid "
                 "temperature boundary or use the legacy voxel wall until a "
                 "separate thermal immersed-boundary mask is implemented.");
         }
-        if(equilibrium_conflicts!=0u) {
+        if(equilibrium_conflicts != 0u) {
             throw std::runtime_error(
                 "SurfaceIBM marker support overlaps a CELL_EQUILIBRIUM/equilibrium "
                 "boundary. Move the immersed surface away from that boundary.");
         }
 
         std::uint64_t cleared = 0u;
-        visit_support([&](const ulong, uchar& flag) {
-            if((flag&CELL_SOLID)!=0u) {
-                flag = (uchar)(flag&~CELL_SOLID);
-                ++cleared;
+        for(const auto& state : domains_) {
+            const ulong active_count = state->active_cell_count();
+            if(active_count == 0ull) continue;
+            uchar* const local_flags = state->domain->fields().flags.data();
+            const ulong* const active = state->active_cells->data();
+            for(ulong i = 0ull; i < active_count; ++i) {
+                uchar& flag = local_flags[active[i]];
+                if((flag & CELL_SOLID) != 0u) {
+                    flag = (uchar)(flag & ~CELL_SOLID);
+                    ++cleared;
+                }
             }
-        });
+        }
         if(coollbm::mpi_is_distributed())
             coollbm::mpi_allreduce_sum_uint64(&cleared, 1u);
         return cleared;
@@ -922,24 +1055,18 @@ private:
             const ulong active_count = state->active_cell_count();
             if(active_count == 0ull) continue;
             coollbm::solver::Subdomain& domain = *state->domain;
-            const ulong nx = (ulong)domain.extent(0u);
-            const ulong ny = (ulong)domain.extent(1u);
+            const uchar* const local_flags = domain.fields().flags.data();
+            const ulong* const active = state->active_cells->data();
             std::vector<ulong> cells;
             for(ulong i = 0ull; i < active_count; ++i) {
-                const ulong n = (*(state->active_cells))[i];
-                const int gx = (int)(n%nx)+domain.origin(0u);
-                const int gy = (int)((n/nx)%ny)+domain.origin(1u);
-                const int gz = (int)(n/(nx*ny))+domain.origin(2u);
-                const std::uint64_t g = global_cell_index(
-                    gx, gy, gz, solver_.grid().size(0u), solver_.grid().size(1u));
-                if((solver_.flags()[(ulong)g]&CELL_SOLID) != 0u) cells.push_back(n);
+                const ulong n = active[i];
+                if((local_flags[n] & CELL_SOLID) != 0u) cells.push_back(n);
             }
             if(cells.empty()) continue;
             const gpu::Device& device = domain.device();
             gpu::MirroredBuffer<ulong> list(device, (ulong)cells.size(), 1u,
                                             gpu::HostMemory::pinned, 0ull);
-            for(std::size_t i = 0u; i < cells.size(); ++i)
-                list[(ulong)i] = cells[i];
+            std::memcpy(list.data(), cells.data(), cells.size() * sizeof(ulong));
             list.upload_async();
             gpu::Launch(device, "surface_ibm_mark_core_cells", (ulong)cells.size())
                 .push(list, domain.fields().ibm_mask, (ulong)cells.size())
@@ -1462,9 +1589,10 @@ private:
         for(const auto& state : domains_) state->domain->synchronize();
 
         for(const auto& state : domains_) {
-            if(state->fragment_count()==0ull) continue;
+            const ulong fragments = state->fragment_count();
+            if(fragments == 0ull) continue;
             state->interpolate_coupling.submit();
-            state->partial->download_async();
+            state->partial->download_async(0ull, 2ull * fragments);
         }
         for(const auto& state : domains_) state->domain->synchronize();
         for(const auto& state : domains_) {
@@ -1618,14 +1746,10 @@ private:
                         2.0f*rho*config_.relaxation/
                         marker_coupling_[marker_index];
                     const float3 delta(factor*rx, factor*ry, factor*rz);
-                    marker_force_delta_[marker_index] = delta;
-                    float3& force = marker_force_density_[marker_index];
-                    force.x += delta.x;
-                    force.y += delta.y;
-                    force.z += delta.z;
-                    if(!finite3(force))
+                    if(!finite3(delta))
                         throw std::runtime_error(
                             "SurfaceIBM marker force became non-finite.");
+                    marker_force_delta_[marker_index] = delta;
                 }
             }
         }
@@ -1677,6 +1801,16 @@ private:
     }
 
     void spread_marker_force_delta() {
+        for(std::size_t i = 0u; i < markers_.size(); ++i) {
+            float3& force = marker_force_density_[i];
+            const float3& delta = marker_force_delta_[i];
+            force.x += delta.x;
+            force.y += delta.y;
+            force.z += delta.z;
+            if(!finite3(force))
+                throw std::runtime_error(
+                    "SurfaceIBM marker force became non-finite.");
+        }
         for(const auto& state : domains_) {
             const ulong fragments = state->fragment_count();
             if(fragments == 0ull) continue;
@@ -1759,34 +1893,91 @@ private:
         }
     }
 
+    void consume_async_slot(const uint slot) const {
+        if(!device_direct_ || domains_.empty()) return;
+        DomainState& state = *domains_.front();
+        if(!state.async_pending[slot]) return;
+        state.async_pending[slot] = false;
+        const gpu::Device& device = state.domain->device();
+        gpu::make_current(device.context());
+        gpu::check(cuEventSynchronize(state.async_events[slot]),
+            "cuEventSynchronize(SurfaceIBM async readback)");
+        const DomainState::AsyncReadbackSlot& src = state.async_slots[slot];
+        if(state.async_slot_wm[slot]) {
+            device_reaction_force_ = float3(src.reaction[0], src.reaction[1], src.reaction[2]);
+            device_reaction_torque_ = float3(src.reaction[3], src.reaction[4], src.reaction[5]);
+            if(!finite3(device_reaction_force_) || !finite3(device_reaction_torque_)) {
+                throw std::runtime_error(
+                    "SurfaceIBM wall-model reaction became non-finite.");
+            }
+            const_cast<Impl*>(this)->finalize_statistics(Measurement{}, 0u);
+        } else {
+            const float max_slip = src.metrics[0];
+            const float weighted = src.metrics[1];
+            const float volume = src.metrics[2];
+            const float invalid = src.metrics[3];
+            if(invalid != 0.0f || !std::isfinite(max_slip) ||
+               !std::isfinite(weighted) || weighted < 0.0f ||
+               !std::isfinite(volume) || !(volume > 0.0f)) {
+                throw std::runtime_error(
+                    "SurfaceIBM device-resident interpolation produced an "
+                    "invalid support, density, velocity, coupling or force sample.");
+            }
+            device_reaction_force_ = float3(src.reaction[0], src.reaction[1], src.reaction[2]);
+            device_reaction_torque_ = float3(src.reaction[3], src.reaction[4], src.reaction[5]);
+            const unsigned applied_iterations = src.control[1];
+            if(src.control[2] != 0u)
+                throw std::runtime_error(
+                    "SurfaceIBM device-resident force update became non-finite.");
+            if(applied_iterations > config_.forcing_iterations)
+                throw std::runtime_error(
+                    "SurfaceIBM device-resident iteration counter is invalid.");
+            if(!finite3(device_reaction_force_) || !finite3(device_reaction_torque_))
+                throw std::runtime_error(
+                    "SurfaceIBM device-resident reaction became non-finite.");
+            Measurement measurement;
+            measurement.max_slip = max_slip;
+            measurement.weighted_slip_squared = (double)weighted;
+            measurement.volume = (double)volume;
+            const_cast<Impl*>(this)->finalize_statistics(measurement, applied_iterations);
+        }
+    }
+
 public:
     Impl(coollbm::solver::Solver& solver, const std::vector<Marker>& markers,
          const Config& config)
         : solver_(solver), config_(config), markers_(markers) {
-        std::sort(markers_.begin(), markers_.end(),
-            [](const Marker& a, const Marker& b) {
-                return a.global_id < b.global_id;
-            });
+        const auto by_id = [](const Marker& a, const Marker& b) {
+            return a.global_id < b.global_id;
+        };
+        if(!std::is_sorted(markers_.begin(), markers_.end(), by_id)) {
+            std::sort(markers_.begin(), markers_.end(), by_id);
+        }
         validate_markers();
         if(solver_.local_count() > 0u) {
             wm_lattice_ = solver_.local(0u).wall_model();
             wall_model_ = wm_lattice_.enabled && wm_lattice_.ibm;
         }
         statistics_.wall_model = wall_model_;
-        marker_force_density_.assign(markers_.size(), float3(0.0f));
-        marker_force_delta_.assign(markers_.size(), float3(0.0f));
-        const std::size_t reduction_markers = std::min<std::size_t>(
-            markers_.size(), (std::size_t)reduction_marker_chunk);
-        reduction_values_.resize(6u*reduction_markers);
+        if(!wall_model_) {
+            marker_force_density_.assign(markers_.size(), float3(0.0f));
+            marker_force_delta_.assign(markers_.size(), float3(0.0f));
+            const std::size_t reduction_markers = std::min<std::size_t>(
+                markers_.size(), (std::size_t)reduction_marker_chunk);
+            reduction_values_.resize(6u*reduction_markers);
+        }
         statistics_.markers = (std::uint64_t)markers_.size();
         build_domain_fragments();
-        build_marker_coupling();
+        if(!wall_model_) build_marker_coupling();
         enable_device_direct_path();
         if(wall_model_) {
             // Replace voxel shear only on core faces served by a marker.
             statistics_.wall_model_core_cells = mark_core_cells();
             mark_wall_model_faces();
-            if(!device_direct_) {
+            if(device_direct_) {
+                domains_.front()->precompute_wm_stencil();
+                domains_.front()->domain->synchronize();
+            } else {
                 if(!coollbm::mpi_is_distributed() && domains_.size() > 1u) {
                     enable_multi_gpu_wall_model_path();
                 } else {
@@ -1806,7 +1997,25 @@ public:
         }
     }
 
+    void flush_async() const {
+        if(!device_direct_ || domains_.empty()) return;
+        DomainState& state = *domains_.front();
+        // Drain in chronological order: oldest slot first (async_next_slot),
+        // then the most recently queued slot (async_next_slot ^ 1u).
+        const uint oldest = state.async_next_slot;
+        const uint newest = oldest ^ 1u;
+        consume_async_slot(oldest);
+        consume_async_slot(newest);
+    }
+
     void prepare_step() {
+        // Consume the oldest double-buffered readback slot before reusing it.
+        // Because it was queued two steps ago, the GPU event has normally
+        // already completed without stalling the pipeline.
+        if(device_direct_ && !domains_.empty()) {
+            consume_async_slot(domains_.front()->async_next_slot);
+        }
+
         // Distributions contain the previous step's IBM response.  Clear the
         // explicit field, then force the existing update_fields kernel to
         // reconstruct the base physical velocity with every non-IBM Guo term.
@@ -1827,52 +2036,47 @@ public:
         if(wall_model_) {
             if(device_direct_) {
                 DomainState& state = *domains_.front();
-                state.enqueue_device_wall_model_step();
-                state.domain->synchronize();
-                device_reaction_force_ = float3(
-                    (*(state.reaction))[0], (*(state.reaction))[1],
-                    (*(state.reaction))[2]);
-                device_reaction_torque_ = float3(
-                    (*(state.reaction))[3], (*(state.reaction))[4],
-                    (*(state.reaction))[5]);
-                if(!finite3(device_reaction_force_) ||
-                   !finite3(device_reaction_torque_))
-                    throw std::runtime_error(
-                        "SurfaceIBM wall-model reaction became non-finite.");
+                state.enqueue_device_wall_model_step(/*download_to_mirror=*/false);
+                const uint slot = state.async_next_slot;
+                state.enqueue_async_readback(slot, /*is_wm=*/true);
+                state.async_next_slot = slot ^ 1u;
             } else if(multi_gpu_wm_device_) {
                 apply_wall_model_multi_gpu_device();
+                finalize_statistics(Measurement{}, 0u);
             } else {
                 apply_wall_model_portable();
+                finalize_statistics(Measurement{}, 0u);
             }
-            finalize_statistics(Measurement{}, 0u);
             return;
         }
         if(device_direct_) {
-            unsigned applied_iterations = 0u;
-            const Measurement final_measurement =
-                run_device_iterations(applied_iterations);
-            finalize_statistics(final_measurement, applied_iterations);
+            DomainState& state = *domains_.front();
+            state.enqueue_device_iterations(config_.forcing_iterations, /*download_to_mirror=*/false);
+            const uint slot = state.async_next_slot;
+            state.enqueue_async_readback(slot, /*is_wm=*/false);
+            state.async_next_slot = slot ^ 1u;
             return;
         }
 
         unsigned applied_iterations = 0u;
-        Measurement final_measurement;
-        bool have_final_measurement = false;
-        for(unsigned iteration = 0u;
-            iteration < config_.forcing_iterations; ++iteration) {
-            measure(true);
-            spread_marker_force_delta();
-            ++applied_iterations;
-            final_measurement = measure(false);
-            have_final_measurement = true;
-            if(final_measurement.max_slip <= config_.residual_tolerance) break;
+        Measurement final_measurement = measure(config_.forcing_iterations > 0u);
+        if(config_.forcing_iterations > 0u) {
+            for(unsigned iteration = 0u;
+                iteration < config_.forcing_iterations; ++iteration) {
+                spread_marker_force_delta();
+                ++applied_iterations;
+                const bool compute_next = (iteration + 1u < config_.forcing_iterations);
+                final_measurement = measure(compute_next);
+                if(final_measurement.max_slip <= config_.residual_tolerance) break;
+            }
         }
-        if(!have_final_measurement)
-            final_measurement = measure(false);
         finalize_statistics(final_measurement, applied_iterations);
     }
 
-    Statistics statistics() const { return statistics_; }
+    Statistics statistics() const {
+        flush_async();
+        return statistics_;
+    }
 };
 
 Runtime::Runtime(coollbm::solver::Solver& solver, const std::vector<Marker>& markers,
@@ -1892,6 +2096,8 @@ Runtime::Runtime(coollbm::solver::Solver& solver, const std::vector<Marker>& mar
 Runtime::~Runtime() = default;
 
 void Runtime::prepare_step() { impl_->prepare_step(); }
+
+void Runtime::flush_async() { impl_->flush_async(); }
 
 Statistics Runtime::statistics() const { return impl_->statistics(); }
 

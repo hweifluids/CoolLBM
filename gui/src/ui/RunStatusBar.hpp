@@ -64,6 +64,8 @@ public:
     void setRefreshIntervalMs(int ms);
     void setWorkspacePath(const QString& path);
     void setStatusSummary(const QString& text);
+    void setBackgroundTask(const QString& label, int percent = -1);
+    void clearBackgroundTask();
 
 private slots:
     void pollHardwareAsync();
@@ -74,6 +76,8 @@ private:
     class MiniGaugeBar;
 
     QLabel* messageLabel_ = nullptr;
+    QLabel* taskLabel_ = nullptr;
+    QProgressBar* taskProgress_ = nullptr;
     MiniGaugeBar* cpuBar_ = nullptr;
     MiniGaugeBar* ramBar_ = nullptr;
     MiniGaugeBar* gpuBar_ = nullptr;

@@ -21,8 +21,10 @@ std::string describe(CUresult result);
 void check(CUresult result, const char* what);
 void check(nvrtcResult result, const char* what);
 
-// Bind `context` to the calling thread.
+// Bind `context` to the calling thread (skips redundant driver calls).
 void make_current(CUcontext context);
+// Invalidate the calling thread's cached CUDA context binding.
+void invalidate_current_context(CUcontext context=nullptr);
 
 // Initialise the driver API once per process.
 void ensure_driver();

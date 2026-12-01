@@ -2,13 +2,17 @@
 
 #include "app/ThemeManager.hpp"
 #include "app/VectorIcons.hpp"
+#include "viz/FieldFunctionEngine.hpp"
+#include "viz/SpectralAnalyzer.hpp"
 
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -25,6 +29,9 @@
 #include <QTabWidget>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+
+#include <vtkDataArray.h>
+#include <vtkPointData.h>
 
 namespace coollbm::gui {
 
@@ -158,7 +165,7 @@ CaseTemplateDialog::CaseTemplateDialog(QWidget* parent)
     root->setContentsMargins(12, 10, 12, 10);
     root->setSpacing(8);
 
-    auto* hdr = new QLabel(QStringLiteral("Start from a blank STAR-CCM+-style workspace or select a validated reference case:"), this);
+    auto* hdr = new QLabel(QStringLiteral("Start from a blank simulation workspace or select a validated reference case:"), this);
     hdr->setObjectName(QStringLiteral("mutedLabel"));
     root->addWidget(hdr);
 
@@ -613,9 +620,9 @@ PreferencesDialog::PreferencesDialog(const AppPreferences& current,
     cacheSpin->setSuffix(QStringLiteral(" MiB"));
     cacheSpin->setValue(working_.viewerDataCacheMiB);
     connect(cacheSpin, &QSpinBox::valueChanged, this, [this](int v) { working_.viewerDataCacheMiB = v; });
-    perfForm->addRow(QStringLiteral("Dataset LRU Cache"), cacheSpin);
+    perfForm->addRow(QStringLiteral("Result Memory Cache"), cacheSpin);
 
-    auto* osprayChk = new QCheckBox(QStringLiteral("Enable Intel OSPRay Pathtracer by default"), perfTab);
+    auto* osprayChk = new QCheckBox(QStringLiteral("Enable ray-traced rendering by default"), perfTab);
     osprayChk->setEnabled(COOLLBM_HAS_OSPRAY != 0);
     osprayChk->setChecked(working_.enableOsprayRayTracing);
     connect(osprayChk, &QCheckBox::toggled, this, [this](bool on) { working_.enableOsprayRayTracing = on; });
@@ -625,7 +632,7 @@ PreferencesDialog::PreferencesDialog(const AppPreferences& current,
     sppSpin->setRange(1, 64);
     sppSpin->setValue(working_.ospraySamplesPerPixel);
     connect(sppSpin, &QSpinBox::valueChanged, this, [this](int v) { working_.ospraySamplesPerPixel = v; });
-    perfForm->addRow(QStringLiteral("Default OSPRay SPP"), sppSpin);
+    perfForm->addRow(QStringLiteral("Ray Tracing Samples"), sppSpin);
 
     auto* telSpin = new QSpinBox(perfTab);
     telSpin->setRange(100, 10000);
@@ -633,7 +640,52 @@ PreferencesDialog::PreferencesDialog(const AppPreferences& current,
     telSpin->setSuffix(QStringLiteral(" ms"));
     telSpin->setValue(working_.telemetryIntervalMs);
     connect(telSpin, &QSpinBox::valueChanged, this, [this](int v) { working_.telemetryIntervalMs = v; });
-    perfForm->addRow(QStringLiteral("Telemetry Interval"), telSpin);
+    perfForm->addRow(QStringLiteral("Monitor Update Interval"), telSpin);
+
+    auto* liveChk = new QCheckBox(QStringLiteral("Enable live 3D flow-field synchronization while solving"), perfTab);
+    liveChk->setChecked(working_.liveSceneUpdates);
+    connect(liveChk, &QCheckBox::toggled, this, [this](bool on) { working_.liveSceneUpdates = on; });
+    perfForm->addRow(QStringLiteral("Live Scene Updates"), liveChk);
+
+    auto* syncModeCombo = new QComboBox(perfTab);
+    syncModeCombo->setMinimumHeight(26);
+    syncModeCombo->addItem(QStringLiteral("Frontend Pull (Parallel Worker)"), static_cast<int>(LiveSyncMode::FrontendPull));
+    syncModeCombo->addItem(QStringLiteral("Manual Pull Only (Zero Overhead)"), static_cast<int>(LiveSyncMode::ManualPull));
+    syncModeCombo->addItem(QStringLiteral("Backend Stream (Continuous)"), static_cast<int>(LiveSyncMode::BackendStream));
+    const int modeIdx = syncModeCombo->findData(static_cast<int>(working_.liveSyncMode));
+    syncModeCombo->setCurrentIndex(modeIdx >= 0 ? modeIdx : 0);
+    syncModeCombo->setEnabled(working_.liveSceneUpdates);
+    connect(liveChk, &QCheckBox::toggled, syncModeCombo, &QWidget::setEnabled);
+    connect(syncModeCombo, &QComboBox::currentIndexChanged, this, [this, syncModeCombo](int) {
+        working_.liveSyncMode = static_cast<LiveSyncMode>(syncModeCombo->currentData().toInt());
+    });
+    perfForm->addRow(QStringLiteral("In-Situ Sync Mode"), syncModeCombo);
+
+    auto* liveIntervalSpin = new QSpinBox(perfTab);
+    liveIntervalSpin->setMinimumHeight(26);
+    liveIntervalSpin->setRange(250, 30000);
+    liveIntervalSpin->setSingleStep(250);
+    liveIntervalSpin->setSuffix(QStringLiteral(" ms"));
+    liveIntervalSpin->setValue(working_.liveSceneIntervalMs);
+    liveIntervalSpin->setEnabled(working_.liveSceneUpdates);
+    connect(liveChk, &QCheckBox::toggled, liveIntervalSpin, &QWidget::setEnabled);
+    connect(liveIntervalSpin, &QSpinBox::valueChanged, this, [this](int v) { working_.liveSceneIntervalMs = v; });
+    perfForm->addRow(QStringLiteral("Live Pull Interval"), liveIntervalSpin);
+
+    auto* liveStrideCombo = new QComboBox(perfTab);
+    liveStrideCombo->setMinimumHeight(26);
+    liveStrideCombo->addItem(QStringLiteral("Automatic (Adaptive)"), 0);
+    liveStrideCombo->addItem(QStringLiteral("Full Resolution (1x)"), 1);
+    liveStrideCombo->addItem(QStringLiteral("Half Resolution (2x stride)"), 2);
+    liveStrideCombo->addItem(QStringLiteral("Quarter Resolution (4x stride)"), 4);
+    int sIdx = liveStrideCombo->findData(working_.liveSceneStride);
+    liveStrideCombo->setCurrentIndex(sIdx >= 0 ? sIdx : 0);
+    liveStrideCombo->setEnabled(working_.liveSceneUpdates);
+    connect(liveChk, &QCheckBox::toggled, liveStrideCombo, &QWidget::setEnabled);
+    connect(liveStrideCombo, &QComboBox::currentIndexChanged, this, [this, liveStrideCombo](int) {
+        working_.liveSceneStride = liveStrideCombo->currentData().toInt();
+    });
+    perfForm->addRow(QStringLiteral("Live Scene Resolution"), liveStrideCombo);
 
     auto* hwSpin = new QSpinBox(perfTab);
     hwSpin->setRange(500, 10000);
@@ -642,7 +694,7 @@ PreferencesDialog::PreferencesDialog(const AppPreferences& current,
     hwSpin->setValue(working_.performanceRefreshMs);
     connect(hwSpin, &QSpinBox::valueChanged, this, [this](int v) { working_.performanceRefreshMs = v; });
     perfForm->addRow(QStringLiteral("Hardware Poll Interval"), hwSpin);
-    tabs->addTab(perfTab, QStringLiteral("Rendering & Telemetry"));
+    tabs->addTab(perfTab, QStringLiteral("Rendering && Live Monitoring"));
 
     auto* ecoTab = new QWidget(this);
     auto* ecoForm = new QFormLayout(ecoTab);
@@ -686,16 +738,16 @@ PreferencesDialog::PreferencesDialog(const AppPreferences& current,
     auto* feedEdit = new QLineEdit(working_.updateFeedUrl, ecoTab);
     connect(feedEdit, &QLineEdit::textChanged, this, [this](const QString& s) { working_.updateFeedUrl = s.trimmed(); });
     ecoForm->addRow(QStringLiteral("Update Feed URL"), feedEdit);
-    tabs->addTab(ecoTab, QStringLiteral("Solver & Ecosystem"));
+    tabs->addTab(ecoTab, QStringLiteral("Solver && External Tools"));
 
     root->addWidget(makeFooterSeparator(this));
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     styleDialogButtons(buttons, QStringLiteral("Save"));
     root->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, this, [this, current, livePreviewCallback]() {
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(this, &QDialog::rejected, this, [current, livePreviewCallback]() {
         if (livePreviewCallback) livePreviewCallback(current.themeMode, current.fontDensity);
-        reject();
     });
 }
 
@@ -718,15 +770,12 @@ UpdateDialog::UpdateDialog(UpdateManager* manager,
 
     const SlotStatusInfo slot = UpdateManager::readSlotStatus(updatesRoot_);
     auto* slotLabel = new QLabel(
-        QStringLiteral("Version: %1  |  Active Slot: %2  |  Previous Slot: %3")
-            .arg(QStringLiteral(COOLLBM_GUI_VERSION),
-                 slot.activeSlot,
-                 slot.previousSlot.isEmpty() ? QStringLiteral("None") : slot.previousSlot),
+        QStringLiteral("Installed Version: %1").arg(QStringLiteral(COOLLBM_GUI_VERSION)),
         this);
     slotLabel->setStyleSheet(QStringLiteral("font-weight: 600;"));
     root->addWidget(slotLabel);
 
-    auto* statusLbl = new QLabel(QStringLiteral("Ready to check release feed."), this);
+    auto* statusLbl = new QLabel(QStringLiteral("Ready to check for updates."), this);
     statusLbl->setObjectName(QStringLiteral("mutedLabel"));
     statusLbl->setWordWrap(true);
     root->addWidget(statusLbl);
@@ -765,7 +814,7 @@ UpdateDialog::UpdateDialog(UpdateManager* manager,
         manager_->checkForUpdates(feedUrl);
     });
     connect(dlBtn, &QPushButton::clicked, this, [this, statusLbl]() {
-        statusLbl->setText(QStringLiteral("Downloading and verifying SHA-256 / Authenticode..."));
+        statusLbl->setText(QStringLiteral("Downloading and verifying update package..."));
         manager_->downloadAndStage(lastInfo_, updatesRoot_);
     });
     connect(rbBtn, &QPushButton::clicked, this, [this, statusLbl, slotLabel]() {
@@ -773,8 +822,7 @@ UpdateDialog::UpdateDialog(UpdateManager* manager,
         QString msg;
         if (UpdateManager::rollbackToPreviousSlot(updatesRoot_, rolled, msg)) {
             statusLbl->setText(msg);
-            slotLabel->setText(QStringLiteral("Version: %1  |  Active Slot: %2  |  Previous Slot: %3")
-                                   .arg(QStringLiteral(COOLLBM_GUI_VERSION), rolled.activeSlot, rolled.previousSlot));
+            slotLabel->setText(QStringLiteral("Installed Version: %1 (Restored)").arg(QStringLiteral(COOLLBM_GUI_VERSION)));
         } else {
             statusLbl->setText(msg);
         }
@@ -802,8 +850,7 @@ UpdateDialog::UpdateDialog(UpdateManager* manager,
     connect(manager_, &UpdateManager::stageFinished, this, [statusLbl, slotLabel, rbBtn](bool ok, const SlotStatusInfo& s, const QString& msg) {
         statusLbl->setText(msg);
         if (ok) {
-            slotLabel->setText(QStringLiteral("Version: %1  |  Active Slot: %2  |  Previous Slot: %3")
-                                   .arg(QStringLiteral(COOLLBM_GUI_VERSION), s.activeSlot, s.previousSlot));
+            slotLabel->setText(QStringLiteral("Installed Version: %1 (Update staged)").arg(QStringLiteral(COOLLBM_GUI_VERSION)));
             rbBtn->setEnabled(!s.previousSlot.isEmpty());
         }
     });
@@ -894,6 +941,361 @@ HpcExportDialog::HpcExportDialog(const SimulationModel& model, QWidget* parent)
 }
 
 // ---------------------------------------------------------------------------
+// FlowFieldExportDialog (3D Bounding-Box ROI Flow-Field Export)
+// ---------------------------------------------------------------------------
+FlowFieldExportDialog::FlowFieldExportDialog(vtkDataSet* dataset,
+                                             const QString& defaultBaseName,
+                                             int totalLoadedFrames,
+                                             const QString& defaultDirectory,
+                                             std::function<void(bool, const double[6])> previewBoxCallback,
+                                             QWidget* parent)
+    : QDialog(parent)
+    , previewBoxCallback_(std::move(previewBoxCallback)) {
+    setWindowTitle(QStringLiteral("Export Flow Field"));
+    resize(600, 560);
+
+    double dsBounds[6] = {0.0, 1.0, 0.0, 1.0, 0.0, 1.0};
+    if (dataset) {
+        dataset->GetBounds(dsBounds);
+        for (int i = 0; i < 6; ++i) opts_.bounds[i] = dsBounds[i];
+    }
+
+    const QString cleanBase = defaultBaseName.trimmed().isEmpty() ? QStringLiteral("flow_field") : defaultBaseName.trimmed();
+    const QString initDir = defaultDirectory.trimmed().isEmpty() ? QDir::homePath() : defaultDirectory;
+    opts_.outputPath = QDir(initDir).filePath(cleanBase + QStringLiteral(".") + FieldExporter::formatExtension(opts_.format));
+
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(12, 10, 12, 10);
+    root->setSpacing(10);
+
+    // 1. Format & Destination
+    auto* destGrp = new QGroupBox(QStringLiteral("Destination && Format"), this);
+    auto* destForm = new QFormLayout(destGrp);
+    destForm->setContentsMargins(10, 10, 10, 10);
+    destForm->setSpacing(8);
+    destForm->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+
+    auto* fmtCombo = new QComboBox(destGrp);
+    fmtCombo->setMinimumHeight(26);
+    for (const FieldExportFormat f : {FieldExportFormat::Vti, FieldExportFormat::VtkLegacy,
+                                      FieldExportFormat::Vtu, FieldExportFormat::Csv}) {
+        fmtCombo->addItem(FieldExporter::formatDisplayName(f), static_cast<int>(f));
+    }
+    destForm->addRow(QStringLiteral("Format"), fmtCombo);
+
+    auto* scopeCombo = new QComboBox(destGrp);
+    scopeCombo->setMinimumHeight(26);
+    scopeCombo->addItem(QStringLiteral("Current Frame"), false);
+    if (totalLoadedFrames > 1) {
+        scopeCombo->addItem(QStringLiteral("All Loaded Frames (%1)").arg(totalLoadedFrames), true);
+    }
+    destForm->addRow(QStringLiteral("Time Scope"), scopeCombo);
+
+    auto* pathRow = new QWidget(destGrp);
+    auto* pathLay = new QHBoxLayout(pathRow);
+    pathLay->setContentsMargins(0, 0, 0, 0);
+    pathLay->setSpacing(4);
+    auto* pathEdit = new QLineEdit(opts_.outputPath, pathRow);
+    pathEdit->setMinimumHeight(26);
+    auto* browseBtn = new QPushButton(QStringLiteral("..."), pathRow);
+    browseBtn->setFixedSize(30, 26);
+    pathLay->addWidget(pathEdit, 1);
+    pathLay->addWidget(browseBtn);
+    destForm->addRow(QStringLiteral("Output Path"), pathRow);
+
+    auto* strideSpin = new QSpinBox(destGrp);
+    strideSpin->setMinimumHeight(26);
+    strideSpin->setRange(1, 16);
+    strideSpin->setValue(1);
+    strideSpin->setToolTip(QStringLiteral("Uniform cell sampling stride (1 = full resolution)"));
+    destForm->addRow(QStringLiteral("Sampling Stride"), strideSpin);
+    root->addWidget(destGrp);
+
+    // 2. Optional 3D Bounding Box (ROI)
+    auto* boxGrp = new QGroupBox(QStringLiteral("3D Bounding Box (Region of Interest)"), this);
+    auto* boxLay = new QVBoxLayout(boxGrp);
+    boxLay->setContentsMargins(10, 10, 10, 10);
+    boxLay->setSpacing(8);
+
+    auto* topBoxRow = new QHBoxLayout();
+    auto* useBoxChk = new QCheckBox(QStringLiteral("Restrict export to 3D bounding box"), boxGrp);
+    useBoxChk->setChecked(false);
+    auto* resetBoxBtn = new QPushButton(QStringLiteral("Reset to Full Domain"), boxGrp);
+    resetBoxBtn->setEnabled(false);
+    topBoxRow->addWidget(useBoxChk, 1);
+    topBoxRow->addWidget(resetBoxBtn);
+    boxLay->addLayout(topBoxRow);
+
+    auto* grid = new QGridLayout();
+    grid->setHorizontalSpacing(8);
+    grid->setVerticalSpacing(6);
+    std::array<QDoubleSpinBox*, 6> boundSpins{};
+    const char* axisNames[3] = {"X", "Y", "Z"};
+    for (int a = 0; a < 3; ++a) {
+        grid->addWidget(new QLabel(QStringLiteral("%1 Min").arg(QLatin1String(axisNames[a])), boxGrp), a, 0);
+        auto* spMin = new QDoubleSpinBox(boxGrp);
+        spMin->setMinimumHeight(26);
+        spMin->setDecimals(4);
+        spMin->setRange(-1.0e9, 1.0e9);
+        spMin->setSingleStep(qMax(1.0e-3, (dsBounds[2 * a + 1] - dsBounds[2 * a]) * 0.05));
+        spMin->setValue(dsBounds[2 * a]);
+        spMin->setEnabled(false);
+        grid->addWidget(spMin, a, 1);
+        boundSpins[2 * a] = spMin;
+
+        grid->addWidget(new QLabel(QStringLiteral("%1 Max").arg(QLatin1String(axisNames[a])), boxGrp), a, 2);
+        auto* spMax = new QDoubleSpinBox(boxGrp);
+        spMax->setMinimumHeight(26);
+        spMax->setDecimals(4);
+        spMax->setRange(-1.0e9, 1.0e9);
+        spMax->setSingleStep(qMax(1.0e-3, (dsBounds[2 * a + 1] - dsBounds[2 * a]) * 0.05));
+        spMax->setValue(dsBounds[2 * a + 1]);
+        spMax->setEnabled(false);
+        grid->addWidget(spMax, a, 3);
+        boundSpins[2 * a + 1] = spMax;
+    }
+    boxLay->addLayout(grid);
+    root->addWidget(boxGrp);
+
+    // 3. Field Selection
+    auto* fieldGrp = new QGroupBox(QStringLiteral("Fields to Export"), this);
+    auto* fieldLay = new QVBoxLayout(fieldGrp);
+    fieldLay->setContentsMargins(10, 10, 10, 10);
+    fieldLay->setSpacing(6);
+
+    auto* fieldList = new QListWidget(fieldGrp);
+    fieldList->setMaximumHeight(112);
+    fieldList->setSpacing(2);
+    fieldList->setStyleSheet(QStringLiteral("QListWidget::item { padding: 3px 6px; }"));
+    if (dataset && dataset->GetPointData()) {
+        vtkPointData* pd = dataset->GetPointData();
+        for (int i = 0; i < pd->GetNumberOfArrays(); ++i) {
+            vtkDataArray* a = pd->GetArray(i);
+            if (!a || !a->GetName()) continue;
+            const QString nm = QString::fromUtf8(a->GetName());
+            auto* it = new QListWidgetItem(
+                QStringLiteral("  %1 (%2)").arg(nm, a->GetNumberOfComponents() == 3 ? QStringLiteral("Vector") : QStringLiteral("Scalar")),
+                fieldList);
+            it->setData(Qt::UserRole, nm);
+            it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
+            it->setCheckState(Qt::Checked);
+        }
+    }
+    fieldLay->addWidget(fieldList);
+
+    auto* derivedRow = new QHBoxLayout();
+    auto* vortChk = new QCheckBox(QStringLiteral("Compute Vorticity"), fieldGrp);
+    auto* qcritChk = new QCheckBox(QStringLiteral("Compute Q-Criterion"), fieldGrp);
+    derivedRow->addWidget(vortChk);
+    derivedRow->addWidget(qcritChk);
+    derivedRow->addStretch(1);
+    fieldLay->addLayout(derivedRow);
+    root->addWidget(fieldGrp, 1);
+
+    // Live estimate summary
+    auto* estLabel = new QLabel(this);
+    estLabel->setObjectName(QStringLiteral("mutedLabel"));
+    root->addWidget(estLabel);
+
+    root->addWidget(makeFooterSeparator(this));
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    styleDialogButtons(buttons, QStringLiteral("Export"));
+    root->addWidget(buttons);
+    QPushButton* exportBtn = buttons->button(QDialogButtonBox::Ok);
+
+    auto syncOptionsAndEstimate = [this, dataset, fmtCombo, scopeCombo, pathEdit, strideSpin,
+                                   useBoxChk, boundSpins, fieldList, vortChk, qcritChk, estLabel, exportBtn]() {
+        opts_.format = static_cast<FieldExportFormat>(fmtCombo->currentData().toInt());
+        opts_.exportAllFrames = scopeCombo->currentData().toBool();
+        opts_.outputPath = pathEdit->text().trimmed();
+        opts_.stride = strideSpin->value();
+        opts_.useBoundingBox = useBoxChk->isChecked();
+        for (int i = 0; i < 6; ++i) opts_.bounds[i] = boundSpins[i]->value();
+        opts_.selectedFields.clear();
+        opts_.restrictSelectedFields = true;
+        for (int i = 0; i < fieldList->count(); ++i) {
+            auto* it = fieldList->item(i);
+            if (it->checkState() == Qt::Checked) {
+                opts_.selectedFields.append(it->data(Qt::UserRole).toString());
+            }
+        }
+        opts_.computeVorticity = vortChk->isChecked();
+        opts_.computeQCriterion = qcritChk->isChecked();
+
+        const bool anyFieldSelected = !opts_.selectedFields.isEmpty() || opts_.computeVorticity || opts_.computeQCriterion;
+        const FieldExportEstimate est = FieldExporter::estimate(dataset, opts_);
+        if (!anyFieldSelected) {
+            estLabel->setText(QStringLiteral("Select at least one native or derived field to export."));
+        } else {
+            estLabel->setText(est.valid
+                                  ? QStringLiteral("Estimated output: %1").arg(est.message)
+                                  : est.message);
+        }
+        if (exportBtn) {
+            exportBtn->setEnabled(est.valid && anyFieldSelected && !opts_.outputPath.isEmpty());
+        }
+        if (previewBoxCallback_) {
+            previewBoxCallback_(opts_.useBoundingBox && est.valid, opts_.bounds.data());
+        }
+    };
+
+    connect(fmtCombo, &QComboBox::currentIndexChanged, this, [pathEdit, fmtCombo, scopeCombo, syncOptionsAndEstimate](int) {
+        if (!scopeCombo->currentData().toBool()) {
+            const QString ext = FieldExporter::formatExtension(static_cast<FieldExportFormat>(fmtCombo->currentData().toInt()));
+            QFileInfo fi(pathEdit->text().trimmed());
+            if (!fi.completeBaseName().isEmpty()) {
+                pathEdit->setText(QDir(fi.absolutePath()).filePath(fi.completeBaseName() + QStringLiteral(".") + ext));
+            }
+        }
+        syncOptionsAndEstimate();
+    });
+    connect(scopeCombo, &QComboBox::currentIndexChanged, this, [pathEdit, fmtCombo, scopeCombo, cleanBase, initDir, syncOptionsAndEstimate](int) {
+        if (scopeCombo->currentData().toBool()) {
+            QFileInfo fi(pathEdit->text().trimmed());
+            pathEdit->setText(fi.isDir() ? fi.absoluteFilePath() : fi.absolutePath());
+        } else {
+            const QString ext = FieldExporter::formatExtension(static_cast<FieldExportFormat>(fmtCombo->currentData().toInt()));
+            const QString dir = QFileInfo(pathEdit->text().trimmed()).isDir() ? pathEdit->text().trimmed() : initDir;
+            pathEdit->setText(QDir(dir).filePath(cleanBase + QStringLiteral(".") + ext));
+        }
+        syncOptionsAndEstimate();
+    });
+    connect(browseBtn, &QPushButton::clicked, this, [this, pathEdit, fmtCombo, scopeCombo, syncOptionsAndEstimate]() {
+        if (scopeCombo->currentData().toBool()) {
+            const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Select Export Directory"), pathEdit->text());
+            if (!dir.isEmpty()) pathEdit->setText(dir);
+        } else {
+            const auto fmt = static_cast<FieldExportFormat>(fmtCombo->currentData().toInt());
+            const QString ext = FieldExporter::formatExtension(fmt);
+            const QString filter = QStringLiteral("%1 (*.%2)").arg(FieldExporter::formatDisplayName(fmt), ext);
+            const QString p = QFileDialog::getSaveFileName(this, QStringLiteral("Export Flow Field"), pathEdit->text(), filter);
+            if (!p.isEmpty()) pathEdit->setText(p);
+        }
+        syncOptionsAndEstimate();
+    });
+    connect(pathEdit, &QLineEdit::textChanged, this, [syncOptionsAndEstimate](const QString&) { syncOptionsAndEstimate(); });
+    connect(strideSpin, &QSpinBox::valueChanged, this, [syncOptionsAndEstimate](int) { syncOptionsAndEstimate(); });
+    connect(useBoxChk, &QCheckBox::toggled, this, [boundSpins, resetBoxBtn, syncOptionsAndEstimate](bool on) {
+        for (auto* sp : boundSpins) sp->setEnabled(on);
+        resetBoxBtn->setEnabled(on);
+        syncOptionsAndEstimate();
+    });
+    connect(resetBoxBtn, &QPushButton::clicked, this, [boundSpins, dsBounds, syncOptionsAndEstimate]() {
+        for (int i = 0; i < 6; ++i) boundSpins[i]->setValue(dsBounds[i]);
+        syncOptionsAndEstimate();
+    });
+    for (auto* sp : boundSpins) {
+        connect(sp, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [syncOptionsAndEstimate](double) {
+            syncOptionsAndEstimate();
+        });
+    }
+    connect(fieldList, &QListWidget::itemChanged, this, [syncOptionsAndEstimate](QListWidgetItem*) { syncOptionsAndEstimate(); });
+    connect(vortChk, &QCheckBox::toggled, this, [syncOptionsAndEstimate](bool) { syncOptionsAndEstimate(); });
+    connect(qcritChk, &QCheckBox::toggled, this, [syncOptionsAndEstimate](bool) { syncOptionsAndEstimate(); });
+
+    connect(buttons, &QDialogButtonBox::accepted, this, [this, syncOptionsAndEstimate]() {
+        syncOptionsAndEstimate();
+        accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
+    applyPresetFn_ = [useBoxChk, boundSpins, vortChk, qcritChk, syncOptionsAndEstimate](
+                         const std::array<double, 6>& bounds, bool compVort, bool compQ) {
+        useBoxChk->setChecked(true);
+        for (int i = 0; i < 6; ++i) {
+            boundSpins[i]->setValue(bounds[i]);
+        }
+        vortChk->setChecked(compVort);
+        qcritChk->setChecked(compQ);
+        syncOptionsAndEstimate();
+    };
+
+    syncOptionsAndEstimate();
+}
+
+void FlowFieldExportDialog::applyBoundingBoxPreset(const std::array<double, 6>& bounds,
+                                                   bool computeVorticity,
+                                                   bool computeQCriterion) {
+    if (applyPresetFn_) applyPresetFn_(bounds, computeVorticity, computeQCriterion);
+}
+
+FlowFieldExportDialog::~FlowFieldExportDialog() {
+    if (previewBoxCallback_) {
+        const double empty[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        previewBoxCallback_(false, empty);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ClearSolutionDialog
+// ---------------------------------------------------------------------------
+ClearSolutionDialog::ClearSolutionDialog(bool hasCheckpoint,
+                                         std::uint64_t checkpointStep,
+                                         bool externalResultsDir,
+                                         QWidget* parent)
+    : QDialog(parent) {
+    setWindowTitle(QStringLiteral("Clear Solution"));
+    resize(440, 260);
+
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(12, 10, 12, 10);
+    root->setSpacing(10);
+
+    auto* desc = new QLabel(
+        QStringLiteral("Select which generated solution data to clear. Geometry, physics models, "
+                       "derived parts, scenes, and color maps will be preserved."),
+        this);
+    desc->setWordWrap(true);
+    root->addWidget(desc);
+
+    auto* grp = new QGroupBox(QStringLiteral("Solution Data to Clear"), this);
+    auto* lay = new QVBoxLayout(grp);
+    lay->setContentsMargins(10, 10, 10, 10);
+    lay->setSpacing(7);
+
+    auto* fieldsChk = new QCheckBox(QStringLiteral("Flow-field snapshots and active 3D solution data"), grp);
+    fieldsChk->setChecked(opts_.clearFields);
+    auto* chkptChk = new QCheckBox(
+        hasCheckpoint
+            ? QStringLiteral("Saved restart checkpoint (Step %1)").arg(static_cast<qulonglong>(checkpointStep))
+            : QStringLiteral("Saved restart checkpoints"),
+        grp);
+    chkptChk->setChecked(opts_.clearCheckpoints);
+    auto* monChk = new QCheckBox(QStringLiteral("Monitor history, residuals, forces, energy, and probe plots"), grp);
+    monChk->setChecked(opts_.clearMonitors);
+    auto* conChk = new QCheckBox(QStringLiteral("Clear Output console log"), grp);
+    conChk->setChecked(opts_.clearConsole);
+
+    lay->addWidget(fieldsChk);
+    lay->addWidget(chkptChk);
+    lay->addWidget(monChk);
+    lay->addWidget(conChk);
+    root->addWidget(grp);
+
+    if (externalResultsDir) {
+        auto* note = new QLabel(
+            QStringLiteral("Note: The currently loaded external results folder will be unloaded from the workspace without deleting external files on disk."),
+            this);
+        note->setObjectName(QStringLiteral("mutedLabel"));
+        note->setWordWrap(true);
+        root->addWidget(note);
+    }
+
+    root->addStretch(1);
+    root->addWidget(makeFooterSeparator(this));
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    styleDialogButtons(buttons, QStringLiteral("Clear Solution"));
+    root->addWidget(buttons);
+
+    connect(fieldsChk, &QCheckBox::toggled, this, [this](bool v) { opts_.clearFields = v; });
+    connect(chkptChk, &QCheckBox::toggled, this, [this](bool v) { opts_.clearCheckpoints = v; });
+    connect(monChk, &QCheckBox::toggled, this, [this](bool v) { opts_.clearMonitors = v; });
+    connect(conChk, &QCheckBox::toggled, this, [this](bool v) { opts_.clearConsole = v; });
+    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+}
+
+// ---------------------------------------------------------------------------
 // AboutCoolLbmDialog
 // ---------------------------------------------------------------------------
 AboutCoolLbmDialog::AboutCoolLbmDialog(ThemeMode mode, const QString& solverInfoText, QWidget* parent)
@@ -914,11 +1316,10 @@ AboutCoolLbmDialog::AboutCoolLbmDialog(ThemeMode mode, const QString& solverInfo
 
     auto* info = new QLabel(
         QStringLiteral("<b>CoolLBM Desktop %1</b><br>"
-                       "C++20 / Qt 6 / VTK 9.3 Lattice Boltzmann CFD Workbench.<br>"
-                       "SurfaceIBM | Vertical Nesting | Smagorinsky-Lilly LES | Equilibrium Wall Model | "
-                       "Lagrangian Particles | Rendering: %2.")
-            .arg(QStringLiteral(COOLLBM_GUI_VERSION),
-                 COOLLBM_HAS_OSPRAY ? QStringLiteral("OpenGL2 + Intel OSPRay / OIDN") : QStringLiteral("OpenGL2")),
+                       "GPU Lattice Boltzmann Computational Fluid Dynamics Workbench.<br>"
+                       "Immersed boundary flow, multi-level vertical nesting, large-eddy turbulence modeling, "
+                       "thermal transport, and Lagrangian particle tracking.")
+            .arg(QStringLiteral(COOLLBM_GUI_VERSION)),
         this);
     info->setWordWrap(true);
     root->addWidget(info);
@@ -934,6 +1335,325 @@ AboutCoolLbmDialog::AboutCoolLbmDialog(ThemeMode mode, const QString& solverInfo
     styleDialogButtons(buttons);
     root->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+}
+
+// ---------------------------------------------------------------------------
+// SpectralAnalysisDialog (FFT / PSD / Strouhal Number Analyzer)
+// ---------------------------------------------------------------------------
+SpectralAnalysisDialog::SpectralAnalysisDialog(const QVector<PlotSeries>& availableSeries,
+                                               double defaultDtScale,
+                                               double defaultRefLength,
+                                               double defaultRefVelocity,
+                                               ThemeMode themeMode,
+                                               QWidget* parent)
+    : QDialog(parent) {
+    setWindowTitle(QStringLiteral("Spectral Analysis (FFT / Strouhal)"));
+    resize(780, 560);
+
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(12, 10, 12, 10);
+    root->setSpacing(10);
+
+    auto* ctrlGrp = new QGroupBox(QStringLiteral("Signal && Spectral Settings"), this);
+    auto* grid = new QGridLayout(ctrlGrp);
+    grid->setContentsMargins(10, 10, 10, 10);
+    grid->setHorizontalSpacing(10);
+    grid->setVerticalSpacing(6);
+
+    auto* seriesCombo = new QComboBox(ctrlGrp);
+    seriesCombo->setMinimumHeight(26);
+    for (const auto& s : availableSeries) {
+        if (!s.points.isEmpty()) {
+            seriesCombo->addItem(QStringLiteral("%1 (%2 pts)").arg(s.name).arg(s.points.size()), s.name);
+        }
+    }
+
+    auto* winCombo = new QComboBox(ctrlGrp);
+    winCombo->setMinimumHeight(26);
+    winCombo->addItem(QStringLiteral("Hann"), static_cast<int>(SpectralWindow::Hann));
+    winCombo->addItem(QStringLiteral("Hamming"), static_cast<int>(SpectralWindow::Hamming));
+    winCombo->addItem(QStringLiteral("Rectangular"), static_cast<int>(SpectralWindow::Rectangular));
+
+    auto* xAxisCombo = new QComboBox(ctrlGrp);
+    xAxisCombo->setMinimumHeight(26);
+    xAxisCombo->addItem(QStringLiteral("Frequency f (Hz)"), 0);
+    xAxisCombo->addItem(QStringLiteral("Strouhal Number St = f*D/U"), 1);
+
+    auto* dtScaleSpin = new QDoubleSpinBox(ctrlGrp);
+    dtScaleSpin->setMinimumHeight(26);
+    dtScaleSpin->setDecimals(8);
+    dtScaleSpin->setRange(1.0e-9, 1.0e6);
+    dtScaleSpin->setValue(defaultDtScale > 0.0 ? defaultDtScale : 1.0);
+    dtScaleSpin->setToolTip(QStringLiteral("Multiplier converting X-axis units to seconds (set to dt if X is Step)"));
+
+    auto* trimSpin = new QSpinBox(ctrlGrp);
+    trimSpin->setMinimumHeight(26);
+    trimSpin->setRange(0, 80);
+    trimSpin->setValue(10);
+    trimSpin->setSuffix(QStringLiteral(" %"));
+
+    auto* refLenSpin = new QDoubleSpinBox(ctrlGrp);
+    refLenSpin->setMinimumHeight(26);
+    refLenSpin->setDecimals(5);
+    refLenSpin->setRange(1.0e-5, 1.0e6);
+    refLenSpin->setValue(defaultRefLength > 0.0 ? defaultRefLength : 1.0);
+
+    auto* refVelSpin = new QDoubleSpinBox(ctrlGrp);
+    refVelSpin->setMinimumHeight(26);
+    refVelSpin->setDecimals(4);
+    refVelSpin->setRange(1.0e-5, 1.0e6);
+    refVelSpin->setValue(defaultRefVelocity > 0.0 ? defaultRefVelocity : 1.0);
+
+    auto* logChk = new QCheckBox(QStringLiteral("Logarithmic PSD axis"), ctrlGrp);
+    logChk->setChecked(true);
+
+    grid->addWidget(new QLabel(QStringLiteral("Signal Series"), ctrlGrp), 0, 0);
+    grid->addWidget(seriesCombo, 0, 1);
+    grid->addWidget(new QLabel(QStringLiteral("Window Function"), ctrlGrp), 0, 2);
+    grid->addWidget(winCombo, 0, 3);
+    grid->addWidget(new QLabel(QStringLiteral("X-Axis Scale to s"), ctrlGrp), 1, 0);
+    grid->addWidget(dtScaleSpin, 1, 1);
+    grid->addWidget(new QLabel(QStringLiteral("Trim Initial Transient"), ctrlGrp), 1, 2);
+    grid->addWidget(trimSpin, 1, 3);
+    grid->addWidget(new QLabel(QStringLiteral("Ref Length D"), ctrlGrp), 2, 0);
+    grid->addWidget(refLenSpin, 2, 1);
+    grid->addWidget(new QLabel(QStringLiteral("Ref Velocity U"), ctrlGrp), 2, 2);
+    grid->addWidget(refVelSpin, 2, 3);
+    grid->addWidget(new QLabel(QStringLiteral("Spectrum Axis"), ctrlGrp), 3, 0);
+    grid->addWidget(xAxisCombo, 3, 1);
+    grid->addWidget(logChk, 3, 2, 1, 2);
+    root->addWidget(ctrlGrp);
+
+    auto* summaryLabel = new QLabel(QStringLiteral("Select a monitor series with at least 8 samples."), this);
+    summaryLabel->setObjectName(QStringLiteral("mutedLabel"));
+    root->addWidget(summaryLabel);
+
+    auto* plot = new PlotWidget(QStringLiteral("Power Spectral Density"), QStringLiteral("Frequency (Hz)"), QStringLiteral("PSD"), this);
+    plot->applyTheme(themeMode);
+    plot->setLogScaleY(true);
+    root->addWidget(plot, 1);
+
+    auto recompute = [availableSeries, seriesCombo, winCombo, xAxisCombo, dtScaleSpin, trimSpin, refLenSpin, refVelSpin, logChk, summaryLabel, plot]() {
+        const QString targetName = seriesCombo->currentData().toString();
+        const PlotSeries* chosen = nullptr;
+        for (const auto& s : availableSeries) {
+            if (s.name == targetName) { chosen = &s; break; }
+        }
+        if (!chosen) {
+            plot->clearSeries();
+            summaryLabel->setText(QStringLiteral("No signal series available."));
+            return;
+        }
+        const auto win = static_cast<SpectralWindow>(winCombo->currentData().toInt());
+        const SpectralResult r = SpectralAnalyzer::compute(
+            chosen->points,
+            dtScaleSpin->value(),
+            static_cast<double>(trimSpin->value()) / 100.0,
+            win,
+            refLenSpin->value(),
+            refVelSpin->value(),
+            true);
+        if (!r.valid) {
+            plot->clearSeries();
+            summaryLabel->setText(r.error);
+            return;
+        }
+        const bool useSt = (xAxisCombo->currentData().toInt() == 1);
+        plot->setTitle(QStringLiteral("Power Spectral Density - %1").arg(chosen->name));
+        plot->setAxisLabels(useSt ? QStringLiteral("Strouhal Number St = f*D/U") : QStringLiteral("Frequency f (Hz)"),
+                            QStringLiteral("Power Spectral Density"));
+        plot->setLogScaleY(logChk->isChecked());
+        PlotSeries ps;
+        ps.name = useSt ? QStringLiteral("PSD(St)") : QStringLiteral("PSD(f)");
+        ps.color = QColor("#006487");
+        ps.points = useSt ? r.strouhalCurve : r.psdCurve;
+        plot->setSeries({ps});
+        summaryLabel->setText(
+            QStringLiteral("Peak Frequency f = %1 Hz  |  Strouhal St = %2  |  Peak Amp = %3  |  Mean = %4  |  RMS = %5  |  N_fft = %6 (fs = %7 Hz)")
+                .arg(r.peakFrequencyHz, 0, 'g', 5)
+                .arg(r.peakStrouhal, 0, 'f', 4)
+                .arg(r.peakAmplitude, 0, 'g', 4)
+                .arg(r.signalMean, 0, 'g', 4)
+                .arg(r.signalRms, 0, 'g', 4)
+                .arg(r.fftSize)
+                .arg(r.sampleRateHz, 0, 'g', 4));
+    };
+
+    connect(seriesCombo, &QComboBox::currentIndexChanged, this, [recompute](int) { recompute(); });
+    connect(winCombo, &QComboBox::currentIndexChanged, this, [recompute](int) { recompute(); });
+    connect(xAxisCombo, &QComboBox::currentIndexChanged, this, [recompute](int) { recompute(); });
+    connect(dtScaleSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [recompute](double) { recompute(); });
+    connect(trimSpin, &QSpinBox::valueChanged, this, [recompute](int) { recompute(); });
+    connect(refLenSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [recompute](double) { recompute(); });
+    connect(refVelSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [recompute](double) { recompute(); });
+    connect(logChk, &QCheckBox::toggled, this, [recompute](bool) { recompute(); });
+
+    root->addWidget(makeFooterSeparator(this));
+    auto* footRow = new QHBoxLayout();
+    auto* btnCsv = new QPushButton(QStringLiteral("Export Spectrum CSV..."), this);
+    auto* btnPng = new QPushButton(QStringLiteral("Save Spectrum PNG..."), this);
+    connect(btnCsv, &QPushButton::clicked, plot, &PlotWidget::promptExportCsv);
+    connect(btnPng, &QPushButton::clicked, plot, &PlotWidget::promptExportPng);
+    footRow->addWidget(btnCsv);
+    footRow->addWidget(btnPng);
+    footRow->addStretch(1);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
+    styleDialogButtons(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::accept);
+    footRow->addWidget(buttons);
+    root->addLayout(footRow);
+
+    recompute();
+}
+
+// ---------------------------------------------------------------------------
+// CustomFieldFunctionDialog
+// ---------------------------------------------------------------------------
+CustomFieldFunctionDialog::CustomFieldFunctionDialog(const UserFieldFunctionSpec& initial,
+                                                     const QStringList& knownDatasetFields,
+                                                     QWidget* parent)
+    : QDialog(parent)
+    , spec_(initial) {
+    setWindowTitle(QStringLiteral("Custom Field Function"));
+    resize(560, 360);
+
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(12, 10, 12, 10);
+    root->setSpacing(10);
+
+    auto* form = new QFormLayout();
+    form->setSpacing(8);
+    auto* nameEdit = new QLineEdit(spec_.name.isEmpty() ? QStringLiteral("Normalized Speed") : spec_.name, this);
+    nameEdit->setMinimumHeight(26);
+    auto* unitEdit = new QLineEdit(spec_.unit, this);
+    unitEdit->setMinimumHeight(26);
+    unitEdit->setPlaceholderText(QStringLiteral("e.g. -, Pa, m/s, 1/s"));
+    auto* exprEdit = new QPlainTextEdit(spec_.expression.isEmpty() ? QStringLiteral("u_mag / U_ref") : spec_.expression, this);
+    exprEdit->setMaximumHeight(92);
+
+    form->addRow(QStringLiteral("Function Name"), nameEdit);
+    form->addRow(QStringLiteral("Physical Unit"), unitEdit);
+    form->addRow(QStringLiteral("Expression"), exprEdit);
+    root->addLayout(form);
+
+    auto* refGrp = new QGroupBox(QStringLiteral("Available Variables && Functions"), this);
+    auto* refLay = new QVBoxLayout(refGrp);
+    refLay->setContentsMargins(10, 8, 10, 8);
+    auto* refTxt = new QLabel(
+        QStringLiteral("<b>Flow Variables:</b> ux, uy, uz, u_mag, rho, p, cp, p_total, mach, T, x, y, z, "
+                       "vort_x, vort_y, vort_z, vort_mag, q_crit, strain_rate, lambda2, U_ref, rho_ref, cs, q_inf<br>"
+                       "<b>Math Functions:</b> sqrt, abs, sin, cos, tan, exp, log, log10, min(a,b), max(a,b), pow(a,b), clamp(x,lo,hi), pi, e"),
+        refGrp);
+    refTxt->setWordWrap(true);
+    refTxt->setObjectName(QStringLiteral("mutedLabel"));
+    refLay->addWidget(refTxt);
+    root->addWidget(refGrp);
+
+    auto* statusLbl = new QLabel(this);
+    statusLbl->setWordWrap(true);
+    root->addWidget(statusLbl);
+
+    root->addWidget(makeFooterSeparator(this));
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    styleDialogButtons(buttons, QStringLiteral("Save Function"));
+    root->addWidget(buttons);
+    QPushButton* okBtn = buttons->button(QDialogButtonBox::Ok);
+
+    auto validateNow = [nameEdit, exprEdit, statusLbl, okBtn, knownDatasetFields]() {
+        const QString nm = nameEdit->text().trimmed();
+        const QString ex = exprEdit->toPlainText().trimmed();
+        QString err;
+        const bool ok = !nm.isEmpty() && FieldFunctionEngine::validateExpression(ex, err, knownDatasetFields);
+        if (nm.isEmpty()) err = QStringLiteral("Function name cannot be empty.");
+        statusLbl->setText(ok ? QStringLiteral("Expression syntax valid.") : err);
+        statusLbl->setStyleSheet(ok ? QStringLiteral("color: #1b7f4b;") : QStringLiteral("color: #b42318;"));
+        if (okBtn) okBtn->setEnabled(ok);
+    };
+
+    connect(nameEdit, &QLineEdit::textChanged, this, [validateNow](const QString&) { validateNow(); });
+    connect(exprEdit, &QPlainTextEdit::textChanged, this, [validateNow]() { validateNow(); });
+    connect(buttons, &QDialogButtonBox::accepted, this, [this, nameEdit, unitEdit, exprEdit]() {
+        spec_.name = nameEdit->text().trimmed();
+        spec_.unit = unitEdit->text().trimmed();
+        spec_.expression = exprEdit->toPlainText().trimmed();
+        accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    validateNow();
+}
+
+// ---------------------------------------------------------------------------
+// CompareSolutionsDialog (Two-Solution Difference Field A - B)
+// ---------------------------------------------------------------------------
+CompareSolutionsDialog::CompareSolutionsDialog(const QString& currentFieldPath,
+                                               const QString& timeAveragePath,
+                                               QWidget* parent)
+    : QDialog(parent)
+    , pathA_(currentFieldPath)
+    , pathB_(timeAveragePath) {
+    setWindowTitle(QStringLiteral("Compare Two Solutions (Difference Field A - B)"));
+    resize(580, 260);
+
+    auto* root = new QVBoxLayout(this);
+    root->setContentsMargins(12, 10, 12, 10);
+    root->setSpacing(10);
+
+    auto* desc = new QLabel(
+        QStringLiteral("Compute exact flow-field difference (A - B), producing delta_velocity, delta_speed, "
+                       "delta_rho, and delta_pressure. Selecting the time-averaged field as B yields instantaneous "
+                       "turbulent fluctuations u' = u - u_avg."),
+        this);
+    desc->setWordWrap(true);
+    root->addWidget(desc);
+
+    auto* form = new QFormLayout();
+    form->setSpacing(8);
+
+    auto makeBrowseRow = [&](QLineEdit*& editOut, const QString& init) {
+        auto* row = new QWidget(this);
+        auto* lay = new QHBoxLayout(row);
+        lay->setContentsMargins(0, 0, 0, 0);
+        lay->setSpacing(4);
+        editOut = new QLineEdit(init, row);
+        editOut->setMinimumHeight(26);
+        auto* btn = new QPushButton(QStringLiteral("..."), row);
+        btn->setFixedSize(30, 26);
+        lay->addWidget(editOut, 1);
+        lay->addWidget(btn);
+        connect(btn, &QPushButton::clicked, this, [this, editOut]() {
+            const QString p = QFileDialog::getOpenFileName(
+                this,
+                QStringLiteral("Select Flow-Field Solution File"),
+                editOut->text(),
+                QStringLiteral("Flow Fields (*.vtk *.vtkhdf *.vti *.vtu *.vts *.vtr);;All Files (*.*)"));
+            if (!p.isEmpty()) editOut->setText(p);
+        });
+        return row;
+    };
+
+    QLineEdit* editA = nullptr;
+    QLineEdit* editB = nullptr;
+    form->addRow(QStringLiteral("Solution A (Primary)"), makeBrowseRow(editA, pathA_));
+    form->addRow(QStringLiteral("Solution B (Baseline)"), makeBrowseRow(editB, pathB_));
+    root->addLayout(form);
+
+    root->addStretch(1);
+    root->addWidget(makeFooterSeparator(this));
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    styleDialogButtons(buttons, QStringLiteral("Compute Difference"));
+    root->addWidget(buttons);
+
+    connect(buttons, &QDialogButtonBox::accepted, this, [this, editA, editB]() {
+        pathA_ = editA->text().trimmed();
+        pathB_ = editB->text().trimmed();
+        if (pathA_.isEmpty() || pathB_.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("Compare Solutions"),
+                                 QStringLiteral("Please select both Solution A and Solution B files."));
+            return;
+        }
+        accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
 }
 
 } // namespace coollbm::gui

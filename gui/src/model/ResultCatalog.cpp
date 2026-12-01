@@ -10,6 +10,7 @@
 #include <QRegularExpression>
 
 #include <algorithm>
+#include <cstring>
 
 namespace coollbm::gui {
 
@@ -61,44 +62,73 @@ bool ResultCatalog::loadFromDirectory(const QString& resultsDir) {
                         qo["unit"].toString()
                     });
                 }
-                const QString tag = (e.category == QStringLiteral("time_average"))
-                    ? QStringLiteral("Avg")
-                    : (e.category == QStringLiteral("snapshot") ? QStringLiteral("Snap") : QStringLiteral("Step"));
-                e.displayLabel = QStringLiteral("%1 %2 (%3)")
-                    .arg(tag).arg(e.step).arg(e.format.toUpper());
+                if (e.category == QStringLiteral("time_average")) {
+                    e.displayLabel = QStringLiteral("Average (Step %1)").arg(e.step);
+                } else if (e.category == QStringLiteral("snapshot")) {
+                    e.displayLabel = QStringLiteral("Snapshot (Step %1)").arg(e.step);
+                } else {
+                    e.displayLabel = QStringLiteral("Step %1").arg(e.step);
+                }
                 seenPaths.insert(abs.toLower());
                 entries_.push_back(std::move(e));
             }
         }
     }
 
-    // 2. Fallback filesystem discovery for any extra VTK / VTKHDF / VTP / CSV artifacts
+    // 2. Fallback filesystem discovery for any extra solution / probe outputs
     static const QRegularExpression stepRe(QStringLiteral("(\\d{4,})"));
     QDirIterator it(rootDir_, QDir::Files, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         const QString abs = QDir::cleanPath(it.next());
+        if (abs.contains(QStringLiteral("/.live/"), Qt::CaseInsensitive)) continue;
         if (seenPaths.contains(abs.toLower())) continue;
         const QFileInfo fi(abs);
         const QString ext = fi.suffix().toLower();
-        if (ext != "vtk" && ext != "vtkhdf" && ext != "vti" && ext != "vtu" && ext != "vtp" && ext != "vts" && ext != "csv") {
+        if (ext != "vtk" && ext != "vtkhdf" && ext != "vti" && ext != "vtu" && ext != "vtp" && ext != "vts" && ext != "csv" && ext != "clbmchk") {
             continue;
         }
         ResultEntry e;
         e.absolutePath = abs;
         e.format = ext;
         const QString lowerName = fi.fileName().toLower();
-        if (ext == "vtp" || abs.toLower().contains("/particles/")) {
+        bool hasHeaderStep = false;
+        if (ext == "clbmchk") {
+            e.category = QStringLiteral("checkpoint");
+            const CheckpointInfo ci = inspectCheckpoint(abs);
+            if (ci.valid) {
+                e.step = ci.step;
+                e.timeS = ci.timeS;
+                e.dimensions = ci.baseGrid;
+                hasHeaderStep = true;
+            }
+        } else if (ext == "vtp" || abs.toLower().contains("/particles/")) {
             e.category = QStringLiteral("particles");
         } else if (ext == "csv") {
-            e.category = lowerName.contains("diag") ? QStringLiteral("diagnostics_csv") : QStringLiteral("probe_csv");
+            if (lowerName.endsWith(QStringLiteral("_monitors.csv")) || abs.toLower().contains(QStringLiteral("/monitors/"))) {
+                e.category = QStringLiteral("monitors_csv");
+            } else {
+                e.category = lowerName.contains("diag") ? QStringLiteral("diagnostics_csv") : QStringLiteral("probe_csv");
+            }
         } else if (lowerName.contains("_avg")) {
             e.category = QStringLiteral("time_average");
         } else {
             e.category = QStringLiteral("instantaneous");
         }
-        const auto m = stepRe.match(fi.baseName());
-        if (m.hasMatch()) e.step = m.captured(1).toULongLong();
-        e.displayLabel = QStringLiteral("[%1] %2").arg(e.category, fi.fileName());
+        if (!hasHeaderStep) {
+            auto itMatch = stepRe.globalMatch(fi.completeBaseName());
+            QRegularExpressionMatch lastMatch;
+            while (itMatch.hasNext()) {
+                lastMatch = itMatch.next();
+            }
+            if (lastMatch.hasMatch()) e.step = lastMatch.captured(1).toULongLong();
+        }
+        if (e.category == QStringLiteral("time_average") && e.step > 0) {
+            e.displayLabel = QStringLiteral("Average (Step %1)").arg(e.step);
+        } else if (e.step > 0) {
+            e.displayLabel = QStringLiteral("Step %1").arg(e.step);
+        } else {
+            e.displayLabel = fi.completeBaseName();
+        }
         entries_.push_back(std::move(e));
     }
 
@@ -137,6 +167,15 @@ QVector<ResultEntry> ResultCatalog::probeCsvEntries() const {
     return out;
 }
 
+QString ResultCatalog::latestMonitorCsvPath() const {
+    for (auto it = entries_.crbegin(); it != entries_.crend(); ++it) {
+        if (it->category == QStringLiteral("monitors_csv") && it->format == QStringLiteral("csv")) {
+            return it->absolutePath;
+        }
+    }
+    return {};
+}
+
 QString ResultCatalog::latestFieldPath() const {
     const auto fields = fieldEntries();
     if (fields.isEmpty()) return {};
@@ -153,6 +192,60 @@ QString ResultCatalog::latestAveragePath() const {
         if (it->category == "time_average") return it->absolutePath;
     }
     return {};
+}
+
+CheckpointInfo ResultCatalog::inspectCheckpoint(const QString& filePath) {
+    CheckpointInfo info;
+    if (filePath.trimmed().isEmpty()) return info;
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) return info;
+
+    struct RawHeader {
+        char magic[8];
+        std::uint32_t version;
+        std::uint32_t num_levels;
+        std::uint64_t step;
+        double time_s;
+        std::uint32_t base_nx;
+        std::uint32_t base_ny;
+        std::uint32_t base_nz;
+        std::uint32_t mpi_rank;
+        std::uint32_t mpi_size;
+        std::uint32_t reserved;
+        std::uint64_t reserved2;
+    } hdr{};
+
+    if (f.read(reinterpret_cast<char*>(&hdr), static_cast<qint64>(sizeof(hdr))) != static_cast<qint64>(sizeof(hdr))) {
+        return info;
+    }
+    if (std::memcmp(hdr.magic, "CLBMCHK1", 8) != 0 || hdr.version != 1u) {
+        return info;
+    }
+    info.valid = true;
+    info.filePath = QDir::cleanPath(filePath);
+    info.step = hdr.step;
+    info.timeS = hdr.time_s;
+    info.baseGrid = {hdr.base_nx, hdr.base_ny, hdr.base_nz};
+    info.numLevels = hdr.num_levels;
+    return info;
+}
+
+CheckpointInfo ResultCatalog::latestCheckpoint() const {
+    CheckpointInfo best;
+    for (auto it = entries_.crbegin(); it != entries_.crend(); ++it) {
+        if (it->category == QStringLiteral("checkpoint") || it->format == QStringLiteral("clbmchk")) {
+            const CheckpointInfo ci = inspectCheckpoint(it->absolutePath);
+            if (ci.valid && (!best.valid || ci.step >= best.step)) {
+                best = ci;
+            }
+        }
+    }
+    if (!best.valid && !rootDir_.isEmpty()) {
+        const QString direct = QDir(rootDir_).filePath(QStringLiteral("checkpoints/latest.clbmchk"));
+        const CheckpointInfo ci = inspectCheckpoint(direct);
+        if (ci.valid) best = ci;
+    }
+    return best;
 }
 
 } // namespace coollbm::gui

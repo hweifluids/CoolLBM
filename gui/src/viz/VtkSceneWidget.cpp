@@ -1,18 +1,19 @@
 #include "VtkSceneWidget.hpp"
 
 #include "ColorMapCatalog.hpp"
-#include "app/VectorIcons.hpp"
+#include "FieldFunctionEngine.hpp"
 
 #include <QCoreApplication>
+#include <QCursor>
 #include <QDir>
+#include <QEvent>
 #include <QFileInfo>
 #include <QGuiApplication>
-#include <QHBoxLayout>
 #include <QLabel>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QProcess>
 #include <QResizeEvent>
-#include <QToolButton>
 #include <QVBoxLayout>
 #include <QtConcurrent>
 
@@ -21,14 +22,17 @@
 #include <vtkArrowSource.h>
 #include <vtkAxesActor.h>
 #include <vtkBox.h>
+#include <vtkBoxRepresentation.h>
 #include <vtkCamera.h>
 #include <vtkCaptionActor2D.h>
 #include <vtkCellData.h>
+#include <vtkCellPicker.h>
 #include <vtkClipDataSet.h>
 #include <vtkCommand.h>
 #include <vtkCompositeDataIterator.h>
 #include <vtkCompositeDataSet.h>
 #include <vtkContourFilter.h>
+#include <vtkCubeAxesActor.h>
 #include <vtkCubeSource.h>
 #include <vtkCutter.h>
 #include <vtkCylinderSource.h>
@@ -36,6 +40,7 @@
 #include <vtkDataSetMapper.h>
 #include <vtkDataSetReader.h>
 #include <vtkDataSetSurfaceFilter.h>
+#include <vtkFeatureEdges.h>
 #include <vtkFloatArray.h>
 #include <vtkGPUVolumeRayCastMapper.h>
 #include <vtkGlyph3D.h>
@@ -45,6 +50,7 @@
 #include <vtkImplicitPlaneRepresentation.h>
 #include <vtkInteractorStyleTrackballCamera.h>
 #include <vtkLight.h>
+#include <vtkLineRepresentation.h>
 #include <vtkLineSource.h>
 #include <vtkMaskPoints.h>
 #include <vtkNew.h>
@@ -54,6 +60,7 @@
 #include <vtkPlane.h>
 #include <vtkPlaneSource.h>
 #include <vtkPointData.h>
+#include <vtkPoints.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkProbeFilter.h>
 #include <vtkProperty.h>
@@ -66,6 +73,7 @@
 #include <vtkStructuredGrid.h>
 #include <vtkSurfaceLICInterface.h>
 #include <vtkSurfaceLICMapper.h>
+#include <vtkTextActor.h>
 #include <vtkTextProperty.h>
 #include <vtkTransform.h>
 #include <vtkTransformPolyDataFilter.h>
@@ -85,20 +93,28 @@
 #include <vtkOSPRayRendererNode.h>
 #endif
 
+#include <QPointer>
+#include <QSet>
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <mutex>
 #include <vector>
 
 namespace coollbm::gui {
 
 namespace {
 
+std::mutex& globalHdfReaderMutex() {
+    static std::mutex m;
+    return m;
+}
+
 class PlaneInteractionCallback : public vtkCommand {
 public:
     static PlaneInteractionCallback* New() { return new PlaneInteractionCallback; }
 
-    VtkSceneWidget* owner = nullptr;
+    QPointer<VtkSceneWidget> owner;
     QString partId;
 
     void Execute(vtkObject* caller, unsigned long, void*) override {
@@ -113,6 +129,71 @@ public:
         emit owner->derivedPartPlaneEdited(partId, {o[0], o[1], o[2]}, {n[0], n[1], n[2]});
     }
 };
+
+class BoxInteractionCallback : public vtkCommand {
+public:
+    static BoxInteractionCallback* New() { return new BoxInteractionCallback; }
+
+    QPointer<VtkSceneWidget> owner;
+    QString partId;
+    bool isExportRoi = false;
+
+    void Execute(vtkObject* caller, unsigned long, void*) override {
+        auto* widget = vtkBoxWidget2::SafeDownCast(caller);
+        if (!widget || !owner) return;
+        auto* rep = vtkBoxRepresentation::SafeDownCast(widget->GetRepresentation());
+        if (!rep) return;
+        vtkNew<vtkPolyData> pd;
+        rep->GetPolyData(pd);
+        double b[6] = {0.0, 1.0, 0.0, 1.0, 0.0, 1.0};
+        pd->GetBounds(b);
+        if (isExportRoi) {
+            emit owner->exportBoxEdited(b[0], b[1], b[2], b[3], b[4], b[5]);
+        } else {
+            emit owner->derivedPartBoxEdited(partId, {b[0], b[2], b[4]}, {b[1], b[3], b[5]});
+        }
+    }
+};
+
+class LineInteractionCallback : public vtkCommand {
+public:
+    static LineInteractionCallback* New() { return new LineInteractionCallback; }
+
+    QPointer<VtkSceneWidget> owner;
+    QString partId;
+
+    void Execute(vtkObject* caller, unsigned long, void*) override {
+        auto* widget = vtkLineWidget2::SafeDownCast(caller);
+        if (!widget || !owner) return;
+        auto* rep = vtkLineRepresentation::SafeDownCast(widget->GetRepresentation());
+        if (!rep) return;
+        double p1[3] = {0.0, 0.0, 0.0};
+        double p2[3] = {1.0, 0.0, 0.0};
+        rep->GetPoint1WorldPosition(p1);
+        rep->GetPoint2WorldPosition(p2);
+        emit owner->derivedPartLineEdited(partId, {p1[0], p1[1], p1[2]}, {p2[0], p2[1], p2[2]});
+    }
+};
+
+class CameraSyncCallback : public vtkCommand {
+public:
+    static CameraSyncCallback* New() { return new CameraSyncCallback; }
+
+    QPointer<VtkSceneWidget> owner;
+
+    void Execute(vtkObject*, unsigned long, void*) override {
+        if (!owner) return;
+        emit owner->cameraModified(owner->captureCameraPreset(QStringLiteral("Synced")));
+    }
+};
+
+void applyEulerZyxTransform(vtkTransform* tr, const std::array<double, 3>& rotateDeg) {
+    if (!tr) return;
+    // Matches solver make_euler_zyx(deg): R = Rz(yaw) * Ry(pitch) * Rx(roll)
+    if (std::fabs(rotateDeg[2]) > 1.0e-9) tr->RotateZ(rotateDeg[2]);
+    if (std::fabs(rotateDeg[1]) > 1.0e-9) tr->RotateY(rotateDeg[1]);
+    if (std::fabs(rotateDeg[0]) > 1.0e-9) tr->RotateX(rotateDeg[0]);
+}
 
 std::array<double, 3> boundaryFaceColor(coollbm::generic::BoundaryType type) {
     switch (type) {
@@ -136,16 +217,7 @@ int boundaryIndexFromRef(const QString& ref) {
     return -1;
 }
 
-bool isDerivedFieldRequest(const QString& fieldName) {
-    const QString low = fieldName.trimmed().toLower();
-    return low == QStringLiteral("vorticity") ||
-           low == QStringLiteral("q-criterion") ||
-           low == QStringLiteral("qcriterion") ||
-           low == QStringLiteral("q_criterion") ||
-           low == QStringLiteral("divergence");
-}
-
-vtkDataArray* findArray(vtkDataSet* ds, const QString& preferredName, bool& isCellOut) {
+vtkDataArray* findArray(vtkDataSet* ds, const QString& preferredName, bool& isCellOut, bool allowFallback = true) {
     if (!ds) return nullptr;
     const QByteArray pref = preferredName.toUtf8();
     if (!pref.isEmpty()) {
@@ -183,6 +255,7 @@ vtkDataArray* findArray(vtkDataSet* ds, const QString& preferredName, bool& isCe
         isCellOut = true;
         return a;
     }
+    if (!allowFallback) return nullptr;
     if (ds->GetPointData()->GetNumberOfArrays() > 0) {
         isCellOut = false;
         return ds->GetPointData()->GetArray(0);
@@ -368,12 +441,20 @@ void applySurfaceRepresentation(vtkActor* actor,
     }
 }
 
+struct DisplayerLegendCollector {
+    bool registered = false;
+    QString defaultTitle;
+    QString defaultComponent;
+    int arrayComponents = 1;
+    double range[2] = {0.0, 1.0};
+    QVector<vtkSmartPointer<vtkDiscretizableColorTransferFunction>> luts;
+};
+
 void configureDisplayerColoring(vtkMapper* mapper,
                                 vtkDataArray* arr,
                                 bool isCellData,
                                 const DisplayerSpec& d,
-                                vtkSmartPointer<vtkDiscretizableColorTransferFunction>& activeLutOut,
-                                QString& activeBarTitleOut) {
+                                DisplayerLegendCollector& legendOut) {
     if (!mapper) return;
     if (d.solidColorMode || !arr) {
         mapper->ScalarVisibilityOff();
@@ -384,10 +465,19 @@ void configureDisplayerColoring(vtkMapper* mapper,
     if (d.autoRange) {
         computeArrayRange(arr, d.component, r);
     }
-    auto lut = ColorMapCatalog::instance().buildLut(d.colorMap, r[0], r[1], d.invertColorMap);
+    const bool effectiveInverted = d.invertColorMap ^ d.legend.reverseLegend;
+    auto lut = ColorMapCatalog::instance().buildLut(
+        d.colorMap,
+        r[0],
+        r[1],
+        effectiveInverted,
+        d.legend.nanColor,
+        d.legend.addRangeAnnotations,
+        d.legend.belowRangeColor,
+        d.legend.aboveRangeColor);
     if (d.bandedContour) {
         lut->SetDiscretize(1);
-        lut->SetNumberOfValues(qBound(2, d.contourLevels, 64));
+        lut->SetNumberOfValues(qBound(2, d.contourLevels, 128));
         lut->Build();
     } else {
         lut->SetDiscretize(0);
@@ -408,17 +498,22 @@ void configureDisplayerColoring(vtkMapper* mapper,
     mapper->SetLookupTable(lut);
     mapper->UseLookupTableScalarRangeOn();
 
-    if (d.showColorBar && !activeLutOut) {
-        activeLutOut = lut;
-        QString compSuffix;
+    legendOut.luts.append(lut);
+    if (!legendOut.registered) {
+        legendOut.registered = true;
+        legendOut.defaultTitle = QString::fromUtf8(arr->GetName());
+        legendOut.arrayComponents = arr->GetNumberOfComponents();
+        legendOut.range[0] = r[0];
+        legendOut.range[1] = r[1];
         if (arr->GetNumberOfComponents() > 1) {
-            if (d.component < 0) compSuffix = QStringLiteral(" (Mag)");
-            else if (d.component == 0) compSuffix = QStringLiteral(" [X]");
-            else if (d.component == 1) compSuffix = QStringLiteral(" [Y]");
-            else if (d.component == 2) compSuffix = QStringLiteral(" [Z]");
-            else compSuffix = QStringLiteral(" [%1]").arg(d.component);
+            if (d.component < 0) legendOut.defaultComponent = QStringLiteral("Magnitude");
+            else if (d.component == 0) legendOut.defaultComponent = QStringLiteral("X");
+            else if (d.component == 1) legendOut.defaultComponent = QStringLiteral("Y");
+            else if (d.component == 2) legendOut.defaultComponent = QStringLiteral("Z");
+            else legendOut.defaultComponent = QString::number(d.component);
+        } else {
+            legendOut.defaultComponent.clear();
         }
-        activeBarTitleOut = QString::fromUtf8(arr->GetName()) + compSuffix;
     }
 }
 
@@ -447,108 +542,86 @@ VtkSceneWidget::VtkSceneWidget(QWidget* parent)
     }
     renderWindow_->AddRenderer(renderer_);
 
-    scalarBar_ = vtkSmartPointer<vtkScalarBarActor>::New();
-    scalarBar_->SetNumberOfLabels(5);
-    scalarBar_->SetWidth(0.062);
-    scalarBar_->SetHeight(0.36);
-    scalarBar_->SetPosition(0.916, 0.31);
-    scalarBar_->SetBarRatio(0.24);
-    scalarBar_->SetTitleRatio(0.11);
-    scalarBar_->SetVerticalTitleSeparation(8);
-    scalarBar_->SetLabelFormat("%.3g");
-    scalarBar_->UnconstrainedFontSizeOn();
-    scalarBar_->DrawFrameOff();
-    scalarBar_->UseOpacityOff();
-    scalarBar_->VisibilityOff();
-    scalarBar_->GetTitleTextProperty()->SetFontFamilyToArial();
-    scalarBar_->GetTitleTextProperty()->SetFontSize(12);
-    scalarBar_->GetTitleTextProperty()->BoldOn();
-    scalarBar_->GetTitleTextProperty()->ItalicOff();
-    scalarBar_->GetTitleTextProperty()->ShadowOff();
-    scalarBar_->GetLabelTextProperty()->SetFontFamilyToArial();
-    scalarBar_->GetLabelTextProperty()->SetFontSize(11);
-    scalarBar_->GetLabelTextProperty()->ItalicOff();
-    scalarBar_->GetLabelTextProperty()->ShadowOff();
-    renderer_->AddActor2D(scalarBar_);
-
     if (!isOffscreenPlatform_) {
         vtkWidget_ = new QVTKOpenGLNativeWidget(this);
         vtkWidget_->setRenderWindow(renderWindow_);
         vtkWidget_->setContextMenuPolicy(Qt::CustomContextMenu);
+        vtkWidget_->installEventFilter(this);
         connect(vtkWidget_, &QWidget::customContextMenuRequested, this, [this](const QPoint& pt) {
-            showViewportContextMenu(vtkWidget_->mapToGlobal(pt));
+            showViewportContextMenu(pt, vtkWidget_->mapToGlobal(pt));
         });
         layout->addWidget(vtkWidget_, 1);
 
         if (auto* interactor = renderWindow_->GetInteractor()) {
             vtkNew<vtkInteractorStyleTrackballCamera> style;
             interactor->SetInteractorStyle(style);
+            vtkNew<CameraSyncCallback> camCb;
+            camCb->owner = this;
+            cameraObserverTag_ = interactor->AddObserver(vtkCommand::EndInteractionEvent, camCb);
 
             auto axes = vtkSmartPointer<vtkAxesActor>::New();
             axes->SetShaftTypeToCylinder();
-            axes->SetCylinderRadius(0.022);
-            axes->SetConeRadius(0.12);
-            axes->SetTotalLength(1.0, 1.0, 1.0);
-            for (auto* cap : {axes->GetXAxisCaptionActor2D(),
-                              axes->GetYAxisCaptionActor2D(),
-                              axes->GetZAxisCaptionActor2D()}) {
-                if (cap && cap->GetCaptionTextProperty()) {
-                    cap->GetCaptionTextProperty()->SetFontFamilyToArial();
-                    cap->GetCaptionTextProperty()->BoldOn();
-                    cap->GetCaptionTextProperty()->ItalicOff();
-                    cap->GetCaptionTextProperty()->ShadowOff();
-                    cap->GetCaptionTextProperty()->SetColor(0.14, 0.18, 0.22);
+            axes->SetTotalLength(0.74, 0.74, 0.74);
+            axes->SetNormalizedShaftLength(0.73, 0.73, 0.73);
+            axes->SetNormalizedTipLength(0.27, 0.27, 0.27);
+            axes->SetNormalizedLabelPosition(1.28, 1.28, 1.28);
+            axes->SetCylinderRadius(0.032);
+            axes->SetConeRadius(0.15);
+            auto configureAxisCaption = [](vtkCaptionActor2D* cap, const char* label) {
+                if (!cap) return;
+                cap->SetCaption(label);
+                cap->BorderOff();
+                cap->LeaderOff();
+                cap->ThreeDimensionalLeaderOff();
+                if (auto* ta = cap->GetTextActor()) {
+                    ta->SetTextScaleModeToNone();
                 }
-            }
+                if (auto* tp = cap->GetCaptionTextProperty()) {
+                    tp->SetFontFamilyToArial();
+                    tp->SetFontSize(14);
+                    tp->BoldOff();
+                    tp->ItalicOff();
+                    tp->ShadowOff();
+                    tp->SetColor(0.12, 0.14, 0.16);
+                }
+            };
+            configureAxisCaption(axes->GetXAxisCaptionActor2D(), "X");
+            configureAxisCaption(axes->GetYAxisCaptionActor2D(), "Y");
+            configureAxisCaption(axes->GetZAxisCaptionActor2D(), "Z");
             axesActorProp_ = axes;
             axesWidget_ = vtkSmartPointer<vtkOrientationMarkerWidget>::New();
             axesWidget_->SetOrientationMarker(axes);
             axesWidget_->SetInteractor(interactor);
-            axesWidget_->SetViewport(0.0, 0.0, 0.12, 0.17);
+            axesWidget_->SetViewport(0.014, 0.014, 0.165, 0.195);
             axesWidget_->EnabledOn();
             axesWidget_->InteractiveOff();
         }
     } else {
-        auto* placeholder = new QLabel(QStringLiteral("CoolLBM 3D Scene (Offscreen Mode)"), this);
+        auto* placeholder = new QLabel(QStringLiteral("3D Scene Viewport"), this);
         placeholder->setObjectName(QStringLiteral("mutedLabel"));
         placeholder->setAlignment(Qt::AlignCenter);
         layout->addWidget(placeholder, 1);
     }
 
-    // Subtle floating top-right viewport micro-controls (4 crisp 22x22 hairline buttons).
-    microBar_ = new QWidget(this);
-    microBar_->setAttribute(Qt::WA_StyledBackground, false);
-    auto* mLay = new QHBoxLayout(microBar_);
-    mLay->setContentsMargins(0, 0, 0, 0);
-    mLay->setSpacing(3);
-    auto makeMicroBtn = [&](const QString& tip, bool checkable) {
-        auto* b = new QToolButton(microBar_);
-        b->setObjectName(QStringLiteral("viewport_micro_btn"));
-        b->setFixedSize(22, 22);
-        b->setIconSize(QSize(13, 13));
-        b->setToolTip(tip);
-        b->setCheckable(checkable);
-        b->setCursor(Qt::PointingHandCursor);
-        mLay->addWidget(b);
-        return b;
-    };
-    btnFit_ = makeMicroBtn(QStringLiteral("Reset View to Fit (R)"), false);
-    btnIso_ = makeMicroBtn(QStringLiteral("Isometric Orientation"), false);
-    btnOrtho_ = makeMicroBtn(QStringLiteral("Toggle Parallel / Perspective Projection"), true);
-    btnAxes_ = makeMicroBtn(QStringLiteral("Toggle Orientation Axes"), true);
-    btnAxes_->setChecked(true);
-    microBar_->adjustSize();
-    refreshMicroBarIcons();
-    positionMicroBar();
-
-    connect(btnFit_, &QToolButton::clicked, this, &VtkSceneWidget::resetCamera);
-    connect(btnIso_, &QToolButton::clicked, this, [this]() { setStandardView(QStringLiteral("Iso")); });
-    connect(btnOrtho_, &QToolButton::toggled, this, &VtkSceneWidget::setParallelProjection);
-    connect(btnAxes_, &QToolButton::toggled, this, [this](bool on) {
-        lastVisual_.showOrientationAxes = on;
-        if (axesWidget_) axesWidget_->SetEnabled(on ? 1 : 0);
-        safeRender();
-    });
+    // 3D Domain Coordinate System Axes (optional; single closest triad avoids duplicate axes)
+    cubeAxesActor_ = vtkSmartPointer<vtkCubeAxesActor>::New();
+    cubeAxesActor_->SetCamera(renderer_->GetActiveCamera());
+    cubeAxesActor_->SetFlyModeToClosestTriad();
+    cubeAxesActor_->SetTickLocationToOutside();
+    cubeAxesActor_->DrawXGridlinesOff();
+    cubeAxesActor_->DrawYGridlinesOff();
+    cubeAxesActor_->DrawZGridlinesOff();
+    cubeAxesActor_->XAxisMinorTickVisibilityOff();
+    cubeAxesActor_->YAxisMinorTickVisibilityOff();
+    cubeAxesActor_->ZAxisMinorTickVisibilityOff();
+    cubeAxesActor_->SetLabelScaling(false, 0, 0, 0);
+    cubeAxesActor_->SetScreenSize(11.0);
+    cubeAxesActor_->SetXLabelFormat("%.3g");
+    cubeAxesActor_->SetYLabelFormat("%.3g");
+    cubeAxesActor_->SetZLabelFormat("%.3g");
+    cubeAxesActor_->UseBoundsOff();
+    cubeAxesActor_->SetVisibility(0);
+    renderer_->AddActor(cubeAxesActor_);
 
     connect(fieldWatcher_, &QFutureWatcher<AsyncLoadResult>::finished, this, [this]() {
         const AsyncLoadResult res = fieldWatcher_->result();
@@ -563,6 +636,8 @@ VtkSceneWidget::VtkSceneWidget(QWidget* parent)
         CachedDataset cd;
         cd.dataset = res.dataset;
         cd.estimatedBytes = static_cast<qint64>(res.dataset->GetActualMemorySize()) * 1024LL;
+        cd.mtimeMs = res.mtimeMs;
+        cd.fileSize = res.fileSize;
         datasetCache_.insert(res.filePath, cd);
         cacheLru_.removeAll(res.filePath);
         cacheLru_.append(res.filePath);
@@ -578,9 +653,8 @@ VtkSceneWidget::VtkSceneWidget(QWidget* parent)
         activeParticles_ = res.dataset;
         activeParticlePath_ = res.filePath;
         emit particlesLoaded(res.filePath);
-        emit statusBannerText(QStringLiteral("Loaded %1 particles from %2")
-                                  .arg(static_cast<qulonglong>(activeParticles_->GetNumberOfPoints()))
-                                  .arg(QFileInfo(res.filePath).fileName()));
+        emit statusBannerText(QStringLiteral("Loaded %1 particles")
+                                  .arg(static_cast<qulonglong>(activeParticles_->GetNumberOfPoints())));
     });
 }
 
@@ -589,45 +663,67 @@ VtkSceneWidget::~VtkSceneWidget() {
     particleGen_.fetch_add(1);
     if (fieldWatcher_->isRunning()) fieldWatcher_->waitForFinished();
     if (particleWatcher_->isRunning()) particleWatcher_->waitForFinished();
+    if (renderWindow_ && renderWindow_->GetInteractor() && cameraObserverTag_ != 0) {
+        renderWindow_->GetInteractor()->RemoveObserver(cameraObserverTag_);
+        cameraObserverTag_ = 0;
+    }
+    if (exportBoxWidget_) {
+        exportBoxWidget_->RemoveAllObservers();
+        exportBoxWidget_->Off();
+        exportBoxWidget_ = nullptr;
+    }
+    clearScalarBars();
     clearInteractivePlaneWidgets();
 }
 
 void VtkSceneWidget::applyTheme(ThemeMode mode) {
     themeMode_ = mode;
-    refreshMicroBarIcons();
     updateScalarBarContrast(lastVisual_);
     safeRender();
 }
 
 void VtkSceneWidget::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
-    positionMicroBar();
+    resyncScalarBarsForViewport();
 }
 
-void VtkSceneWidget::positionMicroBar() {
-    if (!microBar_) return;
-    microBar_->adjustSize();
-    microBar_->move(qMax(6, width() - microBar_->width() - 8), 8);
-    microBar_->raise();
-}
-
-void VtkSceneWidget::refreshMicroBarIcons() {
-    const ThemeSpec s = ThemeManager::spec(themeMode_);
-    if (btnFit_) btnFit_->setIcon(VectorIcons::icon(GlyphId::Scene, s.buttonText, s.highlight, 13));
-    if (btnIso_) btnIso_->setIcon(VectorIcons::icon(GlyphId::Geometry, s.buttonText, s.highlight, 13));
-    if (btnOrtho_) btnOrtho_->setIcon(VectorIcons::icon(GlyphId::Mesh, s.buttonText, s.highlight, 13));
-    if (btnAxes_) btnAxes_->setIcon(VectorIcons::icon(GlyphId::CameraAxis, s.buttonText, s.highlight, 13));
+bool VtkSceneWidget::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == vtkWidget_ && event != nullptr) {
+        if (event->type() == QEvent::Resize || event->type() == QEvent::Show) {
+            resyncScalarBarsForViewport();
+        } else if (event->type() == QEvent::MouseButtonPress && pointProbeMode_) {
+            auto* mouseEvent = static_cast<QMouseEvent*>(event);
+            if (mouseEvent->button() == Qt::LeftButton) {
+                probeAtViewportPos(mouseEvent->position());
+                return true;
+            }
+        } else if (event->type() == QEvent::MouseButtonDblClick) {
+            auto* mouseEvent = static_cast<QMouseEvent*>(event);
+            if (mouseEvent->button() == Qt::LeftButton && vtkWidget_ != nullptr) {
+                const QSize sz = vtkWidget_->size();
+                const double nx = sz.width() > 0 ? mouseEvent->position().x() / static_cast<double>(sz.width()) : 0.0;
+                const double ny = sz.height() > 0 ? 1.0 - mouseEvent->position().y() / static_cast<double>(sz.height()) : 0.0;
+                for (int i = scalarBarOrder_.size() - 1; i >= 0; --i) {
+                    const QString& did = scalarBarOrder_.at(i);
+                    auto it = scalarBars_.find(did);
+                    if (it != scalarBars_.end() && it.value() && it.value()->containsNormalizedPoint(nx, ny)) {
+                        if (editDisplayerLegend(did)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void VtkSceneWidget::setParallelProjection(bool parallel) {
     if (auto* cam = renderer_->GetActiveCamera()) {
         cam->SetParallelProjection(parallel ? 1 : 0);
         renderer_->ResetCameraClippingRange();
-        if (btnOrtho_ && btnOrtho_->isChecked() != parallel) {
-            QSignalBlocker b(btnOrtho_);
-            btnOrtho_->setChecked(parallel);
-        }
         safeRender();
+        emit parallelProjectionChanged(parallel);
     }
 }
 
@@ -638,8 +734,68 @@ bool VtkSceneWidget::isParallelProjection() const {
     return false;
 }
 
-void VtkSceneWidget::showViewportContextMenu(const QPoint& globalPos) {
+void VtkSceneWidget::setOrientationAxesVisible(bool visible) {
+    lastVisual_.showOrientationAxes = visible;
+    if (axesWidget_) axesWidget_->SetEnabled(visible ? 1 : 0);
+    safeRender();
+    emit sceneDisplayOptionsChanged(sceneId_, lastVisual_.showOrientationAxes, lastVisual_.showCoordinateGrid);
+}
+
+void VtkSceneWidget::setCoordinateGridVisible(bool visible) {
+    lastVisual_.showCoordinateGrid = visible;
+    if (cubeAxesActor_) cubeAxesActor_->SetVisibility(visible ? 1 : 0);
+    safeRender();
+    emit sceneDisplayOptionsChanged(sceneId_, lastVisual_.showOrientationAxes, lastVisual_.showCoordinateGrid);
+}
+
+void VtkSceneWidget::showViewportContextMenu(const QPoint& localPos, const QPoint& globalPos) {
     QMenu menu(this);
+    QString hdrLabel = sceneName_.isEmpty() ? QStringLiteral("Scene") : sceneName_;
+    hdrLabel.replace(QLatin1Char('&'), QStringLiteral("&&"));
+    if (auto* headerAct = menu.addAction(hdrLabel)) {
+        QFont bf = menu.font();
+        bf.setBold(true);
+        headerAct->setFont(bf);
+        headerAct->setEnabled(false);
+    }
+    menu.addSeparator();
+
+    // If right-clicked directly over a colorbar (or if colorbars are present), expose Legend Properties.
+    QString hitDisplayerId;
+    if (vtkWidget_ != nullptr && vtkWidget_->width() > 0 && vtkWidget_->height() > 0) {
+        const double nx = static_cast<double>(localPos.x()) / static_cast<double>(vtkWidget_->width());
+        const double ny = 1.0 - static_cast<double>(localPos.y()) / static_cast<double>(vtkWidget_->height());
+        for (int i = scalarBarOrder_.size() - 1; i >= 0; --i) {
+            const QString& did = scalarBarOrder_.at(i);
+            auto it = scalarBars_.find(did);
+            if (it != scalarBars_.end() && it.value() && it.value()->containsNormalizedPoint(nx, ny)) {
+                hitDisplayerId = did;
+                break;
+            }
+        }
+    }
+    if (!hitDisplayerId.isEmpty()) {
+        menu.addAction(QStringLiteral("Edit Color Legend..."), this, [this, hitDisplayerId]() {
+            editDisplayerLegend(hitDisplayerId);
+        });
+        menu.addSeparator();
+    } else if (scalarBarOrder_.size() == 1) {
+        const QString onlyId = scalarBarOrder_.first();
+        menu.addAction(QStringLiteral("Edit Color Legend..."), this, [this, onlyId]() {
+            editDisplayerLegend(onlyId);
+        });
+        menu.addSeparator();
+    } else if (scalarBarOrder_.size() > 1) {
+        auto* legendSub = menu.addMenu(QStringLiteral("Edit Color Legend"));
+        for (const QString& did : std::as_const(scalarBarOrder_)) {
+            auto it = scalarBars_.find(did);
+            if (it == scalarBars_.end() || !it.value()) continue;
+            const QString label = it.value()->displayerName.isEmpty() ? did : it.value()->displayerName;
+            legendSub->addAction(label, this, [this, did]() { editDisplayerLegend(did); });
+        }
+        menu.addSeparator();
+    }
+
     menu.addAction(QStringLiteral("Reset View"), this, &VtkSceneWidget::resetCamera);
     auto* actPar = menu.addAction(QStringLiteral("Parallel Projection"));
     actPar->setCheckable(true);
@@ -651,15 +807,37 @@ void VtkSceneWidget::showViewportContextMenu(const QPoint& globalPos) {
                              QStringLiteral("+Y"), QStringLiteral("-Y"), QStringLiteral("+Z"), QStringLiteral("-Z")}) {
         viewSub->addAction(v, this, [this, v]() { setStandardView(v); });
     }
+    menu.addSeparator();
     auto* actAxes = menu.addAction(QStringLiteral("Orientation Axes"));
     actAxes->setCheckable(true);
     actAxes->setChecked(lastVisual_.showOrientationAxes);
-    connect(actAxes, &QAction::toggled, this, [this](bool on) {
-        if (btnAxes_) btnAxes_->setChecked(on);
-    });
+    connect(actAxes, &QAction::toggled, this, &VtkSceneWidget::setOrientationAxesVisible);
+
+    auto* actGrid = menu.addAction(QStringLiteral("Coordinate Axes"));
+    actGrid->setCheckable(true);
+    actGrid->setChecked(lastVisual_.showCoordinateGrid);
+    connect(actGrid, &QAction::toggled, this, &VtkSceneWidget::setCoordinateGridVisible);
 
     menu.addSeparator();
-    menu.addAction(QStringLiteral("Save Hardcopy (PNG)..."), this, &VtkSceneWidget::screenshotRequested);
+    auto* actProbe = menu.addAction(QStringLiteral("Point Query Probe Mode"));
+    actProbe->setCheckable(true);
+    actProbe->setChecked(pointProbeMode_);
+    connect(actProbe, &QAction::toggled, this, &VtkSceneWidget::setPointProbeMode);
+    if (hasLastProbedPoint_) {
+        const auto pt = lastProbedPoint_;
+        menu.addAction(QStringLiteral("Create Solver Point Probe Here (%1, %2, %3)")
+                           .arg(pt[0], 0, 'g', 4)
+                           .arg(pt[1], 0, 'g', 4)
+                           .arg(pt[2], 0, 'g', 4),
+                       this, [this, pt]() {
+                           emit createSolverProbeRequested(pt[0], pt[1], pt[2]);
+                       });
+        menu.addAction(QStringLiteral("Clear Point Probe Marker"), this, &VtkSceneWidget::clearPointProbeMarker);
+    }
+
+    menu.addSeparator();
+    menu.addAction(QStringLiteral("Save Image (PNG)..."), this, &VtkSceneWidget::screenshotRequested);
+    menu.addAction(QStringLiteral("Export Flow Field..."), this, &VtkSceneWidget::exportFlowFieldRequested);
     if (!sceneId_.isEmpty()) {
         menu.addAction(QStringLiteral("Scene Attributes..."), this, [this]() {
             emit editAttributesRequested(sceneId_);
@@ -668,16 +846,22 @@ void VtkSceneWidget::showViewportContextMenu(const QPoint& globalPos) {
     menu.exec(globalPos);
 }
 
+void VtkSceneWidget::updateCoordinateGridActor(const double bounds[6], const QString& lengthUnit) {
+    if (!cubeAxesActor_) return;
+    cubeAxesActor_->SetBounds(bounds);
+    const QString unitSuffix = lengthUnit.isEmpty() ? QString() : QStringLiteral(" [%1]").arg(lengthUnit);
+    cubeAxesActor_->SetXTitle((QStringLiteral("X") + unitSuffix).toUtf8().constData());
+    cubeAxesActor_->SetYTitle((QStringLiteral("Y") + unitSuffix).toUtf8().constData());
+    cubeAxesActor_->SetZTitle((QStringLiteral("Z") + unitSuffix).toUtf8().constData());
+    cubeAxesActor_->SetVisibility(lastVisual_.showCoordinateGrid ? 1 : 0);
+}
+
 void VtkSceneWidget::updateScalarBarContrast(const SceneVisualSettings& visual) {
     const double luma = 0.2126 * visual.backgroundBottom.redF() +
                         0.7152 * visual.backgroundBottom.greenF() +
                         0.0722 * visual.backgroundBottom.blueF();
     const bool darkBg = (luma < 0.50);
     const double c = darkBg ? 0.93 : 0.14;
-    if (scalarBar_) {
-        scalarBar_->GetTitleTextProperty()->SetColor(c, c, c);
-        scalarBar_->GetLabelTextProperty()->SetColor(c, c, c);
-    }
     if (auto* axes = vtkAxesActor::SafeDownCast(axesActorProp_)) {
         for (auto* cap : {axes->GetXAxisCaptionActor2D(),
                           axes->GetYAxisCaptionActor2D(),
@@ -686,6 +870,32 @@ void VtkSceneWidget::updateScalarBarContrast(const SceneVisualSettings& visual) 
                 cap->GetCaptionTextProperty()->SetColor(c, c, c);
             }
         }
+    }
+    if (cubeAxesActor_) {
+        const double axisInk = darkBg ? 0.78 : 0.24;
+        const double lineInk = darkBg ? 0.62 : 0.36;
+        for (int axis = 0; axis < 3; ++axis) {
+            if (auto* tp = cubeAxesActor_->GetTitleTextProperty(axis)) {
+                tp->SetFontFamilyToArial();
+                tp->BoldOff();
+                tp->ItalicOff();
+                tp->ShadowOff();
+                tp->SetColor(axisInk, axisInk, axisInk);
+            }
+            if (auto* lp = cubeAxesActor_->GetLabelTextProperty(axis)) {
+                lp->SetFontFamilyToArial();
+                lp->BoldOff();
+                lp->ItalicOff();
+                lp->ShadowOff();
+                lp->SetColor(axisInk, axisInk, axisInk);
+            }
+        }
+        cubeAxesActor_->GetXAxesLinesProperty()->SetColor(lineInk, lineInk, lineInk);
+        cubeAxesActor_->GetYAxesLinesProperty()->SetColor(lineInk, lineInk, lineInk);
+        cubeAxesActor_->GetZAxesLinesProperty()->SetColor(lineInk, lineInk, lineInk);
+        cubeAxesActor_->GetXAxesLinesProperty()->SetLineWidth(1.0f);
+        cubeAxesActor_->GetYAxesLinesProperty()->SetLineWidth(1.0f);
+        cubeAxesActor_->GetZAxesLinesProperty()->SetLineWidth(1.0f);
     }
 }
 
@@ -718,64 +928,173 @@ void VtkSceneWidget::clearSceneProps() {
     sceneProps_.clear();
 }
 
+void VtkSceneWidget::clearScalarBars() {
+    for (auto it = scalarBars_.begin(); it != scalarBars_.end(); ++it) {
+        if (it.value()) {
+            it.value()->detachFromRenderer(renderer_);
+        }
+    }
+    scalarBars_.clear();
+    scalarBarOrder_.clear();
+}
+
+QSize VtkSceneWidget::currentViewportPixelSize() const {
+    if (renderWindow_ != nullptr) {
+        const int* sz = renderWindow_->GetSize();
+        if (sz != nullptr && sz[0] > 1 && sz[1] > 1) {
+            return QSize(sz[0], sz[1]);
+        }
+    }
+    if (vtkWidget_ != nullptr && vtkWidget_->width() > 0 && vtkWidget_->height() > 0) {
+        const qreal dpr = vtkWidget_->devicePixelRatioF();
+        return QSize(std::max(1, static_cast<int>(std::round(vtkWidget_->width() * dpr))),
+                     std::max(1, static_cast<int>(std::round(vtkWidget_->height() * dpr))));
+    }
+    return QSize(800, 600);
+}
+
+void VtkSceneWidget::resyncScalarBarsForViewport() {
+    if (scalarBars_.isEmpty() || !renderer_) {
+        return;
+    }
+    const QSize sz = currentViewportPixelSize();
+    for (const QString& did : std::as_const(scalarBarOrder_)) {
+        auto it = scalarBars_.find(did);
+        if (it != scalarBars_.end() && it.value()) {
+            it.value()->applyOptions(renderer_, sz.width(), sz.height(), it.value()->options);
+        }
+    }
+    safeRender();
+}
+
+bool VtkSceneWidget::editDisplayerLegend(const QString& displayerId) {
+    auto it = scalarBars_.find(displayerId);
+    if (it == scalarBars_.end() || !it.value() || it.value()->scalarBar == nullptr) {
+        return false;
+    }
+    ScalarBarOverlayBundle* bundle = it.value().get();
+    LegendOptions accepted;
+    const bool ok = showLegendPropertiesDialog(
+        this,
+        bundle->options,
+        bundle->defaultTitle,
+        bundle->scalarBar->GetLookupTable(),
+        [this, displayerId](const LegendOptions& previewOpts, double outAppliedPos[2]) {
+            auto liveIt = scalarBars_.find(displayerId);
+            if (liveIt == scalarBars_.end() || !liveIt.value()) return;
+            const QSize sz = currentViewportPixelSize();
+            liveIt.value()->applyOptions(renderer_, sz.width(), sz.height(), previewOpts);
+            liveIt.value()->readAppliedPosition(outAppliedPos);
+            safeRender();
+        },
+        &accepted);
+    if (ok) {
+        emit displayerLegendChanged(sceneId_, displayerId, accepted);
+    }
+    return true;
+}
+
+void VtkSceneWidget::updateDisplayerLegendSilently(const QString& displayerId, const LegendOptions& options) {
+    auto it = scalarBars_.find(displayerId);
+    if (it == scalarBars_.end() || !it.value()) {
+        return;
+    }
+    const QSize sz = currentViewportPixelSize();
+    it.value()->applyOptions(renderer_, sz.width(), sz.height(), options);
+    safeRender();
+}
+
+bool VtkSceneWidget::computeDisplayerPercentileRange(const DisplayerSpec& displayer,
+                                                     double lowPercentile,
+                                                     double highPercentile,
+                                                     double& outMin,
+                                                     double& outMax) {
+    vtkSmartPointer<vtkDataSet> ds;
+    if (displayer.kind == DisplayerKind::Particle) {
+        ds = activeParticles_ ? activeParticles_ : activeDataset_;
+    } else {
+        ds = workingDatasetForField(displayer.fieldFunction);
+    }
+    if (!ds) {
+        return false;
+    }
+    bool isCell = false;
+    vtkDataArray* arr = (displayer.kind == DisplayerKind::Vector || displayer.kind == DisplayerKind::SurfaceLic)
+        ? findVectorArray(ds, displayer.fieldFunction, isCell)
+        : findArray(ds, displayer.fieldFunction, isCell);
+    if (!arr) {
+        return false;
+    }
+    double lo = 0.0;
+    double hi = 1.0;
+    if (!scalarArrayPercentile(arr, displayer.component, lowPercentile, &lo, nullptr) ||
+        !scalarArrayPercentile(arr, displayer.component, highPercentile, &hi, nullptr)) {
+        return false;
+    }
+    if (!std::isfinite(lo) || !std::isfinite(hi)) {
+        return false;
+    }
+    if (hi <= lo) {
+        double fullRange[2] = {lo, hi};
+        computeArrayRange(arr, displayer.component, fullRange);
+        lo = fullRange[0];
+        hi = fullRange[1];
+    }
+    outMin = lo;
+    outMax = hi;
+    return true;
+}
+
 void VtkSceneWidget::clearInteractivePlaneWidgets() {
     for (auto& w : planeWidgets_) {
-        if (w) w->Off();
+        if (w) {
+            w->RemoveAllObservers();
+            w->Off();
+        }
     }
     planeWidgets_.clear();
+    for (auto& bw : boxWidgets_) {
+        if (bw) {
+            bw->RemoveAllObservers();
+            bw->Off();
+        }
+    }
+    boxWidgets_.clear();
+    for (auto& lw : lineWidgets_) {
+        if (lw) {
+            lw->RemoveAllObservers();
+            lw->Off();
+        }
+    }
+    lineWidgets_.clear();
 }
 
 void VtkSceneWidget::safeRender() {
     if (!isOffscreenPlatform_ && vtkWidget_ && renderWindow_) {
-        renderWindow_->Render();
+        if (vtkWidget_->isVisible() && vtkWidget_->width() > 1 && vtkWidget_->height() > 1) {
+            renderWindow_->Render();
+        } else {
+            vtkWidget_->update();
+        }
     }
 }
 
 vtkSmartPointer<vtkDataSet> VtkSceneWidget::ensureDerivedFields(vtkDataSet* input, const QString& requestedField) {
     if (!input) return nullptr;
-    if (!isDerivedFieldRequest(requestedField)) {
-        return input;
-    }
-    bool alreadyCell = false;
-    if (auto* existing = findArray(input, requestedField, alreadyCell)) {
-        const QString an = QString::fromUtf8(existing->GetName()).toLower();
-        if (an == requestedField.trimmed().toLower()) {
-            return input;
-        }
-    }
-    bool vecCell = false;
-    vtkDataArray* vec = findVectorArray(input, QStringLiteral("velocity"), vecCell);
-    if (!vec) {
-        return input;
-    }
-    vtkNew<vtkGradientFilter> grad;
-    grad->SetInputData(input);
-    grad->SetInputArrayToProcess(0, 0, 0,
-        vecCell ? vtkDataObject::FIELD_ASSOCIATION_CELLS : vtkDataObject::FIELD_ASSOCIATION_POINTS,
-        vec->GetName());
-    grad->ComputeGradientOff();
-    grad->ComputeVorticityOn();
-    grad->SetVorticityArrayName("Vorticity");
-    grad->ComputeQCriterionOn();
-    grad->SetQCriterionArrayName("Q-Criterion");
-    grad->ComputeDivergenceOn();
-    grad->SetDivergenceArrayName("Divergence");
-    grad->Update();
-    if (auto* outDs = vtkDataSet::SafeDownCast(grad->GetOutput())) {
-        return detachDataSet(outDs);
-    }
-    return input;
+    coollbm::generic::CoolLBMDeck defaultDeck;
+    return FieldFunctionEngine::ensureField(input, requestedField, defaultDeck);
 }
 
 vtkSmartPointer<vtkDataSet> VtkSceneWidget::workingDatasetForField(const QString& fieldName) {
     if (!activeDataset_) return nullptr;
-    if (!isDerivedFieldRequest(fieldName)) {
-        return activeDataset_;
+    vtkDataSet* base = augmentedDataset_ ? augmentedDataset_.Get() : activeDataset_.Get();
+    QString fnErr;
+    auto updated = FieldFunctionEngine::ensureField(base, fieldName, lastDeck_, lastUserFns_, timeAverageDataset_, &fnErr);
+    if (updated && updated.Get() != activeDataset_.Get()) {
+        augmentedDataset_ = updated;
+        return augmentedDataset_;
     }
-    if (!augmentedDataset_) {
-        augmentedDataset_ = ensureDerivedFields(activeDataset_, fieldName);
-    }
-    return augmentedDataset_ ? augmentedDataset_ : activeDataset_;
+    return updated ? updated : activeDataset_;
 }
 
 vtkSmartPointer<vtkPolyData> VtkSceneWidget::loadStlCached(const QString& path) {
@@ -798,20 +1117,34 @@ vtkSmartPointer<vtkPolyData> VtkSceneWidget::loadStlCached(const QString& path) 
 
 vtkSmartPointer<vtkPolyData> VtkSceneWidget::buildGeometryPolyData(const coollbm::generic::GeometrySpec& g,
                                                                    const std::filesystem::path& baseDir) {
+    const bool hasRot = (std::fabs(g.rotate_deg[0]) > 1.0e-6 ||
+                         std::fabs(g.rotate_deg[1]) > 1.0e-6 ||
+                         std::fabs(g.rotate_deg[2]) > 1.0e-6);
     if (g.kind == coollbm::generic::GeometryKind::Box) {
         vtkNew<vtkCubeSource> cube;
+        double cx = g.center[0], cy = g.center[1], cz = g.center[2];
         if (g.has_min_max) {
-            cube->SetBounds(g.min_corner[0], g.max_corner[0],
-                            g.min_corner[1], g.max_corner[1],
-                            g.min_corner[2], g.max_corner[2]);
+            cx = 0.5 * (g.min_corner[0] + g.max_corner[0]);
+            cy = 0.5 * (g.min_corner[1] + g.max_corner[1]);
+            cz = 0.5 * (g.min_corner[2] + g.max_corner[2]);
+            cube->SetXLength(qMax(1.0e-4, g.max_corner[0] - g.min_corner[0]));
+            cube->SetYLength(qMax(1.0e-4, g.max_corner[1] - g.min_corner[1]));
+            cube->SetZLength(qMax(1.0e-4, g.max_corner[2] - g.min_corner[2]));
         } else {
-            cube->SetCenter(g.center[0], g.center[1], g.center[2]);
             cube->SetXLength(qMax(1.0e-4, g.size[0]));
             cube->SetYLength(qMax(1.0e-4, g.size[1]));
             cube->SetZLength(qMax(1.0e-4, g.size[2]));
         }
+        cube->SetCenter(0.0, 0.0, 0.0);
         cube->Update();
-        return detachPolyData(cube->GetOutput());
+        vtkNew<vtkTransform> tr;
+        tr->Translate(cx, cy, cz);
+        if (hasRot) applyEulerZyxTransform(tr, g.rotate_deg);
+        vtkNew<vtkTransformPolyDataFilter> tf;
+        tf->SetInputConnection(cube->GetOutputPort());
+        tf->SetTransform(tr);
+        tf->Update();
+        return detachPolyData(tf->GetOutput());
     }
     if (g.kind == coollbm::generic::GeometryKind::Sphere) {
         vtkNew<vtkSphereSource> sph;
@@ -830,6 +1163,7 @@ vtkSmartPointer<vtkPolyData> VtkSceneWidget::buildGeometryPolyData(const coollbm
         cyl->Update();
         vtkNew<vtkTransform> tr;
         tr->Translate(g.center[0], g.center[1], g.center[2]);
+        if (hasRot) applyEulerZyxTransform(tr, g.rotate_deg);
         if (g.axis == 'z' || g.axis == 'Z') tr->RotateX(90.0);
         else if (g.axis == 'x' || g.axis == 'X') tr->RotateZ(90.0);
         vtkNew<vtkTransformPolyDataFilter> tf;
@@ -847,6 +1181,7 @@ vtkSmartPointer<vtkPolyData> VtkSceneWidget::buildGeometryPolyData(const coollbm
         if (rawStl) {
             vtkNew<vtkTransform> tr;
             tr->Translate(g.translate[0], g.translate[1], g.translate[2]);
+            if (hasRot) applyEulerZyxTransform(tr, g.rotate_deg);
             tr->Scale(g.scale, g.scale, g.scale);
             vtkNew<vtkTransformPolyDataFilter> tf;
             tf->SetInputData(rawStl);
@@ -992,6 +1327,9 @@ void VtkSceneWidget::applyVisualSettings(const SceneVisualSettings& visual) {
     if (axesWidget_) {
         axesWidget_->SetEnabled(visual.showOrientationAxes ? 1 : 0);
     }
+    if (cubeAxesActor_) {
+        cubeAxesActor_->SetVisibility(visual.showCoordinateGrid ? 1 : 0);
+    }
     updateScalarBarContrast(visual);
     configureLighting(visual);
     configureOspray(visual);
@@ -999,7 +1337,30 @@ void VtkSceneWidget::applyVisualSettings(const SceneVisualSettings& visual) {
 }
 
 void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& model) {
+    sceneName_ = scene.name;
+    const bool refParamsChanged =
+        (lastDeck_.unit_mode != model.deck.unit_mode) ||
+        (std::fabs(lastDeck_.density - model.deck.density) > 1.0e-12) ||
+        (std::fabs(lastDeck_.reference_velocity - model.deck.reference_velocity) > 1.0e-12) ||
+        (std::fabs(lastDeck_.lbm_reference_velocity - model.deck.lbm_reference_velocity) > 1.0e-12);
+    if (refParamsChanged) {
+        augmentedDataset_ = nullptr;
+    }
+    lastDeck_ = model.deck;
+    if (lastUserFns_.size() != model.fieldFunctions.size()) {
+        augmentedDataset_ = nullptr;
+    } else {
+        for (int i = 0; i < lastUserFns_.size(); ++i) {
+            if (lastUserFns_[i].name != model.fieldFunctions[i].name ||
+                lastUserFns_[i].expression != model.fieldFunctions[i].expression) {
+                augmentedDataset_ = nullptr;
+                break;
+            }
+        }
+    }
+    lastUserFns_ = model.fieldFunctions;
     clearSceneProps();
+    clearScalarBars();
     clearInteractivePlaneWidgets();
     applyVisualSettings(scene.attributes);
 
@@ -1013,14 +1374,77 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
 
     double dsBounds[6] = {ox, ox + lx, oy, oy + ly, oz, oz + lz};
     if (activeDataset_) activeDataset_->GetBounds(dsBounds);
+    const QString lenUnit = (model.deck.unit_mode == coollbm::generic::UnitMode::SI)
+        ? QStringLiteral("m")
+        : QStringLiteral("lu");
+    updateCoordinateGridActor(dsBounds, lenUnit);
     const double diagLen = std::sqrt((dsBounds[1] - dsBounds[0]) * (dsBounds[1] - dsBounds[0]) +
                                      (dsBounds[3] - dsBounds[2]) * (dsBounds[3] - dsBounds[2]) +
                                      (dsBounds[5] - dsBounds[4]) * (dsBounds[5] - dsBounds[4]));
 
-    vtkSmartPointer<vtkDiscretizableColorTransferFunction> primaryLut;
-    QString primaryBarTitle;
+    const QSize viewportSize = currentViewportPixelSize();
+    auto attachDisplayerScalarBar = [&](const DisplayerSpec& d, const DisplayerLegendCollector& collector) {
+        if (!d.showColorBar || d.solidColorMode || !collector.registered || d.id.isEmpty()) {
+            return;
+        }
+        auto bundle = std::make_shared<ScalarBarOverlayBundle>();
+        bundle->displayerId = d.id;
+        bundle->displayerName = d.name;
+        bundle->defaultTitle = collector.defaultTitle;
+        bundle->defaultComponentTitle = collector.defaultComponent;
+        bundle->colorMapName = d.colorMap;
+        bundle->scalarRange[0] = collector.range[0];
+        bundle->scalarRange[1] = collector.range[1];
+        bundle->baseInverted = d.invertColorMap;
+        bundle->bandedContour = d.bandedContour;
+        bundle->contourLevels = d.contourLevels;
+        bundle->linkedTransferFunctions = collector.luts;
+
+        const int tableSize = d.bandedContour ? qBound(2, d.contourLevels, 128) : 256;
+        bundle->baseLookupTable = ColorMapCatalog::instance().buildLookupTable(
+            d.colorMap, collector.range[0], collector.range[1], tableSize, d.invertColorMap);
+
+        LegendOptions opts = d.legend;
+        if (!opts.titleEdited || opts.title.trimmed().isEmpty()) {
+            opts.title = collector.defaultTitle;
+            opts.titleEdited = false;
+            if (collector.arrayComponents <= 1 && opts.componentTitle == QStringLiteral("Magnitude")) {
+                opts.componentTitle.clear();
+            } else if (collector.arrayComponents > 1 && opts.componentTitle == QStringLiteral("Magnitude")) {
+                opts.componentTitle = collector.defaultComponent;
+            }
+        }
+        // Smart default stagger when 2+ displayers show colorbars at the exact default position.
+        if (!scalarBarOrder_.isEmpty()
+            && canonicalLegendWindowLocation(opts.windowLocation) == QStringLiteral("Any Location")
+            && std::abs(opts.position[0] - 0.890555) < 1.0e-4
+            && std::abs(opts.position[1] - 0.0859649) < 1.0e-4) {
+            opts.position[0] = std::max(0.04, opts.position[0] - 0.14 * static_cast<double>(scalarBarOrder_.size()));
+        }
+        bundle->options = opts;
+
+        const bool enableInteractive = !isOffscreenPlatform_ && renderWindow_ != nullptr && renderWindow_->GetInteractor() != nullptr;
+        bundle->attachToRenderer(
+            renderer_,
+            renderWindow_ ? renderWindow_->GetInteractor() : nullptr,
+            enableInteractive,
+            viewportSize.width(),
+            viewportSize.height(),
+            [this](const QString& did, const LegendOptions& updated, bool finished) {
+                safeRender();
+                if (finished) {
+                    emit displayerLegendChanged(sceneId_, did, updated);
+                }
+            });
+
+        scalarBarOrder_.append(d.id);
+        scalarBars_.insert(d.id, std::move(bundle));
+    };
 
     // Helper: evaluate a DerivedPartSpec into a vtkPolyData surface (or curve for StreamlinePart).
+    QSet<QString> addedPlaneGizmos;
+    QSet<QString> addedBoxGizmos;
+    QSet<QString> addedLineGizmos;
     auto evaluateDerivedPartSurface = [&](const DerivedPartSpec& part,
                                           vtkDataSet* workingDs,
                                           double tubeRadiusOverride) -> vtkSmartPointer<vtkPolyData> {
@@ -1034,7 +1458,9 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
             cutter->SetCutFunction(plane);
             cutter->Update();
 
-            if (part.interactivePlane && !isOffscreenPlatform_ && renderWindow_->GetInteractor()) {
+            if (part.interactivePlane && !isOffscreenPlatform_ && renderWindow_->GetInteractor() &&
+                !addedPlaneGizmos.contains(part.id)) {
+                addedPlaneGizmos.insert(part.id);
                 vtkNew<vtkImplicitPlaneRepresentation> rep;
                 rep->SetPlaceFactor(1.04);
                 rep->PlaceWidget(dsBounds);
@@ -1079,6 +1505,27 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
             vtkNew<vtkDataSetSurfaceFilter> surf;
             surf->SetInputConnection(clip->GetOutputPort());
             surf->Update();
+
+            if (part.interactiveBox && !isOffscreenPlatform_ && renderWindow_->GetInteractor() &&
+                !addedBoxGizmos.contains(part.id)) {
+                addedBoxGizmos.insert(part.id);
+                vtkNew<vtkBoxRepresentation> rep;
+                double b[6] = {part.boxMin[0], part.boxMax[0],
+                               part.boxMin[1], part.boxMax[1],
+                               part.boxMin[2], part.boxMax[2]};
+                rep->SetPlaceFactor(1.0);
+                rep->PlaceWidget(b);
+                auto bw = vtkSmartPointer<vtkBoxWidget2>::New();
+                bw->SetInteractor(renderWindow_->GetInteractor());
+                bw->SetRepresentation(rep);
+                bw->RotationEnabledOff();
+                vtkNew<BoxInteractionCallback> cb;
+                cb->owner = this;
+                cb->partId = part.id;
+                bw->AddObserver(vtkCommand::EndInteractionEvent, cb);
+                bw->On();
+                boxWidgets_.append(bw);
+            }
             return detachPolyData(surf->GetOutput());
         }
         if (part.kind == DerivedPartKind::Isosurface) {
@@ -1138,6 +1585,25 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
             tube->SetRadius(tubeRadiusOverride > 0.0 ? tubeRadiusOverride : qMax(1.0e-4, diagLen * 0.004));
             tube->SetNumberOfSides(8);
             tube->Update();
+
+            if (part.interactiveLine && !isOffscreenPlatform_ && renderWindow_->GetInteractor() &&
+                !addedLineGizmos.contains(part.id)) {
+                addedLineGizmos.insert(part.id);
+                vtkNew<vtkLineRepresentation> rep;
+                double p1[3] = {part.seedStart[0], part.seedStart[1], part.seedStart[2]};
+                double p2[3] = {part.seedEnd[0], part.seedEnd[1], part.seedEnd[2]};
+                rep->SetPoint1WorldPosition(p1);
+                rep->SetPoint2WorldPosition(p2);
+                auto lw = vtkSmartPointer<vtkLineWidget2>::New();
+                lw->SetInteractor(renderWindow_->GetInteractor());
+                lw->SetRepresentation(rep);
+                vtkNew<LineInteractionCallback> cb;
+                cb->owner = this;
+                cb->partId = part.id;
+                lw->AddObserver(vtkCommand::EndInteractionEvent, cb);
+                lw->On();
+                lineWidgets_.append(lw);
+            }
             return detachPolyData(tube->GetOutput());
         }
         return nullptr;
@@ -1174,8 +1640,42 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
     };
 
     // Helper: probe a polydata surface against a field dataset.
-    auto probeSurfaceWithField = [&](vtkPolyData* surface, vtkDataSet* workingDs) -> vtkSmartPointer<vtkPolyData> {
+    // When clampToSourceBounds is true (domain boundary faces), query coordinates are
+    // clamped into the cell-centered image bounds while keeping the visual face flush.
+    auto probeSurfaceWithField = [&](vtkPolyData* surface,
+                                     vtkDataSet* workingDs,
+                                     bool clampToSourceBounds = false) -> vtkSmartPointer<vtkPolyData> {
         if (!surface || !workingDs || surface->GetNumberOfPoints() == 0) return nullptr;
+        if (clampToSourceBounds) {
+            double srcBounds[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            workingDs->GetBounds(srcBounds);
+            auto clamped = vtkSmartPointer<vtkPolyData>::New();
+            clamped->DeepCopy(surface);
+            if (vtkPoints* pts = clamped->GetPoints()) {
+                double p[3] = {0.0, 0.0, 0.0};
+                for (vtkIdType i = 0; i < pts->GetNumberOfPoints(); ++i) {
+                    pts->GetPoint(i, p);
+                    for (int a = 0; a < 3; ++a) {
+                        const double lo = srcBounds[2 * a];
+                        const double hi = srcBounds[2 * a + 1];
+                        if (hi >= lo) {
+                            const double pad = (hi > lo) ? 1.0e-7 * (hi - lo) : 0.0;
+                            p[a] = std::clamp(p[a], lo + pad, hi - pad);
+                        }
+                    }
+                    pts->SetPoint(i, p);
+                }
+            }
+            vtkNew<vtkProbeFilter> probe;
+            probe->SetInputData(clamped);
+            probe->SetSourceData(workingDs);
+            probe->Update();
+            auto out = detachPolyData(surface);
+            if (auto* probed = vtkPolyData::SafeDownCast(probe->GetOutput())) {
+                out->GetPointData()->ShallowCopy(probed->GetPointData());
+            }
+            return out;
+        }
         vtkNew<vtkProbeFilter> probe;
         probe->SetInputData(surface);
         probe->SetSourceData(workingDs);
@@ -1305,36 +1805,35 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
             }
 
             if (d.partRefs.contains(QStringLiteral("probes")) && d.showProbes) {
-                const double markerR = qMax(diag.dx * 1.1, std::min({lx, ly, lz}) * 0.014);
+                const double markerR = qMax(diag.dx * 0.45, std::min({lx, ly, lz}) * 0.0042);
                 for (const auto& pr : model.deck.probes) {
                     if (!pr.is_line) {
                         vtkNew<vtkSphereSource> sph;
                         sph->SetCenter(pr.position[0], pr.position[1], pr.position[2]);
                         sph->SetRadius(markerR);
-                        sph->SetThetaResolution(14);
-                        sph->SetPhiResolution(14);
+                        sph->SetThetaResolution(12);
+                        sph->SetPhiResolution(12);
                         sph->Update();
                         vtkNew<vtkPolyDataMapper> mapper;
                         mapper->SetInputData(detachPolyData(sph->GetOutput()));
                         auto actor = vtkSmartPointer<vtkActor>::New();
                         actor->SetMapper(mapper);
-                        actor->GetProperty()->SetColor(0.84, 0.18, 0.22);
+                        actor->GetProperty()->SetColor(0.08, 0.46, 0.64);
+                        actor->GetProperty()->SetOpacity(0.85);
                         renderer_->AddActor(actor);
                         sceneProps_.append(actor);
                     } else {
                         vtkNew<vtkLineSource> line;
                         line->SetPoint1(pr.start[0], pr.start[1], pr.start[2]);
                         line->SetPoint2(pr.end[0], pr.end[1], pr.end[2]);
-                        vtkNew<vtkTubeFilter> tube;
-                        tube->SetInputConnection(line->GetOutputPort());
-                        tube->SetRadius(markerR * 0.42);
-                        tube->SetNumberOfSides(10);
-                        tube->Update();
+                        line->Update();
                         vtkNew<vtkPolyDataMapper> mapper;
-                        mapper->SetInputData(detachPolyData(tube->GetOutput()));
+                        mapper->SetInputData(detachPolyData(line->GetOutput()));
                         auto actor = vtkSmartPointer<vtkActor>::New();
                         actor->SetMapper(mapper);
-                        actor->GetProperty()->SetColor(0.88, 0.62, 0.12);
+                        actor->GetProperty()->SetColor(0.18, 0.46, 0.62);
+                        actor->GetProperty()->SetLineWidth(1.5f);
+                        actor->GetProperty()->SetOpacity(0.75);
                         renderer_->AddActor(actor);
                         sceneProps_.append(actor);
                     }
@@ -1372,9 +1871,10 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
             if (!pds) continue;
             bool isCell = false;
             vtkDataArray* arr = findArray(pds, d.fieldFunction, isCell);
+            DisplayerLegendCollector legendCollector;
             vtkNew<vtkDataSetMapper> mapper;
             mapper->SetInputData(pds);
-            configureDisplayerColoring(mapper, arr, isCell, d, primaryLut, primaryBarTitle);
+            configureDisplayerColoring(mapper, arr, isCell, d, legendCollector);
             auto actor = vtkSmartPointer<vtkActor>::New();
             actor->SetMapper(mapper);
             actor->GetProperty()->SetPointSize(static_cast<float>(qBound(1.0, d.particlePointSize, 24.0)));
@@ -1385,6 +1885,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
             }
             renderer_->AddActor(actor);
             sceneProps_.append(actor);
+            attachDisplayerScalarBar(d, legendCollector);
             continue;
         }
 
@@ -1399,6 +1900,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
         if (d.kind == DisplayerKind::Scalar) {
             bool isCell = false;
             vtkDataArray* arr = findArray(workingDs, d.fieldFunction, isCell);
+            DisplayerLegendCollector legendCollector;
 
             const QStringList refs = d.partRefs.isEmpty() ? QStringList{QStringLiteral("domain_surface")} : d.partRefs;
             for (const QString& ref : refs) {
@@ -1417,7 +1919,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                     polyIsCell = false;
                 } else if (const int fIdx = boundaryIndexFromRef(ref); fIdx >= 0) {
                     auto facePoly = buildBoundaryFacePolyData(model, diag, fIdx, 32);
-                    poly = probeSurfaceWithField(facePoly, workingDs);
+                    poly = probeSurfaceWithField(facePoly, workingDs, /*clampToSourceBounds=*/true);
                     polyIsCell = false;
                     isFlatSection = true;
                 } else if (ref.startsWith(QStringLiteral("derived:"))) {
@@ -1439,7 +1941,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
 
                 vtkNew<vtkPolyDataMapper> mapper;
                 mapper->SetInputData(poly);
-                configureDisplayerColoring(mapper, polyArr, polyArrCell, d, primaryLut, primaryBarTitle);
+                configureDisplayerColoring(mapper, polyArr, polyArrCell, d, legendCollector);
                 auto actor = vtkSmartPointer<vtkActor>::New();
                 actor->SetMapper(mapper);
                 applySurfaceRepresentation(actor, d, scene.attributes);
@@ -1450,6 +1952,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                 renderer_->AddActor(actor);
                 sceneProps_.append(actor);
             }
+            attachDisplayerScalarBar(d, legendCollector);
             continue;
         }
 
@@ -1460,6 +1963,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
             bool vecCell = false;
             vtkDataArray* vec = findVectorArray(workingDs, d.fieldFunction, vecCell);
             if (!vec) continue;
+            DisplayerLegendCollector legendCollector;
 
             const QStringList refs = d.partRefs.isEmpty() ? QStringList{QStringLiteral("domain_surface")} : d.partRefs;
             for (const QString& ref : refs) {
@@ -1473,7 +1977,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                 } else if (ref == QStringLiteral("geometries")) {
                     sourceDs = probeSurfaceWithField(buildAllGeometriesPolyData(model), workingDs);
                 } else if (const int fIdx = boundaryIndexFromRef(ref); fIdx >= 0) {
-                    sourceDs = probeSurfaceWithField(buildBoundaryFacePolyData(model, diag, fIdx, 20), workingDs);
+                    sourceDs = probeSurfaceWithField(buildBoundaryFacePolyData(model, diag, fIdx, 20), workingDs, true);
                 }
                 if (!sourceDs || sourceDs->GetNumberOfPoints() == 0) continue;
 
@@ -1516,13 +2020,14 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
 
                 vtkNew<vtkPolyDataMapper> mapper;
                 mapper->SetInputData(glyphPoly);
-                configureDisplayerColoring(mapper, gArr, false, d, primaryLut, primaryBarTitle);
+                configureDisplayerColoring(mapper, gArr, false, d, legendCollector);
                 auto actor = vtkSmartPointer<vtkActor>::New();
                 actor->SetMapper(mapper);
                 applySurfaceRepresentation(actor, d, scene.attributes);
                 renderer_->AddActor(actor);
                 sceneProps_.append(actor);
             }
+            attachDisplayerScalarBar(d, legendCollector);
             continue;
         }
 
@@ -1530,6 +2035,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
         // 6. STREAMLINE DISPLAYER
         // -----------------------------------------------------------------
         if (d.kind == DisplayerKind::Streamline) {
+            DisplayerLegendCollector legendCollector;
             bool foundExplicitStreamPart = false;
             for (const QString& ref : d.partRefs) {
                 if (!ref.startsWith(QStringLiteral("derived:"))) continue;
@@ -1543,7 +2049,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                 vtkDataArray* colorArr = findArray(tubePoly, d.fieldFunction, tCell);
                 vtkNew<vtkPolyDataMapper> mapper;
                 mapper->SetInputData(tubePoly);
-                configureDisplayerColoring(mapper, colorArr, false, d, primaryLut, primaryBarTitle);
+                configureDisplayerColoring(mapper, colorArr, false, d, legendCollector);
                 auto actor = vtkSmartPointer<vtkActor>::New();
                 actor->SetMapper(mapper);
                 applySurfaceRepresentation(actor, d, scene.attributes);
@@ -1564,7 +2070,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                     vtkDataArray* colorArr = findArray(tubePoly, d.fieldFunction, tCell);
                     vtkNew<vtkPolyDataMapper> mapper;
                     mapper->SetInputData(tubePoly);
-                    configureDisplayerColoring(mapper, colorArr, false, d, primaryLut, primaryBarTitle);
+                    configureDisplayerColoring(mapper, colorArr, false, d, legendCollector);
                     auto actor = vtkSmartPointer<vtkActor>::New();
                     actor->SetMapper(mapper);
                     applySurfaceRepresentation(actor, d, scene.attributes);
@@ -1572,6 +2078,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                     sceneProps_.append(actor);
                 }
             }
+            attachDisplayerScalarBar(d, legendCollector);
             continue;
         }
 
@@ -1579,6 +2086,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
         // 7. SURFACE LIC DISPLAYER
         // -----------------------------------------------------------------
         if (d.kind == DisplayerKind::SurfaceLic) {
+            DisplayerLegendCollector legendCollector;
             const QStringList refs = d.partRefs.isEmpty() ? QStringList{QStringLiteral("domain_surface")} : d.partRefs;
             for (const QString& ref : refs) {
                 vtkSmartPointer<vtkPolyData> licPoly;
@@ -1590,7 +2098,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                 } else if (ref == QStringLiteral("geometries")) {
                     licPoly = probeSurfaceWithField(buildAllGeometriesPolyData(model), workingDs);
                 } else if (const int fIdx = boundaryIndexFromRef(ref); fIdx >= 0) {
-                    licPoly = probeSurfaceWithField(buildBoundaryFacePolyData(model, diag, fIdx, 48), workingDs);
+                    licPoly = probeSurfaceWithField(buildBoundaryFacePolyData(model, diag, fIdx, 48), workingDs, true);
                 } else if (ref.startsWith(QStringLiteral("derived:"))) {
                     const auto* part = model.findDerivedPart(ref.mid(8));
                     if (!part) continue;
@@ -1614,20 +2122,21 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                         lic->SetColorMode(vtkSurfaceLICInterface::COLOR_MODE_BLEND);
                         lic->SetLICIntensity(0.72);
                     }
-                    configureDisplayerColoring(licMapper, vec, vecCell, d, primaryLut, primaryBarTitle);
+                    configureDisplayerColoring(licMapper, vec, vecCell, d, legendCollector);
                     actor->SetMapper(licMapper);
                 } else {
                     bool arrCell = false;
                     vtkDataArray* arr = findArray(licPoly, d.fieldFunction, arrCell);
                     vtkNew<vtkPolyDataMapper> fallbackMapper;
                     fallbackMapper->SetInputData(licPoly);
-                    configureDisplayerColoring(fallbackMapper, arr, arrCell, d, primaryLut, primaryBarTitle);
+                    configureDisplayerColoring(fallbackMapper, arr, arrCell, d, legendCollector);
                     actor->SetMapper(fallbackMapper);
                 }
                 applySurfaceRepresentation(actor, d, scene.attributes);
                 renderer_->AddActor(actor);
                 sceneProps_.append(actor);
             }
+            attachDisplayerScalarBar(d, legendCollector);
             continue;
         }
 
@@ -1651,7 +2160,16 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
             if (!img) continue;
             double r[2] = {d.rangeMin, d.rangeMax};
             if (d.autoRange) computeArrayRange(arr, d.component, r);
-            auto lut = ColorMapCatalog::instance().buildLut(d.colorMap, r[0], r[1], d.invertColorMap);
+            const bool effectiveInverted = d.invertColorMap ^ d.legend.reverseLegend;
+            auto lut = ColorMapCatalog::instance().buildLut(
+                d.colorMap,
+                r[0],
+                r[1],
+                effectiveInverted,
+                d.legend.nanColor,
+                d.legend.addRangeAnnotations,
+                d.legend.belowRangeColor,
+                d.legend.aboveRangeColor);
 
             vtkNew<vtkPiecewiseFunction> opacityFn;
             opacityFn->AddPoint(r[0], 0.0);
@@ -1675,19 +2193,15 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
             renderer_->AddVolume(volume);
             sceneProps_.append(volume);
 
-            if (d.showColorBar && !primaryLut) {
-                primaryLut = lut;
-                primaryBarTitle = QString::fromUtf8(arr->GetName());
-            }
+            DisplayerLegendCollector legendCollector;
+            legendCollector.registered = true;
+            legendCollector.defaultTitle = QString::fromUtf8(arr->GetName());
+            legendCollector.arrayComponents = arr->GetNumberOfComponents();
+            legendCollector.range[0] = r[0];
+            legendCollector.range[1] = r[1];
+            legendCollector.luts.append(lut);
+            attachDisplayerScalarBar(d, legendCollector);
         }
-    }
-
-    if (primaryLut) {
-        scalarBar_->SetLookupTable(primaryLut);
-        scalarBar_->SetTitle(primaryBarTitle.toUtf8().constData());
-        scalarBar_->VisibilityOn();
-    } else {
-        scalarBar_->VisibilityOff();
     }
 
     if (!cameraInitialized_) {
@@ -1702,7 +2216,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
     }
 }
 
-vtkSmartPointer<vtkDataSet> VtkSceneWidget::readDatasetOnWorker(const QString& filePath, QString& error) const {
+vtkSmartPointer<vtkDataSet> VtkSceneWidget::readDatasetFromFile(const QString& filePath, QString& error) {
     const QFileInfo fi(filePath);
     if (!fi.exists() || !fi.isFile()) {
         error = QStringLiteral("Result file not found: %1").arg(filePath);
@@ -1718,8 +2232,54 @@ vtkSmartPointer<vtkDataSet> VtkSceneWidget::readDatasetOnWorker(const QString& f
         r->ReadAllVectorsOn();
         r->ReadAllFieldsOn();
         r->Update();
-        if (auto* ds = r->GetOutput()) return detachDataSet(ds);
+        if (auto* ds = r->GetOutput()) {
+            vtkSmartPointer<vtkDataSet> detached;
+            if (auto* img = vtkImageData::SafeDownCast(ds)) {
+                auto cleanImg = vtkSmartPointer<vtkImageData>::New();
+                cleanImg->ShallowCopy(img);
+                detached = cleanImg;
+            } else {
+                detached = detachDataSet(ds);
+            }
+            if (detached && detached->GetPointData()) {
+                vtkPointData* pd = detached->GetPointData();
+                const vtkIdType nPts = detached->GetNumberOfPoints();
+                // Sanitize legacy VTK point arrays: remove any mismatched/truncated arrays,
+                // clear default vtkLookupTable attachments, and ensure ActiveScalars is 1-component
+                // (VTK's vtkCutter / vtkSynchronizedTemplatesCutter3D can crash when ActiveScalars
+                // is a 3-component array such as legacy `SCALARS u_avg float 3`).
+                QStringList badNames;
+                QString firstScalar1;
+                QString firstVec3;
+                for (int i = 0; i < pd->GetNumberOfArrays(); ++i) {
+                    vtkDataArray* a = pd->GetArray(i);
+                    if (!a || !a->GetName()) continue;
+                    if (a->GetNumberOfTuples() != nPts) {
+                        badNames.append(QString::fromUtf8(a->GetName()));
+                        continue;
+                    }
+                    a->SetLookupTable(nullptr);
+                    if (a->GetNumberOfComponents() == 1 && firstScalar1.isEmpty()) {
+                        firstScalar1 = QString::fromUtf8(a->GetName());
+                    } else if (a->GetNumberOfComponents() == 3 && firstVec3.isEmpty()) {
+                        firstVec3 = QString::fromUtf8(a->GetName());
+                    }
+                }
+                for (const QString& bn : badNames) {
+                    pd->RemoveArray(bn.toUtf8().constData());
+                }
+                if (vtkDataArray* activeS = pd->GetScalars(); activeS && activeS->GetNumberOfComponents() != 1) {
+                    pd->SetActiveScalars(firstScalar1.isEmpty() ? nullptr : firstScalar1.toUtf8().constData());
+                }
+                if (!pd->GetVectors() && !firstVec3.isEmpty()) {
+                    pd->SetActiveVectors(firstVec3.toUtf8().constData());
+                }
+            }
+            return detached;
+        }
     } else if (ext == QStringLiteral("vtkhdf")) {
+        // libhdf5 is not built with H5_HAVE_THREADSAFE; serialize all HDF5 reads process-wide.
+        std::lock_guard<std::mutex> lock(globalHdfReaderMutex());
         vtkNew<vtkHDFReader> r;
         r->SetFileName(pathUtf8.constData());
         r->Update();
@@ -1751,7 +2311,7 @@ vtkSmartPointer<vtkDataSet> VtkSceneWidget::readDatasetOnWorker(const QString& f
         return detachDataSet(r->GetOutput());
     }
 
-    error = QStringLiteral("Unsupported or unreadable VTK result file: %1").arg(fi.fileName());
+    error = QStringLiteral("Unsupported or unreadable solution file: %1").arg(fi.fileName());
     return nullptr;
 }
 
@@ -1777,46 +2337,423 @@ void VtkSceneWidget::extractFieldMetadata(vtkDataSet* ds) {
     collect(ds->GetCellData(), true);
 }
 
-void VtkSceneWidget::loadFieldFileAsync(const QString& filePath) {
+void VtkSceneWidget::loadFieldFileAsync(const QString& filePath, bool bypassCache) {
     if (filePath.trimmed().isEmpty()) return;
-    if (datasetCache_.contains(filePath)) {
-        activeDataset_ = datasetCache_.value(filePath).dataset;
-        augmentedDataset_ = nullptr;
-        activeFieldPath_ = filePath;
+    const QFileInfo fi(filePath);
+    const qint64 curMtime = fi.exists() ? fi.lastModified().toMSecsSinceEpoch() : 0;
+    const qint64 curSize = fi.exists() ? fi.size() : 0;
+
+    if (!bypassCache && datasetCache_.contains(filePath)) {
+        const CachedDataset& cached = datasetCache_[filePath];
+        if (cached.dataset && cached.mtimeMs == curMtime && cached.fileSize == curSize) {
+            fieldGen_.fetch_add(1); // Invalidate any older in-flight async load
+            activeDataset_ = cached.dataset;
+            augmentedDataset_ = nullptr;
+            activeFieldPath_ = filePath;
+            cacheLru_.removeAll(filePath);
+            cacheLru_.append(filePath);
+            extractFieldMetadata(activeDataset_);
+            emit datasetLoaded(filePath, availableFields_);
+            return;
+        }
+        datasetCache_.remove(filePath);
         cacheLru_.removeAll(filePath);
-        cacheLru_.append(filePath);
-        extractFieldMetadata(activeDataset_);
-        emit datasetLoaded(filePath, availableFields_);
-        return;
+    }
+    if (bypassCache) {
+        datasetCache_.remove(filePath);
+        cacheLru_.removeAll(filePath);
     }
 
     const quint64 gen = fieldGen_.fetch_add(1) + 1;
     emit datasetLoadingStarted(filePath);
-    fieldWatcher_->setFuture(QtConcurrent::run([this, filePath, gen]() {
+    fieldWatcher_->setFuture(QtConcurrent::run([filePath, gen]() {
         AsyncLoadResult res;
         res.generation = gen;
         res.filePath = filePath;
-        res.dataset = readDatasetOnWorker(filePath, res.error);
+        const QFileInfo lfi(filePath);
+        res.mtimeMs = lfi.exists() ? lfi.lastModified().toMSecsSinceEpoch() : 0;
+        res.fileSize = lfi.exists() ? lfi.size() : 0;
+        res.dataset = VtkSceneWidget::readDatasetFromFile(filePath, res.error);
         return res;
     }));
 }
 
-bool VtkSceneWidget::loadFieldFileSync(const QString& filePath, QString& error) {
-    if (datasetCache_.contains(filePath)) {
-        activeDataset_ = datasetCache_.value(filePath).dataset;
-        augmentedDataset_ = nullptr;
-        activeFieldPath_ = filePath;
-        extractFieldMetadata(activeDataset_);
-        return true;
+void VtkSceneWidget::setExportPreviewBox(bool visible, const double bounds[6]) {
+    if (!renderer_) return;
+    if (!visible || !bounds || bounds[1] <= bounds[0] || bounds[3] <= bounds[2] || bounds[5] <= bounds[4]) {
+        if (exportBoxWireActor_) exportBoxWireActor_->SetVisibility(0);
+        if (exportBoxFaceActor_) exportBoxFaceActor_->SetVisibility(0);
+        safeRender();
+        return;
     }
-    auto ds = readDatasetOnWorker(filePath, error);
+
+    vtkNew<vtkOutlineSource> outline;
+    outline->SetBounds(bounds[0], bounds[1], bounds[2], bounds[3], bounds[4], bounds[5]);
+    outline->Update();
+    vtkNew<vtkPolyDataMapper> wireMapper;
+    wireMapper->SetInputConnection(outline->GetOutputPort());
+
+    if (!exportBoxWireActor_) {
+        exportBoxWireActor_ = vtkSmartPointer<vtkActor>::New();
+        exportBoxWireActor_->GetProperty()->SetColor(0.0, 0.392, 0.525); // Siemens teal #006486
+        exportBoxWireActor_->GetProperty()->SetLineWidth(2.4f);
+        exportBoxWireActor_->GetProperty()->SetLighting(false);
+        exportBoxWireActor_->SetPickable(0);
+        renderer_->AddActor(exportBoxWireActor_);
+    }
+    exportBoxWireActor_->SetMapper(wireMapper);
+    exportBoxWireActor_->SetVisibility(1);
+
+    vtkNew<vtkCubeSource> cube;
+    cube->SetBounds(bounds[0], bounds[1], bounds[2], bounds[3], bounds[4], bounds[5]);
+    cube->Update();
+    vtkNew<vtkPolyDataMapper> faceMapper;
+    faceMapper->SetInputConnection(cube->GetOutputPort());
+
+    if (!exportBoxFaceActor_) {
+        exportBoxFaceActor_ = vtkSmartPointer<vtkActor>::New();
+        exportBoxFaceActor_->GetProperty()->SetColor(0.0, 0.48, 0.64);
+        exportBoxFaceActor_->GetProperty()->SetOpacity(0.10);
+        exportBoxFaceActor_->GetProperty()->SetLighting(false);
+        exportBoxFaceActor_->SetPickable(0);
+        renderer_->AddActor(exportBoxFaceActor_);
+    }
+    exportBoxFaceActor_->SetMapper(faceMapper);
+    exportBoxFaceActor_->SetVisibility(1);
+    safeRender();
+}
+
+void VtkSceneWidget::setTimeAverageDataset(vtkSmartPointer<vtkDataSet> avgDs) {
+    if (timeAverageDataset_.Get() != avgDs.Get()) {
+        timeAverageDataset_ = avgDs;
+        augmentedDataset_ = nullptr;
+    }
+}
+
+void VtkSceneWidget::setInteractiveExportBox(bool enabled, const double bounds[6]) {
+    if (!enabled || !bounds || isOffscreenPlatform_ || !renderWindow_ || !renderWindow_->GetInteractor()) {
+        if (exportBoxWidget_) {
+            exportBoxWidget_->RemoveAllObservers();
+            exportBoxWidget_->Off();
+            exportBoxWidget_ = nullptr;
+        }
+        safeRender();
+        return;
+    }
+    if (!exportBoxWidget_) {
+        vtkNew<vtkBoxRepresentation> rep;
+        rep->SetPlaceFactor(1.0);
+        rep->PlaceWidget(const_cast<double*>(bounds));
+        exportBoxWidget_ = vtkSmartPointer<vtkBoxWidget2>::New();
+        exportBoxWidget_->SetInteractor(renderWindow_->GetInteractor());
+        exportBoxWidget_->SetRepresentation(rep);
+        exportBoxWidget_->RotationEnabledOff();
+        vtkNew<BoxInteractionCallback> cb;
+        cb->owner = this;
+        cb->isExportRoi = true;
+        exportBoxWidget_->AddObserver(vtkCommand::EndInteractionEvent, cb);
+        exportBoxWidget_->On();
+    } else if (auto* rep = vtkBoxRepresentation::SafeDownCast(exportBoxWidget_->GetRepresentation())) {
+        rep->PlaceWidget(const_cast<double*>(bounds));
+        exportBoxWidget_->On();
+    }
+    safeRender();
+}
+
+void VtkSceneWidget::setPointProbeMode(bool enabled) {
+    const bool changed = (pointProbeMode_ != enabled);
+    pointProbeMode_ = enabled;
+    if (vtkWidget_) {
+        vtkWidget_->setCursor(enabled ? Qt::CrossCursor : Qt::ArrowCursor);
+    }
+    if (changed) {
+        emit pointProbeModeChanged(enabled);
+    }
+    emit statusBannerText(enabled
+        ? QStringLiteral("Point Query Probe Mode ON — click any surface or slice in the 3D scene to inspect flow values")
+        : QStringLiteral("Point Query Probe Mode OFF"));
+}
+
+void VtkSceneWidget::clearPointProbeMarker() {
+    hasLastProbedPoint_ = false;
+    if (probeMarkerActor_) {
+        probeMarkerActor_->SetVisibility(0);
+    }
+    safeRender();
+}
+
+void VtkSceneWidget::probeAtViewportPos(const QPointF& localPos) {
+    if (!vtkWidget_ || !renderer_ || !renderWindow_) return;
+    const qreal dpr = vtkWidget_->devicePixelRatioF();
+    const int* winSize = renderWindow_->GetSize();
+    const double winH = (winSize && winSize[1] > 0)
+        ? static_cast<double>(winSize[1])
+        : (static_cast<double>(vtkWidget_->height()) * dpr);
+    const double pickX = localPos.x() * dpr;
+    const double pickY = winH - 1.0 - localPos.y() * dpr;
+
+    vtkNew<vtkCellPicker> picker;
+    picker->SetTolerance(0.006);
+    if (!picker->Pick(pickX, pickY, 0.0, renderer_)) {
+        emit statusBannerText(QStringLiteral("No geometry or slice surface under cursor to probe."));
+        return;
+    }
+    double pos[3] = {0.0, 0.0, 0.0};
+    picker->GetPickPosition(pos);
+    lastProbedPoint_ = {pos[0], pos[1], pos[2]};
+    hasLastProbedPoint_ = true;
+
+    // Place crisp teal sphere marker at probed point
+    double b[6] = {0, 1, 0, 1, 0, 1};
+    renderer_->ComputeVisiblePropBounds(b);
+    const double diag = std::sqrt((b[1] - b[0]) * (b[1] - b[0]) +
+                                  (b[3] - b[2]) * (b[3] - b[2]) +
+                                  (b[5] - b[4]) * (b[5] - b[4]));
+    vtkNew<vtkSphereSource> sph;
+    sph->SetCenter(pos[0], pos[1], pos[2]);
+    sph->SetRadius(std::max(1.0e-4, diag * 0.008));
+    sph->SetThetaResolution(18);
+    sph->SetPhiResolution(14);
+    sph->Update();
+    vtkNew<vtkPolyDataMapper> mapper;
+    mapper->SetInputConnection(sph->GetOutputPort());
+    if (!probeMarkerActor_) {
+        probeMarkerActor_ = vtkSmartPointer<vtkActor>::New();
+        probeMarkerActor_->GetProperty()->SetColor(0.86, 0.22, 0.12);
+        probeMarkerActor_->SetPickable(0);
+        renderer_->AddActor(probeMarkerActor_);
+    }
+    probeMarkerActor_->SetMapper(mapper);
+    probeMarkerActor_->SetVisibility(1);
+    safeRender();
+
+    QVector<QPair<QString, QString>> readouts;
+    bool outsideField = false;
+    if (activeDataset_) {
+        vtkDataSet* src = augmentedDataset_ ? augmentedDataset_.Get() : activeDataset_.Get();
+        vtkNew<vtkPoints> pts;
+        pts->InsertNextPoint(pos[0], pos[1], pos[2]);
+        vtkNew<vtkPolyData> probeInput;
+        probeInput->SetPoints(pts);
+        vtkNew<vtkProbeFilter> probe;
+        probe->SetInputData(probeInput);
+        probe->SetSourceData(src);
+        probe->Update();
+        if (auto* out = probe->GetOutput(); out && out->GetPointData() && out->GetNumberOfPoints() > 0) {
+            vtkPointData* pd = out->GetPointData();
+            vtkDataArray* validMask = pd->GetArray("vtkValidPointMask");
+            if (validMask && validMask->GetComponent(0, 0) < 0.5) {
+                outsideField = true;
+            } else {
+                for (int i = 0; i < pd->GetNumberOfArrays(); ++i) {
+                    vtkDataArray* a = pd->GetArray(i);
+                    if (!a || !a->GetName()) continue;
+                    const QString nm = QString::fromUtf8(a->GetName());
+                    if (nm == QStringLiteral("vtkValidPointMask") || nm.startsWith('_')) continue;
+                    const QString unit = FieldFunctionEngine::fieldUnit(nm, lastDeck_, lastUserFns_);
+                    const QString uSuf = unit.isEmpty() ? QString() : (QStringLiteral(" ") + unit);
+                    if (a->GetNumberOfComponents() == 3) {
+                        double v[3] = {0.0, 0.0, 0.0};
+                        a->GetTuple(0, v);
+                        const double mag = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                        readouts.append({nm, QStringLiteral("|%1| = %2 (%3, %4, %5)%6")
+                                                 .arg(nm)
+                                                 .arg(mag, 0, 'g', 5)
+                                                 .arg(v[0], 0, 'g', 4)
+                                                 .arg(v[1], 0, 'g', 4)
+                                                 .arg(v[2], 0, 'g', 4)
+                                                 .arg(uSuf)});
+                    } else {
+                        readouts.append({nm, QStringLiteral("%1%2").arg(a->GetComponent(0, 0), 0, 'g', 5).arg(uSuf)});
+                    }
+                }
+            }
+        }
+    }
+
+    QString summary = QStringLiteral("Probe (%1, %2, %3)").arg(pos[0], 0, 'g', 4).arg(pos[1], 0, 'g', 4).arg(pos[2], 0, 'g', 4);
+    if (outsideField) {
+        summary += QStringLiteral("  |  Outside loaded flow-field bounds");
+    } else if (!readouts.isEmpty()) {
+        summary += QStringLiteral("  |  ") + readouts.first().first + QStringLiteral(": ") + readouts.first().second;
+    }
+    emit statusBannerText(summary);
+    emit pointProbed(pos[0], pos[1], pos[2], readouts);
+}
+
+StlMeshQuality VtkSceneWidget::inspectStlMesh(const QString& path) {
+    StlMeshQuality q;
+    const QFileInfo fi(path);
+    if (!fi.exists() || !fi.isFile()) {
+        q.error = QStringLiteral("STL file not found: %1").arg(path);
+        return q;
+    }
+    vtkNew<vtkSTLReader> reader;
+    reader->SetFileName(fi.canonicalFilePath().toUtf8().constData());
+    reader->Update();
+    vtkPolyData* pd = reader->GetOutput();
+    if (!pd || pd->GetNumberOfCells() == 0) {
+        q.error = QStringLiteral("STL file contains zero triangles.");
+        return q;
+    }
+    q.valid = true;
+    q.triangles = static_cast<int>(pd->GetNumberOfCells());
+    q.points = static_cast<int>(pd->GetNumberOfPoints());
+    pd->GetBounds(q.bounds.data());
+
+    vtkNew<vtkFeatureEdges> boundaryCheck;
+    boundaryCheck->SetInputData(pd);
+    boundaryCheck->BoundaryEdgesOn();
+    boundaryCheck->FeatureEdgesOff();
+    boundaryCheck->ManifoldEdgesOff();
+    boundaryCheck->NonManifoldEdgesOff();
+    boundaryCheck->Update();
+    q.openEdges = static_cast<int>(boundaryCheck->GetOutput()->GetNumberOfCells());
+
+    vtkNew<vtkFeatureEdges> nmCheck;
+    nmCheck->SetInputData(pd);
+    nmCheck->BoundaryEdgesOff();
+    nmCheck->FeatureEdgesOff();
+    nmCheck->ManifoldEdgesOff();
+    nmCheck->NonManifoldEdgesOn();
+    nmCheck->Update();
+    q.nonManifoldEdges = static_cast<int>(nmCheck->GetOutput()->GetNumberOfCells());
+    return q;
+}
+
+bool VtkSceneWidget::sampleLineProfile(vtkDataSet* ds,
+                                       const coollbm::generic::CoolLBMDeck& deck,
+                                       const QVector<UserFieldFunctionSpec>& userFns,
+                                       vtkDataSet* timeAvgDs,
+                                       const std::array<double, 3>& start,
+                                       const std::array<double, 3>& end,
+                                       int samples,
+                                       const QString& field,
+                                       int component,
+                                       int xAxisMode,
+                                       QVector<QPointF>& outPts,
+                                       QString& xLabel,
+                                       QString& yLabel,
+                                       QString& error) {
+    outPts.clear();
+    if (!ds) {
+        error = QStringLiteral("No flow-field dataset is loaded.");
+        return false;
+    }
+    QString fnErr;
+    vtkSmartPointer<vtkDataSet> work = FieldFunctionEngine::ensureField(ds, field, deck, userFns, timeAvgDs, &fnErr);
+    if (!work) work = ds;
+
+    const int nSamp = std::clamp(samples, 4, 2048);
+    vtkNew<vtkLineSource> line;
+    line->SetPoint1(start[0], start[1], start[2]);
+    line->SetPoint2(end[0], end[1], end[2]);
+    line->SetResolution(nSamp - 1);
+    line->Update();
+
+    vtkNew<vtkProbeFilter> probe;
+    probe->SetInputConnection(line->GetOutputPort());
+    probe->SetSourceData(work);
+    probe->Update();
+
+    vtkPolyData* out = vtkPolyData::SafeDownCast(probe->GetOutput());
+    if (!out || out->GetNumberOfPoints() == 0) {
+        error = QStringLiteral("Line probe did not intersect the flow field.");
+        return false;
+    }
+    bool isCell = false;
+    vtkDataArray* arr = findArray(out, field, isCell, /*allowFallback=*/false);
+    if (!arr) {
+        error = fnErr.isEmpty() ? QStringLiteral("Field '%1' not found along probe line.").arg(field) : fnErr;
+        return false;
+    }
+    vtkDataArray* validMask = out->GetPointData() ? out->GetPointData()->GetArray("vtkValidPointMask") : nullptr;
+
+    const bool si = (deck.unit_mode == coollbm::generic::UnitMode::SI);
+    const QString lenU = si ? QStringLiteral(" (m)") : QStringLiteral(" (lu)");
+    if (xAxisMode == 1) xLabel = QStringLiteral("X") + lenU;
+    else if (xAxisMode == 2) xLabel = QStringLiteral("Y") + lenU;
+    else if (xAxisMode == 3) xLabel = QStringLiteral("Z") + lenU;
+    else xLabel = QStringLiteral("Distance Along Line") + lenU;
+
+    const QString unit = FieldFunctionEngine::fieldUnit(field, deck, userFns);
+    QString compTag;
+    if (arr->GetNumberOfComponents() > 1) {
+        if (component < 0) compTag = QStringLiteral(" (Mag)");
+        else if (component == 0) compTag = QStringLiteral(" (X)");
+        else if (component == 1) compTag = QStringLiteral(" (Y)");
+        else if (component == 2) compTag = QStringLiteral(" (Z)");
+    }
+    yLabel = field + compTag + (unit.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(unit));
+
+    const vtkIdType n = out->GetNumberOfPoints();
+    double pt[3] = {0.0, 0.0, 0.0};
+    for (vtkIdType i = 0; i < n; ++i) {
+        if (validMask && validMask->GetComponent(i, 0) < 0.5) continue;
+        out->GetPoint(i, pt);
+        double xCoord = 0.0;
+        if (xAxisMode == 1) xCoord = pt[0];
+        else if (xAxisMode == 2) xCoord = pt[1];
+        else if (xAxisMode == 3) xCoord = pt[2];
+        else {
+            const double dx = pt[0] - start[0];
+            const double dy = pt[1] - start[1];
+            const double dz = pt[2] - start[2];
+            xCoord = std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        double yVal = 0.0;
+        const int nComp = arr->GetNumberOfComponents();
+        if (nComp > 1 && component < 0) {
+            double s2 = 0.0;
+            for (int c = 0; c < nComp; ++c) {
+                const double cc = arr->GetComponent(i, c);
+                s2 += cc * cc;
+            }
+            yVal = std::sqrt(s2);
+        } else {
+            yVal = arr->GetComponent(i, std::clamp(component, 0, nComp - 1));
+        }
+        if (std::isfinite(xCoord) && std::isfinite(yVal)) {
+            outPts.append(QPointF(xCoord, yVal));
+        }
+    }
+    if (outPts.isEmpty()) {
+        error = QStringLiteral("Line probe lies outside the loaded domain bounds.");
+        return false;
+    }
+    return true;
+}
+
+bool VtkSceneWidget::loadFieldFileSync(const QString& filePath, QString& error) {
+    const QFileInfo fi(filePath);
+    const qint64 curMtime = fi.exists() ? fi.lastModified().toMSecsSinceEpoch() : 0;
+    const qint64 curSize = fi.exists() ? fi.size() : 0;
+    if (datasetCache_.contains(filePath)) {
+        const CachedDataset& cached = datasetCache_[filePath];
+        if (cached.dataset && cached.mtimeMs == curMtime && cached.fileSize == curSize) {
+            fieldGen_.fetch_add(1);
+            activeDataset_ = cached.dataset;
+            augmentedDataset_ = nullptr;
+            activeFieldPath_ = filePath;
+            cacheLru_.removeAll(filePath);
+            cacheLru_.append(filePath);
+            extractFieldMetadata(activeDataset_);
+            return true;
+        }
+        datasetCache_.remove(filePath);
+        cacheLru_.removeAll(filePath);
+    }
+    auto ds = readDatasetFromFile(filePath, error);
     if (!ds) return false;
+    fieldGen_.fetch_add(1);
     activeDataset_ = ds;
     augmentedDataset_ = nullptr;
     activeFieldPath_ = filePath;
     CachedDataset cd;
     cd.dataset = ds;
     cd.estimatedBytes = static_cast<qint64>(ds->GetActualMemorySize()) * 1024LL;
+    cd.mtimeMs = curMtime;
+    cd.fileSize = curSize;
     datasetCache_.insert(filePath, cd);
     cacheLru_.removeAll(filePath);
     cacheLru_.append(filePath);
@@ -1828,11 +2765,11 @@ bool VtkSceneWidget::loadFieldFileSync(const QString& filePath, QString& error) 
 void VtkSceneWidget::loadParticleFileAsync(const QString& filePath) {
     if (filePath.trimmed().isEmpty()) return;
     const quint64 gen = particleGen_.fetch_add(1) + 1;
-    particleWatcher_->setFuture(QtConcurrent::run([this, filePath, gen]() {
+    particleWatcher_->setFuture(QtConcurrent::run([filePath, gen]() {
         AsyncLoadResult res;
         res.generation = gen;
         res.filePath = filePath;
-        res.dataset = readDatasetOnWorker(filePath, res.error);
+        res.dataset = VtkSceneWidget::readDatasetFromFile(filePath, res.error);
         return res;
     }));
 }
@@ -1841,6 +2778,8 @@ void VtkSceneWidget::setSharedDatasets(vtkSmartPointer<vtkDataSet> fieldDs,
                                        const QString& fieldPath,
                                        vtkSmartPointer<vtkDataSet> particleDs,
                                        const QString& particlePath) {
+    fieldGen_.fetch_add(1);
+    particleGen_.fetch_add(1);
     if (activeDataset_.Get() != fieldDs.Get()) {
         activeDataset_ = fieldDs;
         augmentedDataset_ = nullptr;
@@ -1856,11 +2795,14 @@ void VtkSceneWidget::clearLoadedResults() {
     particleGen_.fetch_add(1);
     activeDataset_ = nullptr;
     augmentedDataset_ = nullptr;
+    timeAverageDataset_ = nullptr;
     activeParticles_ = nullptr;
     activeFieldPath_.clear();
     activeParticlePath_.clear();
     availableFields_.clear();
-    scalarBar_->VisibilityOff();
+    datasetCache_.clear();
+    cacheLru_.clear();
+    clearScalarBars();
     safeRender();
 }
 
@@ -1868,6 +2810,9 @@ void VtkSceneWidget::resetCamera() {
     renderer_->ResetCamera();
     renderer_->ResetCameraClippingRange();
     safeRender();
+    if (!suppressCameraSignal_) {
+        emit cameraModified(captureCameraPreset(QStringLiteral("Synced")));
+    }
 }
 
 void VtkSceneWidget::setStandardView(const QString& viewKey) {
@@ -1903,6 +2848,9 @@ void VtkSceneWidget::setStandardView(const QString& viewKey) {
     }
     renderer_->ResetCameraClippingRange();
     safeRender();
+    if (!suppressCameraSignal_) {
+        emit cameraModified(captureCameraPreset(QStringLiteral("Synced")));
+    }
 }
 
 CameraPreset VtkSceneWidget::captureCameraPreset(const QString& name) const {
@@ -1920,6 +2868,14 @@ CameraPreset VtkSceneWidget::captureCameraPreset(const QString& name) const {
 }
 
 void VtkSceneWidget::applyCameraPreset(const CameraPreset& preset) {
+    applyCameraPresetSilently(preset);
+    if (!suppressCameraSignal_) {
+        emit cameraModified(preset);
+    }
+}
+
+void VtkSceneWidget::applyCameraPresetSilently(const CameraPreset& preset) {
+    suppressCameraSignal_ = true;
     if (auto* cam = renderer_->GetActiveCamera()) {
         cam->SetPosition(preset.position[0], preset.position[1], preset.position[2]);
         cam->SetFocalPoint(preset.focalPoint[0], preset.focalPoint[1], preset.focalPoint[2]);
@@ -1930,6 +2886,7 @@ void VtkSceneWidget::applyCameraPreset(const CameraPreset& preset) {
         renderer_->ResetCameraClippingRange();
         safeRender();
     }
+    suppressCameraSignal_ = false;
 }
 
 bool VtkSceneWidget::exportScreenshot(const QString& pngPath,
@@ -1954,11 +2911,27 @@ bool VtkSceneWidget::exportScreenshot(const QString& pngPath,
 
     const bool oldGrad = renderer_->GetGradientBackground();
     const double oldAlpha = renderer_->GetBackgroundAlpha();
+    double oldBg[3] = {0.96, 0.97, 0.98};
+    double oldBg2[3] = {0.81, 0.85, 0.89};
+    renderer_->GetBackground(oldBg);
+    renderer_->GetBackground2(oldBg2);
     if (transparentBackground) {
         renderer_->GradientBackgroundOff();
         renderer_->SetBackgroundAlpha(0.0);
+    } else if (scale > 1 && oldGrad) {
+        // Avoid VTK tiled gradient restart seam when vtkWindowToImageFilter upscales >1x
+        renderer_->GradientBackgroundOff();
+        renderer_->SetBackground(0.55 * oldBg[0] + 0.45 * oldBg2[0],
+                                 0.55 * oldBg[1] + 0.45 * oldBg2[1],
+                                 0.55 * oldBg[2] + 0.45 * oldBg2[2]);
     }
 
+    resyncScalarBarsForViewport();
+    if (scale > 1) {
+        for (auto it = scalarBars_.begin(); it != scalarBars_.end(); ++it) {
+            if (it.value()) it.value()->setExportScaleFactor(scale);
+        }
+    }
     renderWindow_->Render();
     vtkNew<vtkWindowToImageFilter> w2i;
     w2i->SetInput(renderWindow_);
@@ -1967,11 +2940,18 @@ bool VtkSceneWidget::exportScreenshot(const QString& pngPath,
     w2i->ReadFrontBufferOff();
     w2i->Update();
 
-    if (transparentBackground) {
+    if (scale > 1) {
+        for (auto it = scalarBars_.begin(); it != scalarBars_.end(); ++it) {
+            if (it.value()) it.value()->setExportScaleFactor(1);
+        }
+    }
+    if (transparentBackground || (scale > 1 && oldGrad)) {
+        renderer_->SetBackground(oldBg);
+        renderer_->SetBackground2(oldBg2);
         renderer_->SetGradientBackground(oldGrad);
         renderer_->SetBackgroundAlpha(oldAlpha);
-        renderWindow_->Render();
     }
+    renderWindow_->Render();
 
     vtkNew<vtkPNGWriter> writer;
     writer->SetFileName(pngPath.toUtf8().constData());
@@ -2009,18 +2989,27 @@ bool VtkSceneWidget::exportAnimation(const QVector<ResultEntry>& frames,
     QDir().mkpath(framesDir);
 
     int exported = 0;
+    QPointer<VtkSceneWidget> self(this);
     for (int i = 0; i < frames.size(); ++i) {
         QString loadErr;
         if (!loadFieldFileSync(frames[i].absolutePath, loadErr)) continue;
         renderScene(scene, model);
         QCoreApplication::processEvents();
-        const QString pngPath = QDir(framesDir).filePath(QStringLiteral("frame_%1.png").arg(i, 5, 10, QChar('0')));
+        if (!self) {
+            error = QStringLiteral("Animation export cancelled because the scene was closed.");
+            return false;
+        }
+        const QString pngPath = QDir(framesDir).filePath(QStringLiteral("frame_%1.png").arg(exported, 5, 10, QChar('0')));
         QString capErr;
         if (!exportScreenshot(pngPath, width, height, false, capErr)) {
             error = capErr;
             return false;
         }
         ++exported;
+    }
+    if (exported == 0) {
+        error = QStringLiteral("None of the %1 frames could be loaded for animation export.").arg(frames.size());
+        return false;
     }
 
     if (wantsVideo && !ffmpegExe.trimmed().isEmpty() && QFileInfo::exists(ffmpegExe)) {

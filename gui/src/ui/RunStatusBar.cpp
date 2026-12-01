@@ -199,22 +199,22 @@ LeftRunStatusWidget::LeftRunStatusWidget(QWidget* parent)
     setFixedHeight(40);
 
     auto* lay = new QVBoxLayout(this);
-    lay->setContentsMargins(7, 5, 7, 5);
+    lay->setContentsMargins(8, 5, 8, 5);
     lay->setSpacing(4);
 
     auto* topRow = new QHBoxLayout();
     topRow->setContentsMargins(0, 0, 0, 0);
-    topRow->setSpacing(5);
+    topRow->setSpacing(6);
     dot_ = new StatusDot(this);
-    stageLabel_ = new QLabel(QStringLiteral("Idle"), this);
+    stageLabel_ = new QLabel(QStringLiteral("Solver"), this);
     stageLabel_->setStyleSheet(QStringLiteral("font-weight: 600; font-size: 11px;"));
     metricLabel_ = new QLabel(QStringLiteral("Ready"), this);
     metricLabel_->setObjectName(QStringLiteral("mutedLabel"));
     metricLabel_->setStyleSheet(QStringLiteral("font-size: 11px;"));
     metricLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     topRow->addWidget(dot_, 0, Qt::AlignVCenter);
-    topRow->addWidget(stageLabel_);
-    topRow->addWidget(metricLabel_, 1);
+    topRow->addWidget(stageLabel_, 0, Qt::AlignVCenter);
+    topRow->addWidget(metricLabel_, 1, Qt::AlignVCenter);
     lay->addLayout(topRow);
 
     progressBar_ = new QProgressBar(this);
@@ -225,6 +225,7 @@ LeftRunStatusWidget::LeftRunStatusWidget(QWidget* parent)
     lay->addWidget(progressBar_);
 
     applyTheme(ThemeMode::Siemens);
+    setVisible(false);
 }
 
 void LeftRunStatusWidget::applyTheme(ThemeMode mode) {
@@ -233,7 +234,7 @@ void LeftRunStatusWidget::applyTheme(ThemeMode mode) {
     const QColor border = ThemeManager::panelBorder(s);
     const bool dark = s.base.lightnessF() < 0.45;
     const QColor track = mixColors(s.base, s.text, dark ? 0.24 : 0.12);
-    if (stageLabel_->text() == QStringLiteral("Idle")) {
+    if (stageLabel_->text() == QStringLiteral("Solver")) {
         dot_->setColor(s.muted);
     }
     setStyleSheet(QStringLiteral(
@@ -244,14 +245,17 @@ void LeftRunStatusWidget::applyTheme(ThemeMode mode) {
 }
 
 void LeftRunStatusWidget::resetStages() {
-    stageLabel_->setText(QStringLiteral("Idle"));
-    metricLabel_->setText(QStringLiteral("Ready"));
+    stageLabel_->setText(QStringLiteral("Preparing"));
+    metricLabel_->setText(QStringLiteral("Starting..."));
     progressBar_->setValue(0);
-    dot_->setColor(ThemeManager::spec(themeMode_).muted);
+    dot_->setColor(ThemeManager::spec(themeMode_).highlight);
+    setVisible(true);
 }
 
 void LeftRunStatusWidget::updateStage(const QString& stage, const QString& state) {
-    stageLabel_->setText(QStringLiteral("%1 (%2)").arg(stage, state));
+    QString cleanState = state;
+    if (!cleanState.isEmpty()) cleanState[0] = cleanState[0].toUpper();
+    stageLabel_->setText(cleanState.isEmpty() ? stage : QStringLiteral("%1 - %2").arg(stage, cleanState));
     if (state == QStringLiteral("running")) {
         dot_->setColor(ThemeManager::spec(themeMode_).highlight);
     } else if (state == QStringLiteral("paused")) {
@@ -263,6 +267,7 @@ void LeftRunStatusWidget::updateStage(const QString& stage, const QString& state
     } else {
         dot_->setColor(ThemeManager::spec(themeMode_).muted);
     }
+    setVisible(true);
 }
 
 void LeftRunStatusWidget::updateProgress(const SolverProgressInfo& info) {
@@ -274,9 +279,14 @@ void LeftRunStatusWidget::updateTelemetry(const LiveTelemetry& sample) {
     stageLabel_->setText(QStringLiteral("Step %1 / %2")
                              .arg(static_cast<qulonglong>(sample.step))
                              .arg(static_cast<qulonglong>(sample.totalSteps)));
-    metricLabel_->setText(QStringLiteral("%1 MLUPS | ETA %2")
-                              .arg(sample.mlups, 0, 'f', 1)
-                              .arg(formatEta(sample.etaS)));
+    QString metric = QStringLiteral("%1 MLUPS | ETA %2")
+                         .arg(sample.mlups, 0, 'f', 1)
+                         .arg(formatEta(sample.etaS));
+    if (sample.hasForces) {
+        metric = QStringLiteral("Fx %1 N | %2").arg(sample.forceX, 0, 'g', 4).arg(metric);
+    }
+    metricLabel_->setText(metric);
+    setVisible(true);
 }
 
 void LeftRunStatusWidget::setSummaryText(const QString& text) {
@@ -345,7 +355,7 @@ protected:
         QColor fill = QColor::fromHsvF(steppedH, steppedS, steppedV);
         if (percent_ >= 90.0) fill = QColor("#c43d3d");
 
-        const QRect barRect(2, 3, width() - 4, 7);
+        const QRect barRect(2, 4, width() - 4, 6);
         p.fillRect(barRect, track);
         if (available_ && percent_ > 0.5) {
             const int fillW = std::max(1, qRound(barRect.width() * (percent_ / 100.0)));
@@ -365,7 +375,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// RunStatusBar (Slim 20px industrial bottom bar)
+// RunStatusBar (Slim 22px aligned bottom status bar)
 // ---------------------------------------------------------------------------
 RunStatusBar::RunStatusBar(QWidget* parent)
     : QStatusBar(parent)
@@ -373,9 +383,22 @@ RunStatusBar::RunStatusBar(QWidget* parent)
     , hwWatcher_(new QFutureWatcher<HardwareSnapshot>(this)) {
     setSizeGripEnabled(false);
 
-    messageLabel_ = new QLabel(QStringLiteral("Ready"), this);
-    messageLabel_->setStyleSheet(QStringLiteral("font-size: 11px; padding-left: 6px;"));
+    messageLabel_ = new QLabel(QString(), this);
+    messageLabel_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    messageLabel_->setContentsMargins(6, 0, 0, 0);
     addWidget(messageLabel_, 1);
+
+    taskLabel_ = new QLabel(QString(), this);
+    taskLabel_->setObjectName(QStringLiteral("mutedLabel"));
+    taskLabel_->setVisible(false);
+    addPermanentWidget(taskLabel_);
+
+    taskProgress_ = new QProgressBar(this);
+    taskProgress_->setFixedSize(96, 10);
+    taskProgress_->setTextVisible(false);
+    taskProgress_->setRange(0, 100);
+    taskProgress_->setVisible(false);
+    addPermanentWidget(taskProgress_);
 
     auto* perfHost = new QWidget(this);
     auto* lay = new QHBoxLayout(perfHost);
@@ -384,10 +407,11 @@ RunStatusBar::RunStatusBar(QWidget* parent)
 
     auto addGauge = [&](const QString& lbl, int idx, bool clickable) -> MiniGaugeBar* {
         auto* tag = new QLabel(lbl, perfHost);
-        tag->setStyleSheet(QStringLiteral("font-size: 10px; padding-left: 4px;"));
+        tag->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        tag->setContentsMargins(6, 0, 0, 0);
         auto* bar = new MiniGaugeBar(lbl, idx, clickable, perfHost);
-        lay->addWidget(tag);
-        lay->addWidget(bar);
+        lay->addWidget(tag, 0, Qt::AlignVCenter);
+        lay->addWidget(bar, 0, Qt::AlignVCenter);
         return bar;
     };
 
@@ -422,6 +446,31 @@ void RunStatusBar::setWorkspacePath(const QString& path) {
 
 void RunStatusBar::setStatusSummary(const QString& text) {
     messageLabel_->setText(text);
+}
+
+void RunStatusBar::setBackgroundTask(const QString& label, int percent) {
+    if (taskLabel_) {
+        taskLabel_->setText(label);
+        taskLabel_->setVisible(true);
+    }
+    if (taskProgress_) {
+        if (percent < 0) {
+            taskProgress_->setRange(0, 0); // indeterminate busy pulse
+        } else {
+            taskProgress_->setRange(0, 100);
+            taskProgress_->setValue(qBound(0, percent, 100));
+        }
+        taskProgress_->setVisible(true);
+    }
+}
+
+void RunStatusBar::clearBackgroundTask() {
+    if (taskLabel_) taskLabel_->setVisible(false);
+    if (taskProgress_) {
+        taskProgress_->setRange(0, 100);
+        taskProgress_->setValue(0);
+        taskProgress_->setVisible(false);
+    }
 }
 
 void RunStatusBar::applyTheme(ThemeMode mode) {

@@ -1,7 +1,9 @@
 #pragma once
 
+#include "model/ResultCatalog.hpp"
 #include "model/SimulationModel.hpp"
 #include "runner/PluginEcosystem.hpp"
+#include "runner/SolverController.hpp"
 #include "viz/VtkSceneWidget.hpp"
 
 #include <QColor>
@@ -27,6 +29,9 @@ public:
     explicit PropertyInspectorWidget(QWidget* parent = nullptr);
 
     void setContextData(const QVector<LoadedFieldInfo>& fields, const QVector<DiscoveredPlugin>& plugins);
+    void setLiveTelemetry(const LiveTelemetry& sample);
+    void clearLiveTelemetry();
+    void setCheckpointInfo(const CheckpointInfo& info);
     void inspectNode(const QString& nodeKey, const SimulationModel& model);
     QString currentNodeKey() const { return currentNodeKey_; }
 
@@ -51,11 +56,20 @@ signals:
     void applyCameraPresetRequested(int index);
     void deleteCameraPresetRequested(int index);
     void importColorMapRequested();
+    void editColorMapsRequested(const QString& preferredName);
+    void editDisplayerLegendRequested(const QString& sceneId, const QString& displayerId);
+    void applyPercentileRangeRequested(const QString& sceneId, const QString& displayerId, double lowPct, double highPct);
     void discoverPluginsRequested();
     void runPluginJobRequested(const PluginJobSpec& job);
     void runParametricBatchRequested();
     void exportHpcRequested();
     void openToolTabRequested(const QString& toolKey);
+    void evaluateReportRequested(const QString& reportId);
+    void addFieldFunctionRequested();
+    void editFieldFunctionRequested(const QString& fnId);
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
     void resetGrid(const QString& title);
@@ -74,18 +88,24 @@ private:
     void addFile(const QString& label, const QString& path, const QString& filter, std::function<void(const QString&)> onChanged);
     void addColor(const QString& label, const QColor& color, std::function<void(const QColor&)> onChanged);
     void addColorMap(const QString& label, const QString& currentMap, std::function<void(const QString&)> onChanged);
-    void addAction(const QString& label, const QString& buttonText, std::function<void()> onClick);
+    void addPicker(const QString& label, const QString& displayText, const QString& tooltip, std::function<void()> onTrigger);
 
     QStringList allFieldFunctionNames() const;
     QString formatPartRefsSummary(const QStringList& refs) const;
 
     QLabel* titleLabel_ = nullptr;
     QTableWidget* grid_ = nullptr;
+    bool resizingSplit_ = false;
+    int resizeStartX_ = 0;
+    int resizeStartCol0_ = 138;
 
     QString currentNodeKey_;
     SimulationModel model_;
     QVector<LoadedFieldInfo> availableFields_;
     QVector<DiscoveredPlugin> discoveredPlugins_;
+    bool hasLiveTelemetry_ = false;
+    LiveTelemetry lastTelemetry_;
+    CheckpointInfo checkpointInfo_;
 };
 
 } // namespace coollbm::gui

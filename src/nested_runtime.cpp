@@ -235,7 +235,7 @@ void copy_face_to_plane(const OwnedFaceDomain& face,
 #ifdef TEMPERATURE
             plane.temperature[global] = has_temp ? domain.fields().temperature[local] : 1.0f;
 #endif
-            plane.flags[global] = domain.fields().flags[local];
+            plane.flags[global] = static_cast<unsigned char>(domain.fields().flags[local] & ~CELL_RT_HINT_MASK);
         }
     }
 }
@@ -542,9 +542,20 @@ struct NestedDeviceFace {
                             std::vector<OwnedFaceDomain>& upper_donor,
                             std::vector<OwnedFaceDomain>& upper_ghost,
                             std::vector<OwnedFaceDomain>& lower_donor,
-                            std::vector<OwnedFaceDomain>& lower_ghost) {
-        if (!upper.solver || !lower.solver ||
-            upper.solver->distributed() || lower.solver->distributed()) return false;
+                            std::vector<OwnedFaceDomain>& lower_ghost,
+                            const bool allow_distributed = false) {
+        if (!upper.solver || !lower.solver) return false;
+        const bool dist = upper.solver->distributed();
+        if (dist != lower.solver->distributed()) return false;
+        if (dist) {
+            if (!allow_distributed) return false;
+            if (upper.solver->grid().split(2u) != 1u || lower.solver->grid().split(2u) != 1u ||
+                upper.solver->grid().split(0u) != lower.solver->grid().split(0u) ||
+                upper.solver->grid().split(1u) != lower.solver->grid().split(1u) ||
+                upper.solver->owned_subdomain() != lower.solver->owned_subdomain()) {
+                return false;
+            }
+        }
         if (lower.solver->grid().size(0u) != 2u * upper.solver->grid().size(0u) ||
             lower.solver->grid().size(1u) != 2u * upper.solver->grid().size(1u)) return false;
         upper_donor = owned_face_domains(*upper.solver, upper.physical_first_z);
@@ -644,9 +655,16 @@ void NestedMacroPlaneBridge::exchange(NestedLbmLevel& upper,
                 pair.status_dirty = true;
             }
         }
-        if (any_flags_changed && (upper.solver->grid().any_split() || lower.solver->grid().any_split())) {
-            upper.solver->publish_flags();
-            lower.solver->publish_flags();
+        if (any_flags_changed) {
+            if (upper.solver->grid().any_split() || lower.solver->grid().any_split()) {
+                upper.solver->publish_flags();
+                lower.solver->publish_flags();
+            } else {
+                upper.solver->bake_flag_hints();
+                lower.solver->bake_flag_hints();
+                upper.solver->synchronize();
+                lower.solver->synchronize();
+            }
         }
         return;
     }
@@ -749,6 +767,11 @@ struct NestedVolumetricPair {
     gpu::Launch pack_stage;
     gpu::Launch unpack_stage;
     gpu::Launch apply_s1;
+    CUevent ev_upper_done = nullptr;
+    CUevent ev_lower_done = nullptr;
+    CUevent ev_stage_read = nullptr;
+    CUevent ev_status_done = nullptr;
+    bool status_async_pending = false;
     uint push_timing_slot = 0u;
     uint stage_timing_slot = 0u;
     uint apply_timing_slot = 0u;
@@ -756,13 +779,66 @@ struct NestedVolumetricPair {
     uint c_ny = 0u;
     uint border_stride_comp = 0u;
     bool status_dirty = false;
+
+    NestedVolumetricPair() = default;
+    NestedVolumetricPair(const NestedVolumetricPair&) = delete;
+    NestedVolumetricPair& operator=(const NestedVolumetricPair&) = delete;
+    NestedVolumetricPair(NestedVolumetricPair&& o) noexcept
+        : upper_domain(o.upper_domain), lower_domain(o.lower_domain),
+          status(std::move(o.status)), stage_mom(std::move(o.stage_mom)),
+          stage_closed(std::move(o.stage_closed)), stage_temp(std::move(o.stage_temp)),
+          to_upper(std::move(o.to_upper)), to_lower(std::move(o.to_lower)),
+          from_upper(std::move(o.from_upper)), from_lower(std::move(o.from_lower)),
+          prepare(std::move(o.prepare)), push_down(std::move(o.push_down)),
+          stage_s0(std::move(o.stage_s0)), pack_stage(std::move(o.pack_stage)),
+          unpack_stage(std::move(o.unpack_stage)), apply_s1(std::move(o.apply_s1)),
+          ev_upper_done(o.ev_upper_done), ev_lower_done(o.ev_lower_done),
+          ev_stage_read(o.ev_stage_read), ev_status_done(o.ev_status_done),
+          status_async_pending(o.status_async_pending),
+          push_timing_slot(o.push_timing_slot), stage_timing_slot(o.stage_timing_slot),
+          apply_timing_slot(o.apply_timing_slot), c_nx(o.c_nx), c_ny(o.c_ny),
+          border_stride_comp(o.border_stride_comp), status_dirty(o.status_dirty) {
+        o.upper_domain = nullptr;
+        o.lower_domain = nullptr;
+        o.ev_upper_done = nullptr;
+        o.ev_lower_done = nullptr;
+        o.ev_stage_read = nullptr;
+        o.ev_status_done = nullptr;
+        o.status_async_pending = false;
+    }
+    ~NestedVolumetricPair() {
+        if (upper_domain != nullptr) {
+            gpu::make_current(upper_domain->device().context());
+            if (ev_upper_done != nullptr) cuEventDestroy(ev_upper_done);
+            if (ev_lower_done != nullptr) cuEventDestroy(ev_lower_done);
+            if (ev_stage_read != nullptr) cuEventDestroy(ev_stage_read);
+            if (ev_status_done != nullptr) cuEventDestroy(ev_status_done);
+        }
+    }
 };
 
 struct NestedVolumetricFace {
     std::vector<NestedVolumetricPair> pairs;
     std::uint32_t split_x = 1u;
     std::uint32_t split_y = 1u;
+    bool distributed = false;
+    std::uint32_t owned_subdomain = 0u;
     bool first_prepare = true;
+    const coollbm::solver::Solver* key_upper_solver = nullptr;
+    const coollbm::solver::Solver* key_lower_solver = nullptr;
+    std::uint32_t key_upper_phys_first = 0u;
+    std::uint32_t key_upper_lower_ghost = 0u;
+    std::uint32_t key_lower_phys_end = 0u;
+    std::uint32_t key_lower_upper_ghost = 0u;
+
+    bool matches_levels(const NestedLbmLevel& upper, const NestedLbmLevel& lower) const noexcept {
+        return key_upper_solver == upper.solver &&
+               key_lower_solver == lower.solver &&
+               key_upper_phys_first == upper.physical_first_z &&
+               key_upper_lower_ghost == upper.lower_ghost_z &&
+               key_lower_phys_end == lower.physical_end_z &&
+               key_lower_upper_ghost == lower.upper_ghost_z;
+    }
 
     bool matches(const std::vector<OwnedFaceDomain>& upper_donor,
                  const std::vector<OwnedFaceDomain>& lower_donor) const {
@@ -774,13 +850,30 @@ struct NestedVolumetricFace {
         return true;
     }
 
-    NestedVolumetricFace(const std::vector<OwnedFaceDomain>& upper_donor,
+    void verify_pending_status() {
+        for (auto& pair : pairs) {
+            if (!pair.status_async_pending) continue;
+            pair.status_async_pending = false;
+            gpu::make_current(pair.upper_domain->device().context());
+            gpu::check(cuEventSynchronize(pair.ev_status_done), "cuEventSynchronize(nested vol status)");
+            nested_require(pair.status[0] == 0u, "non-finite population at volumetric interface");
+        }
+    }
+
+    NestedVolumetricFace(const NestedLbmLevel& upper,
+                         const NestedLbmLevel& lower,
+                         const std::vector<OwnedFaceDomain>& upper_donor,
                          const std::vector<OwnedFaceDomain>& upper_ghost,
                          const std::vector<OwnedFaceDomain>& lower_donor,
                          const std::vector<OwnedFaceDomain>& lower_ghost,
                          const std::uint32_t dx_split,
                          const std::uint32_t dy_split)
-        : split_x(dx_split), split_y(dy_split) {
+        : split_x(dx_split), split_y(dy_split),
+          distributed(upper.solver->distributed()),
+          owned_subdomain(upper.solver->owned_subdomain()),
+          key_upper_solver(upper.solver), key_lower_solver(lower.solver),
+          key_upper_phys_first(upper.physical_first_z), key_upper_lower_ghost(upper.lower_ghost_z),
+          key_lower_phys_end(lower.physical_end_z), key_lower_upper_ghost(lower.upper_ghost_z) {
         pairs.reserve(upper_donor.size());
         const bool any_xy_split = split_x > 1u || split_y > 1u;
         for (std::size_t i = 0u; i < upper_donor.size(); ++i) {
@@ -789,6 +882,11 @@ struct NestedVolumetricFace {
             pair.lower_domain = lower_donor[i].domain;
             auto& c = *pair.upper_domain;
             auto& f = *pair.lower_domain;
+            gpu::make_current(c.device().context());
+            gpu::check(cuEventCreate(&pair.ev_upper_done, CU_EVENT_DISABLE_TIMING), "cuEventCreate(nested upper)");
+            gpu::check(cuEventCreate(&pair.ev_lower_done, CU_EVENT_DISABLE_TIMING), "cuEventCreate(nested lower)");
+            gpu::check(cuEventCreate(&pair.ev_stage_read, CU_EVENT_DISABLE_TIMING), "cuEventCreate(nested stage)");
+            gpu::check(cuEventCreate(&pair.ev_status_done, CU_EVENT_DISABLE_TIMING), "cuEventCreate(nested status)");
             const ulong c_inner_count = (ulong)upper_donor[i].nx * (ulong)upper_donor[i].ny;
             const ulong f_inner_count = 4ull * c_inner_count;
             const ulong cp = (ulong)c.extent(0u) * (ulong)c.extent(1u);
@@ -884,6 +982,28 @@ struct NestedVolumetricFace {
         for (uint axis = 0u; axis < 2u; ++axis) {
             const uint split = axis == 0u ? split_x : split_y;
             if (split <= 1u) continue;
+            if (distributed) {
+                auto& pair = pairs.front();
+                const uint len = axis == 0u ? pair.c_ny : pair.c_nx;
+                const ulong elems = (ulong)len * (ulong)pair.border_stride_comp;
+                const std::uint64_t bytes = elems * sizeof(float);
+                pair.pack_stage.over(len).bind(0u, axis).submit();
+                pair.to_upper.download_async(0u, elems);
+                pair.to_lower.download_async(0u, elems);
+                pair.upper_domain->synchronize();
+                const int upper_rank = (int)key_upper_solver->grid().upper_neighbour(owned_subdomain, axis);
+                const int lower_rank = (int)key_upper_solver->grid().lower_neighbour(owned_subdomain, axis);
+                const int tag = 240 + (int)axis * 2;
+                mpi_exchange_halo_pair_bytes(
+                    pair.to_upper.data(), pair.to_lower.data(), bytes,
+                    upper_rank, lower_rank,
+                    pair.from_upper.data(), pair.from_lower.data(),
+                    tag, tag + 1);
+                pair.from_upper.upload_async(0u, elems);
+                pair.from_lower.upload_async(0u, elems);
+                pair.unpack_stage.over(len).bind(0u, axis).submit();
+                continue;
+            }
             for (auto& pair : pairs) {
                 const uint len = axis == 0u ? pair.c_ny : pair.c_nx;
                 pair.pack_stage.over(len).bind(0u, axis).submit();
@@ -924,22 +1044,33 @@ struct NestedVolumetricFace {
 };
 
 bool NestedVolumetricBridge::supported(NestedLbmLevel& upper, NestedLbmLevel& lower) {
+    if (upper.lower_vol_cache && upper.lower_vol_cache->matches_levels(upper, lower)) {
+        return true;
+    }
     std::vector<OwnedFaceDomain> ud, ug, ld, lg;
-    return NestedDeviceFace::match_pairs(upper, lower, ud, ug, ld, lg);
+    return NestedDeviceFace::match_pairs(upper, lower, ud, ug, ld, lg, /*allow_distributed=*/true);
 }
 
 void NestedVolumetricBridge::exchange(NestedLbmLevel& upper,
                                       NestedLbmLevel& lower,
                                       const NestedExchangePhase phase) {
-    std::vector<OwnedFaceDomain> upper_donor, upper_ghost, lower_donor, lower_ghost;
-    nested_require(
-        NestedDeviceFace::match_pairs(upper, lower, upper_donor, upper_ghost, lower_donor, lower_ghost),
-        "volumetric interface currently requires aligned same-device subdomains");
+    if (phase == NestedExchangePhase::AfterFinerStep &&
+        upper.solver != nullptr && lower.solver != nullptr &&
+        lower.solver->time() == 2ull * upper.solver->time()) {
+        return;
+    }
     auto& face = upper.lower_vol_cache;
-    if (!face || !face->matches(upper_donor, lower_donor)) {
-        face = std::make_shared<NestedVolumetricFace>(
-            upper_donor, upper_ghost, lower_donor, lower_ghost,
-            upper.solver->grid().split(0u), upper.solver->grid().split(1u));
+    if (!face || !face->matches_levels(upper, lower)) {
+        std::vector<OwnedFaceDomain> upper_donor, upper_ghost, lower_donor, lower_ghost;
+        nested_require(
+            NestedDeviceFace::match_pairs(upper, lower, upper_donor, upper_ghost, lower_donor, lower_ghost,
+                                          /*allow_distributed=*/true),
+            "volumetric interface currently requires aligned same-device subdomains");
+        if (!face || !face->matches(upper_donor, lower_donor)) {
+            face = std::make_shared<NestedVolumetricFace>(
+                upper, lower, upper_donor, upper_ghost, lower_donor, lower_ghost,
+                upper.solver->grid().split(0u), upper.solver->grid().split(1u));
+        }
     }
 
     const std::uint64_t t_c = upper.solver->time();
@@ -963,9 +1094,21 @@ void NestedVolumetricBridge::exchange(NestedLbmLevel& upper,
                 pair.status_dirty = true;
             }
         }
-        if (any_changed && (upper.solver->grid().any_split() || lower.solver->grid().any_split())) {
-            upper.solver->publish_flags();
-            lower.solver->publish_flags();
+        if (face->distributed) {
+            std::uint64_t changed = any_changed ? 1u : 0u;
+            mpi_allreduce_sum_uint64(&changed, 1u);
+            any_changed = (changed != 0u);
+        }
+        if (any_changed) {
+            if (upper.solver->grid().any_split() || lower.solver->grid().any_split()) {
+                upper.solver->publish_flags();
+                lower.solver->publish_flags();
+            } else {
+                upper.solver->bake_flag_hints();
+                lower.solver->bake_flag_hints();
+                upper.solver->synchronize();
+                lower.solver->synchronize();
+            }
         }
         return;
     }
@@ -973,41 +1116,53 @@ void NestedVolumetricBridge::exchange(NestedLbmLevel& upper,
     if (phase == NestedExchangePhase::BeforeFinerStep) {
         const uint substep = (uint)(t_f - 2ull * t_c);
         nested_require(substep <= 1u, "volumetric BeforeFinerStep subcycling phase mismatch");
-        for (auto& pair : face->pairs) pair.lower_domain->synchronize();
         for (auto& pair : face->pairs) {
-            pair.push_down.bind(pair.push_timing_slot, c_next_odd, f_next_odd, substep).submit();
-            pair.status.download_async();
-        }
-        for (auto& pair : face->pairs) {
-            pair.upper_domain->synchronize();
-            nested_require(pair.status[0] == 0u, "non-finite population during volumetric coarse->fine push");
+            const gpu::Device& c_dev = pair.upper_domain->device();
+            const gpu::Device& f_dev = pair.lower_domain->device();
+            gpu::make_current(c_dev.context());
+            if (substep == 0u) {
+                // Wait for upper's coarse populations before pushing down on lower's stream.
+                gpu::check(cuEventRecord(pair.ev_upper_done, c_dev.stream()), "cuEventRecord(nested push upper)");
+                gpu::check(cuStreamWaitEvent(f_dev.stream(), pair.ev_upper_done, 0u), "cuStreamWaitEvent(nested push lower)");
+            }
+            pair.push_down.bind(pair.push_timing_slot, c_next_odd, f_next_odd, substep).submit_on(f_dev.stream());
         }
         return;
     }
 
     if (phase == NestedExchangePhase::AfterFinerStep) {
-        if (t_f == 2ull * t_c) return;
         const uint substep = (uint)(t_f - 2ull * t_c - 1ull);
         nested_require(substep <= 1u, "volumetric AfterFinerStep subcycling phase mismatch");
-        for (auto& pair : face->pairs) pair.lower_domain->synchronize();
         if (substep == 0u) {
             for (auto& pair : face->pairs) {
+                const gpu::Device& c_dev = pair.upper_domain->device();
+                const gpu::Device& f_dev = pair.lower_domain->device();
+                gpu::make_current(c_dev.context());
+                gpu::check(cuEventRecord(pair.ev_lower_done, f_dev.stream()), "cuEventRecord(nested stage0 lower)");
+                gpu::check(cuStreamWaitEvent(c_dev.stream(), pair.ev_lower_done, 0u), "cuStreamWaitEvent(nested stage0 upper)");
                 pair.stage_s0.bind(pair.stage_timing_slot, f_next_odd).submit();
-                pair.status.download_async();
+                // Release lower_stream as soon as stage_s0 finishes reading f_fi so
+                // exchange_stage_halo() overlaps with fine substep 1.
+                gpu::check(cuEventRecord(pair.ev_stage_read, c_dev.stream()), "cuEventRecord(nested stage0 read)");
+                gpu::check(cuStreamWaitEvent(f_dev.stream(), pair.ev_stage_read, 0u), "cuStreamWaitEvent(nested stage0 release)");
             }
             face->exchange_stage_halo();
-            for (auto& pair : face->pairs) {
-                pair.upper_domain->synchronize();
-                nested_require(pair.status[0] == 0u, "non-finite population during volumetric fine->coarse stage");
-            }
         } else {
+            // Verify sticky error status from the previous coarse step (0 us wait).
+            face->verify_pending_status();
             for (auto& pair : face->pairs) {
+                const gpu::Device& c_dev = pair.upper_domain->device();
+                const gpu::Device& f_dev = pair.lower_domain->device();
+                gpu::make_current(c_dev.context());
+                gpu::check(cuEventRecord(pair.ev_lower_done, f_dev.stream()), "cuEventRecord(nested apply1 lower)");
+                gpu::check(cuStreamWaitEvent(c_dev.stream(), pair.ev_lower_done, 0u), "cuStreamWaitEvent(nested apply1 upper)");
                 pair.apply_s1.bind(pair.apply_timing_slot, c_next_odd, f_next_odd).submit();
+                // Order next coarse step's lower stream after apply_s1 finishes reading f_fi.
+                gpu::check(cuEventRecord(pair.ev_upper_done, c_dev.stream()), "cuEventRecord(nested apply1 upper)");
+                gpu::check(cuStreamWaitEvent(f_dev.stream(), pair.ev_upper_done, 0u), "cuStreamWaitEvent(nested apply1 lower)");
                 pair.status.download_async();
-            }
-            for (auto& pair : face->pairs) {
-                pair.upper_domain->synchronize();
-                nested_require(pair.status[0] == 0u, "non-finite population during volumetric fine->coarse apply");
+                gpu::check(cuEventRecord(pair.ev_status_done, c_dev.stream()), "cuEventRecord(nested status)");
+                pair.status_async_pending = true;
             }
         }
         return;
@@ -1068,15 +1223,35 @@ void NestedLbmScheduler::initialize() {
     initialized_ = true;
 }
 
-void NestedLbmScheduler::advance_recursive(const std::size_t level_index) {
+void NestedLbmScheduler::restore_clock(const std::uint64_t coarse_step) {
+    coarse_step_count_ = coarse_step;
+    physical_time_si_ = levels_.empty()
+        ? 0.0
+        : static_cast<double>(coarse_step) * levels_.front().dt_si;
+    for (std::size_t i = 0u; i < level_time_si_.size(); ++i) {
+        level_time_si_[i] = physical_time_si_;
+    }
+}
+
+void NestedLbmScheduler::advance_recursive(const std::size_t level_index,
+                                           const bool final_common_time) {
     NestedLbmLevel& level = levels_[level_index];
     if (level_index + 1u < levels_.size()) {
         const std::uint32_t child_steps = levels_[level_index + 1u].refinement_to_parent;
         for (std::uint32_t child_step = 0u; child_step < child_steps; ++child_step) {
+            const bool child_final = final_common_time && (child_step + 1u == child_steps);
             call_interface(level_index, NestedExchangePhase::BeforeFinerStep);
-            advance_recursive(level_index + 1u);
+            advance_recursive(level_index + 1u, child_final);
             call_interface(level_index, NestedExchangePhase::AfterFinerStep);
         }
+    }
+
+    const bool suppress_intermediate_macros =
+        !final_common_time && !after_step_hook_ &&
+        level_index > 0u && levels_[level_index - 1u].lower_vol_cache != nullptr;
+    const bool saved_write_macros = level.solver->step_writes_macros();
+    if (suppress_intermediate_macros && saved_write_macros) {
+        level.solver->set_step_writes_macros(false);
     }
 
     if (before_step_hook_)
@@ -1085,11 +1260,15 @@ void NestedLbmScheduler::advance_recursive(const std::size_t level_index) {
     level_time_si_[level_index] += level.dt_si;
     if (after_step_hook_)
         after_step_hook_(level, level_time_si_[level_index], level.solver->time());
+
+    if (suppress_intermediate_macros && saved_write_macros) {
+        level.solver->set_step_writes_macros(true);
+    }
 }
 
 void NestedLbmScheduler::advance_one_coarse_step() {
     if (!initialized_) initialize();
-    advance_recursive(0u);
+    advance_recursive(0u, /*final_common_time=*/true);
     // Preserve the fully prepared common-time interface state after the
     // parent advance.  The bridge itself remains the strict 4:1 arithmetic
     // restriction plus constant fine copy used by the existing solver path.
@@ -1106,6 +1285,9 @@ void NestedLbmScheduler::advance_one_coarse_step() {
 
 void NestedLbmScheduler::finish() {
     for (NestedLbmLevel& level : levels_) level.solver->synchronize();
+    for (NestedLbmLevel& level : levels_) {
+        if (level.lower_vol_cache) level.lower_vol_cache->verify_pending_status();
+    }
 }
 
 void NestedRunDriver::initialize() {

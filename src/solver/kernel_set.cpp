@@ -190,7 +190,7 @@ void add_physics(DeviceConfigBuilder& d, const FeatureSet& f, const Transport& t
 
 // Threads per block of stream_collide; COOLLBM_STREAM_BLOCK_SIZE overrides the
 // default for tuning experiments.
-uint stream_collide_threads() {
+uint configured_stream_block_size() {
 	uint threads = gpu::default_block_size;
 	if(const char* const text = coollbm_getenv("COOLLBM_STREAM_BLOCK_SIZE", "CULBM_STREAM_BLOCK_SIZE")) {
 		char* end = nullptr;
@@ -199,6 +199,11 @@ uint stream_collide_threads() {
 		if(!valid) fatal_error("COOLLBM_STREAM_BLOCK_SIZE must be a multiple of 32 in [32, 1024].");
 		threads = (uint)requested;
 	}
+	return threads;
+}
+
+uint stream_collide_threads() {
+	const uint threads = configured_stream_block_size();
 	log_info("stream_collide runs with "+to_string(threads)+" threads per block.");
 	return threads;
 }
@@ -221,6 +226,11 @@ string kernel_definitions(const Placement& placement, const Decomposition& grid,
 	DeviceConfigBuilder d;
 	add_geometry(d, placement, grid);
 	add_lattice(d, features, transport);
+	const uint max_q = std::max(features.velocity_set,
+		features.temperature_enabled ? features.temperature_set : 0u);
+	const bool ddf_fits_u32 = placement.cells()<=(ulong)max_uint/(ulong)std::max(max_q, 1u);
+	d.alias("ddf_idx_t", ddf_fits_u32 ? "uint" : "ulong");
+	d.u32("stream_block_size", configured_stream_block_size());
 	add_physics(d, features, transport);
 	return d.build();
 }
@@ -274,8 +284,16 @@ KernelSet::KernelSet(const gpu::Device& device, FieldSet& fields, const FeatureS
 	if(temperature_) {
 		outlet_ = gpu::Launch(device, "update_temperature_outlet");
 		outlet_.push(fields.thermal_ddf, fields.temperature, fields.flags, t, outlet_face);
-		free_slip_ = gpu::Launch(device, "coollbm_update_free_slip_boundaries", cells_);
-		free_slip_.push(fields.density, fields.velocity, fields.temperature, fields.flags, (uint)0u);
+		free_slip_ = gpu::Launch(device, "coollbm_update_free_slip_boundaries");
+		free_slip_.push(fields.density, fields.velocity, fields.temperature, fields.flags, (uint)0u, (uint)0u);
+	}
+
+	has_flag_hints_ = wm.enabled || surface_ibm_ || (subgrid_ && wm.sgs);
+	if(has_flag_hints_) {
+		bake_flag_hints_ = gpu::Launch(device, "coollbm_bake_flag_hints", cells_);
+		bake_flag_hints_.push(fields.flags);
+		if(surface_ibm_) bake_flag_hints_.push(fields.ibm_mask);
+		if(wm.sgs) bake_flag_hints_.push(fields.wall_columns);
 	}
 
 	if(subgrid_) {
@@ -302,6 +320,10 @@ KernelSet::KernelSet(const gpu::Device& device, FieldSet& fields, const FeatureS
 
 void KernelSet::init_damping_tables() {
 	if(has_damping_tables_) damping_init_.submit();
+}
+
+void KernelSet::bake_flag_hints() {
+	if(has_flag_hints_) bake_flag_hints_.submit();
 }
 
 void KernelSet::initialize(const BodyForces& forces, const uint read_force_field) {
@@ -350,9 +372,23 @@ void KernelSet::temperature_outlet(const ulong t, const int face, const ulong fa
 	outlet_.over(face_cells).bind(3u, t, face).submit();
 }
 
-void KernelSet::free_slip(const uint face_mask) {
-	if(!temperature_) return;
-	free_slip_.bind(4u, face_mask).submit();
+void KernelSet::free_slip(const uint face_mask, const Placement& p, const Decomposition& grid) {
+	if(!temperature_ || face_mask==0u) return;
+	const uint nx = p.extent[0], ny = p.extent[1], nz = p.extent[2];
+	const auto inside = [](const int c, const uint n) { return c>=0 && c<(int)n; };
+	const bool owns_face[6] = {
+		inside(-p.origin[0], nx),
+		inside((int)grid.size(0u)-1-p.origin[0], nx),
+		inside(-p.origin[1], ny),
+		inside((int)grid.size(1u)-1-p.origin[1], ny),
+		inside(-p.origin[2], nz),
+		inside((int)grid.size(2u)-1-p.origin[2], nz)
+	};
+	const ulong face_areas[3] = { (ulong)ny*(ulong)nz, (ulong)nz*(ulong)nx, (ulong)nx*(ulong)ny };
+	for(uint face=0u; face<6u; ++face) {
+		if(((face_mask>>face)&1u)==0u || !owns_face[face]) continue;
+		free_slip_.over(face_areas[face>>1u]).bind(4u, face_mask, face).submit();
+	}
 }
 
 } // namespace coollbm::solver

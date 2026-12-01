@@ -8,8 +8,6 @@
 #include <QVector>
 #include <QWidget>
 
-class QToolButton;
-
 namespace coollbm::gui {
 
 struct PlotSeries {
@@ -17,6 +15,7 @@ struct PlotSeries {
     QColor color;
     QVector<QPointF> points;
     bool visible = true;
+    bool isReference = false;
     double lineWidth = 2.0;
 };
 
@@ -30,22 +29,32 @@ public:
                         QWidget* parent = nullptr);
 
     void setTitle(const QString& title);
+    QString title() const { return title_; }
     void setAxisLabels(const QString& xLabel, const QString& yLabel);
     void setLogScaleY(bool enabled);
     bool isLogScaleY() const { return logY_; }
     void applyTheme(ThemeMode mode);
 
-    void clearSeries();
+    void clearSeries(bool keepReferences = true);
     void setSeries(const QVector<PlotSeries>& series);
+    const QVector<PlotSeries>& series() const { return series_; }
     void appendPoint(const QString& seriesName, double x, double y, const QColor& preferredColor = QColor());
     void resetZoom();
 
+    bool overlayReferenceCsv(const QString& filePath, QString* errorOut = nullptr);
+    void clearReferenceOverlays();
+    void promptOverlayReferenceCsv();
+
     bool exportPng(const QString& filePath, int width = 1280, int height = 720) const;
     bool exportCsv(const QString& filePath) const;
+    void promptExportPng();
+    void promptExportCsv();
+
+signals:
+    void spectralAnalysisRequested();
 
 protected:
     void paintEvent(QPaintEvent* event) override;
-    void resizeEvent(QResizeEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
@@ -58,8 +67,6 @@ private:
     void computeAutoBounds(double& xMin, double& xMax, double& yMin, double& yMax) const;
     void renderToPainter(QPainter& painter, const QRect& bounds) const;
     QColor nextPaletteColor(int idx) const;
-    void positionMicroBar();
-    void refreshMicroBarIcons();
     void showPlotContextMenu(const QPoint& globalPos);
 
     QString title_;
@@ -69,12 +76,6 @@ private:
     ThemeMode themeMode_ = ThemeMode::Siemens;
     QVector<PlotSeries> series_;
     mutable QVector<QRectF> legendItemRects_;
-
-    QWidget* microBar_ = nullptr;
-    QToolButton* btnReset_ = nullptr;
-    QToolButton* btnLog_ = nullptr;
-    QToolButton* btnPng_ = nullptr;
-    QToolButton* btnCsv_ = nullptr;
 
     bool manualZoom_ = false;
     double viewXMin_ = 0.0;

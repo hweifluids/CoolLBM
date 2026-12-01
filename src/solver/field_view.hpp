@@ -9,6 +9,7 @@
 
 #include "decomposition.hpp"
 #include "field_table.hpp"
+#include "../core/cell_flags.hpp"
 #include "../core/core.hpp"
 #include "../gpu/gpu.hpp"
 
@@ -32,6 +33,7 @@ namespace detail {
 
 // Hooks into the owning solver (solver.cpp).
 void before_host_read(Solver& solver); // refreshes rho/u/T in builds without UPDATE_FIELDS
+void after_flags_upload(Solver& solver); // refreshes device runtime flag hints after host upload
 ulong solver_time(const Solver& solver);
 
 // Raw VTK output (field_view.cpp).
@@ -84,11 +86,14 @@ public:
 	// `parts` are the process-local subdomain buffers in subdomain order; in MPI
 	// mode there is one, the subdomain `owned`.
 	void bind(Solver& solver, const Decomposition& grid, const bool distributed, const unsigned owned,
-		std::vector<gpu::MirroredBuffer<T>*> parts, string name) {
+		std::vector<gpu::MirroredBuffer<T>*> parts, string name,
+		const bool needs_macro_refresh=true, const bool strip_runtime_flag_hints=false) {
 		solver_ = &solver;
 		grid_ = grid;
 		parts_ = std::move(parts);
 		name_ = std::move(name);
+		needs_macro_refresh_ = needs_macro_refresh;
+		strip_runtime_flag_hints_ = strip_runtime_flag_hints;
 		distributed_ = distributed;
 		owned_ = owned;
 		cells_ = grid.cells();
@@ -137,9 +142,19 @@ public:
 	// replicated cells of the other MPI ranks.
 	void download() {
 		if constexpr(Copy==HostCopy::on_demand) ensure_hosts();
-		detail::before_host_read(*solver_);
+		if(needs_macro_refresh_) detail::before_host_read(*solver_);
 		for(gpu::MirroredBuffer<T>* part : parts_) part->download_async();
 		for(gpu::MirroredBuffer<T>* part : parts_) part->synchronize();
+		if constexpr(std::is_same_v<T, uchar>) {
+			if(strip_runtime_flag_hints_) {
+				const uchar keep_mask = (uchar)~CELL_RT_HINT_MASK;
+				for(gpu::MirroredBuffer<T>* part : parts_) {
+					uchar* const data = part->data();
+					const ulong count = part->count();
+					parallel_for(count, [&](const ulong i) { data[i] = (uchar)(data[i] & keep_mask); });
+				}
+			}
+		}
 		if(distributed_) gather();
 	}
 	// Copy every host mirror to its subdomain and wait.
@@ -147,6 +162,9 @@ public:
 		if constexpr(Copy==HostCopy::on_demand) ensure_hosts();
 		for(gpu::MirroredBuffer<T>* part : parts_) part->upload_async();
 		for(gpu::MirroredBuffer<T>* part : parts_) part->synchronize();
+		if constexpr(std::is_same_v<T, uchar>) {
+			if(strip_runtime_flag_hints_) detail::after_flags_upload(*solver_);
+		}
 	}
 
 	// Copy layers [z_begin, z_begin+nz_count) of component `c` into a flat
@@ -256,33 +274,46 @@ private:
 	// MPI: every rank contributes its interior cells; all ranks rebuild the
 	// replicated global field from the gathered blocks.
 	void gather() {
-		const Placement mine = grid_.place(owned_);
-		const index_t block = (index_t)inner_[0]*inner_[1]*inner_[2];
+		const unsigned ix = inner_[0], iy = inner_[1], iz = inner_[2];
+		const unsigned hx = halo_[0], hy = halo_[1], hz = halo_[2];
+		const index_t block = (index_t)ix*iy*iz;
+		const index_t inner_plane = (index_t)ix*iy;
+		const unsigned gnx = grid_.size(0u), gny = grid_.size(1u);
+		const index_t gplane = (index_t)gnx*gny;
 		std::vector<T> local((std::size_t)(block*components_));
-		const auto for_interior = [&](const auto& visit) {
-			for(unsigned c=0u; c<components_; ++c)
-				for(unsigned z=0u; z<inner_[2]; ++z)
-					for(unsigned y=0u; y<inner_[1]; ++y)
-						for(unsigned x=0u; x<inner_[0]; ++x)
-							visit(c, x, y, z, (index_t)x+((index_t)y+(index_t)z*inner_[1])*inner_[0]);
-		};
-		for_interior([&](const unsigned c, const unsigned x, const unsigned y, const unsigned z, const index_t i) {
-			local[(std::size_t)(i+(index_t)c*block)] =
-				hosts_[0][mine.local_index(x+halo_[0], y+halo_[1], z+halo_[2])+(index_t)c*local_cells_];
+		parallel_for((ulong)iz, [&](const ulong z_idx) {
+			const unsigned z = (unsigned)z_idx;
+			for(unsigned c=0u; c<components_; ++c) {
+				const T* const src_base = hosts_[0]+(index_t)c*local_cells_+
+					((index_t)(z+hz)*extent_y_+(index_t)hy)*extent_x_+(index_t)hx;
+				T* const dst_base = local.data()+(std::size_t)((index_t)c*block+(index_t)z*inner_plane);
+				for(unsigned y=0u; y<iy; ++y)
+					std::memcpy(dst_base+(index_t)y*ix, src_base+(index_t)y*extent_x_, (std::size_t)ix*sizeof(T));
+			}
 		});
 		std::vector<T> all((std::size_t)(block*components_*grid_.count()));
 		coollbm::mpi_allgather_equal_bytes(local.data(), (std::uint64_t)(local.size()*sizeof(T)), all.data());
-		for(unsigned id=0u; id<grid_.count(); ++id) {
-			const Placement p = grid_.place(id);
-			const T* const source = all.data()+(std::size_t)((index_t)id*block*components_);
-			for_interior([&](const unsigned c, const unsigned x, const unsigned y, const unsigned z, const index_t i) {
-				const index_t gx = (index_t)p.cell[0]*inner_[0]+x;
-				const index_t gy = (index_t)p.cell[1]*inner_[1]+y;
-				const index_t gz = (index_t)p.cell[2]*inner_[2]+z;
-				const index_t g = gx+(gy+gz*grid_.size(1u))*grid_.size(0u);
-				replica_[(std::size_t)(g+(index_t)c*cells_)] = source[(std::size_t)(i+(index_t)c*block)];
-			});
-		}
+		const unsigned sx_count = grid_.split(0u), sy_count = grid_.split(1u);
+		const unsigned gnz = grid_.size(2u);
+		parallel_for((ulong)gnz, [&](const ulong gz_idx) {
+			const unsigned gz = (unsigned)gz_idx;
+			const unsigned sz = gz/iz;
+			const unsigned lz = gz-sz*iz;
+			for(unsigned sy=0u; sy<sy_count; ++sy) {
+				const unsigned y0 = sy*iy;
+				for(unsigned sx=0u; sx<sx_count; ++sx) {
+					const unsigned x0 = sx*ix;
+					const unsigned id = sx+(sy+sz*sy_count)*sx_count;
+					const T* const source = all.data()+(std::size_t)((index_t)id*block*components_);
+					for(unsigned c=0u; c<components_; ++c) {
+						const T* const src_plane = source+(std::size_t)((index_t)c*block+(index_t)lz*inner_plane);
+						T* const dst_plane = replica_.data()+(std::size_t)((index_t)c*cells_+(index_t)gz*gplane);
+						for(unsigned y=0u; y<iy; ++y)
+							std::memcpy(dst_plane+(index_t)(y0+y)*gnx+x0, src_plane+(index_t)y*ix, (std::size_t)ix*sizeof(T));
+					}
+				}
+			}
+		});
 	}
 
 	Solver* solver_ = nullptr;
@@ -290,6 +321,8 @@ private:
 	std::vector<gpu::MirroredBuffer<T>*> parts_;
 	std::vector<T*> hosts_; // cached host mirror addresses of parts_
 	string name_;
+	bool needs_macro_refresh_ = true;
+	bool strip_runtime_flag_hints_ = false;
 	bool distributed_ = false;
 	bool single_ = true;
 	unsigned owned_ = 0u;

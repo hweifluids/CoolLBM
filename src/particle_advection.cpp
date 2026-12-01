@@ -325,11 +325,15 @@ public:
 
         preflight_gpu_memory();
         allocate_domains();
+        build_release_step_index();
         solver_.prepare_advection();
         initialize_domain_data();
         for(auto& state : domains_) {
-            state->copy_velocity.submit();
-            state->activate.bind(6u, (ulong)0u).submit();
+            state->previous_velocity.copy_from_device_async(
+                state->domain->fields().velocity.buffer());
+            if(has_scheduled_release(0ull)) {
+                state->activate.bind(6u, (ulong)0u).submit();
+            }
         }
         finish_domains();
         build_output_schedule();
@@ -347,21 +351,25 @@ public:
         }
 
         solver_.prepare_advection();
+        const bool multi_domain = domains_.size() > 1u;
         for(auto& state : domains_) {
-            if(domains_.size() > 1u) state->migration_count.fill(0u);
+            if(multi_domain) state->migration_count.zero_device_async();
             state->step.bind(8u, (ulong)step_begin).submit();
         }
-        finish_domains();
-        // A single CUDA domain can never change owners. Avoid the otherwise
-        // unnecessary per-step device-to-host queue-count synchronization.
-        if(domains_.size() > 1u) migrate();
+        // A single CUDA domain runs on the same stream as the LBM solver and
+        // never migrates particles across devices, so no host stall is needed.
+        if(multi_domain) {
+            finish_domains();
+            migrate();
+        }
 
         const ulong step_end = (ulong)(step_begin + 1u);
+        const bool release_due = has_scheduled_release(step_end);
         for(auto& state : domains_) {
-            state->activate.bind(6u, step_end).submit();
-            state->copy_velocity.submit();
+            if(release_due) state->activate.bind(6u, step_end).submit();
+            state->previous_velocity.copy_from_device_async(
+                state->domain->fields().velocity.buffer());
         }
-        finish_domains();
     }
 
     void refresh_velocity_before_lbm_step() {
@@ -371,9 +379,10 @@ public:
         }
         solver_.prepare_advection();
         for(auto& state : domains_) {
-            state->copy_velocity.submit();
+            state->previous_velocity.copy_from_device_async(
+                state->domain->fields().velocity.buffer());
         }
-        finish_domains();
+        if(domains_.size() > 1u) finish_domains();
     }
 
     bool write_snapshot(const std::uint64_t step, const bool force) {
@@ -404,7 +413,10 @@ public:
         };
         std::vector<SnapshotRow> rows((size_t)particle_count_);
 
-        domains_.front()->birth_steps.download();
+        if(!birth_steps_cached_) {
+            domains_.front()->birth_steps.download();
+            birth_steps_cached_ = true;
+        }
         const ulong* const births = domains_.front()->birth_steps.data();
         for(auto& state : domains_) {
             state->statuses.download();
@@ -509,6 +521,29 @@ private:
     std::vector<std::uint64_t> output_steps_;
     std::size_t next_output_ = 0u;
     std::optional<std::uint64_t> last_snapshot_step_;
+    std::vector<ulong> scheduled_release_steps_;
+    bool birth_steps_cached_ = false;
+
+    void build_release_step_index() {
+        scheduled_release_steps_.clear();
+        if(config_.mode == Mode::Automatic) {
+            scheduled_release_steps_ = automatic_release_steps_;
+        } else {
+            scheduled_release_steps_.reserve(prescribed_.size());
+            for(const QuantizedParticleSeed& seed : prescribed_) {
+                scheduled_release_steps_.push_back((ulong)seed.release_step);
+            }
+        }
+        std::sort(scheduled_release_steps_.begin(), scheduled_release_steps_.end());
+        scheduled_release_steps_.erase(
+            std::unique(scheduled_release_steps_.begin(), scheduled_release_steps_.end()),
+            scheduled_release_steps_.end());
+    }
+
+    bool has_scheduled_release(const ulong step) const {
+        return std::binary_search(
+            scheduled_release_steps_.begin(), scheduled_release_steps_.end(), step);
+    }
 
     void preflight_gpu_memory() const {
         constexpr std::uint64_t mib = 1048576u;
@@ -787,6 +822,7 @@ private:
             state.termination_steps.upload();
             state.statuses.upload();
         }
+        birth_steps_cached_ = true;
     }
 
     void initialize_automatic_domains() {
@@ -1141,13 +1177,17 @@ public:
 
         preflight_gpu_memory();
         allocate_levels();
+        build_release_step_index();
         build_interface_syncs();
         prepare_all_level_velocities();
         initialize_level_data();
         for(LevelState& level : levels_) {
             for(auto& state : level.domains) {
-                state->copy_velocity.submit();
-                state->activate.bind(6u, (ulong)0ull).submit();
+                state->previous_velocity.copy_from_device_async(
+                    state->domain->fields().velocity.buffer());
+                if(has_scheduled_release(0ull)) {
+                    state->activate.bind(6u, (ulong)0ull).submit();
+                }
             }
         }
         finish_all_levels();
@@ -1163,7 +1203,8 @@ public:
         prepare_all_level_velocities();
         for(LevelState& level : levels_) {
             for(auto& state : level.domains) {
-                state->copy_velocity.submit();
+                state->previous_velocity.copy_from_device_async(
+                    state->domain->fields().velocity.buffer());
             }
         }
         finish_all_levels();
@@ -1193,7 +1234,7 @@ public:
 
             for(LevelState& level : levels_) {
                 for(auto& state : level.domains) {
-                    state->migration_count.fill(0u);
+                    state->migration_count.zero_device_async();
                     state->step.bind(8u, substep_begin, tau_begin, dt_frac, level.dt_scale).submit();
                 }
             }
@@ -1201,20 +1242,22 @@ public:
 
             migrate(substep_end);
 
-            for(LevelState& level : levels_) {
-                for(auto& state : level.domains) {
-                    state->activate.bind(6u, substep_end).submit();
+            if(has_scheduled_release(substep_end)) {
+                for(LevelState& level : levels_) {
+                    for(auto& state : level.domains) {
+                        state->activate.bind(6u, substep_end).submit();
+                    }
                 }
+                finish_all_levels();
             }
-            finish_all_levels();
         }
 
         for(LevelState& level : levels_) {
             for(auto& state : level.domains) {
-                state->copy_velocity.submit();
+                state->previous_velocity.copy_from_device_async(
+                    state->domain->fields().velocity.buffer());
             }
         }
-        finish_all_levels();
     }
 
     bool write_snapshot(const std::uint64_t coarse_step, const bool force) {
@@ -1246,7 +1289,10 @@ public:
         };
         std::vector<SnapshotRow> rows((size_t)particle_count_);
 
-        levels_.front().domains.front()->birth_steps.download();
+        if(!birth_steps_cached_) {
+            levels_.front().domains.front()->birth_steps.download();
+            birth_steps_cached_ = true;
+        }
         const ulong* const births = levels_.front().domains.front()->birth_steps.data();
 
         for(std::size_t li = 0u; li < levels_.size(); ++li) {
@@ -1372,6 +1418,29 @@ private:
     std::vector<std::uint64_t> output_steps_;
     std::size_t next_output_ = 0u;
     std::optional<std::uint64_t> last_snapshot_step_;
+    std::vector<ulong> scheduled_release_steps_;
+    bool birth_steps_cached_ = false;
+
+    void build_release_step_index() {
+        scheduled_release_steps_.clear();
+        if(config_.mode == Mode::Automatic) {
+            scheduled_release_steps_ = automatic_release_steps_;
+        } else {
+            scheduled_release_steps_.reserve(prescribed_.size());
+            for(const QuantizedParticleSeed& seed : prescribed_) {
+                scheduled_release_steps_.push_back((ulong)seed.release_step);
+            }
+        }
+        std::sort(scheduled_release_steps_.begin(), scheduled_release_steps_.end());
+        scheduled_release_steps_.erase(
+            std::unique(scheduled_release_steps_.begin(), scheduled_release_steps_.end()),
+            scheduled_release_steps_.end());
+    }
+
+    bool has_scheduled_release(const ulong step) const {
+        return std::binary_search(
+            scheduled_release_steps_.begin(), scheduled_release_steps_.end(), step);
+    }
 
     double global_x_min_m() const {
         const auto& c = levels_.front().spec;
@@ -1821,7 +1890,7 @@ private:
                         ux[g] = sl.domain->fields().velocity.component(0u)[loc];
                         uy[g] = sl.domain->fields().velocity.component(1u)[loc];
                         uz[g] = sl.domain->fields().velocity.component(2u)[loc];
-                        fl[g] = sl.domain->fields().flags[loc];
+                        fl[g] = static_cast<uchar>(sl.domain->fields().flags[loc] & ~CELL_RT_HINT_MASK);
                     }
                 }
             }
@@ -1936,7 +2005,7 @@ private:
         //    interface ghost rows have consistent 1-cell halos across GPU seams.
         for(LevelState& level : levels_) {
             if(level.spec.solver->grid().any_split()) {
-                level.spec.solver->halos().exchange(coollbm::solver::HaloField::macros);
+                level.spec.solver->halos().exchange(coollbm::solver::HaloField::velocity);
             }
         }
         finish_all_levels();
@@ -1992,6 +2061,7 @@ private:
                 state.statuses.upload();
             }
         }
+        birth_steps_cached_ = true;
     }
 
     void initialize_automatic_levels() {

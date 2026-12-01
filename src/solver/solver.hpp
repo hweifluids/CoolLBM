@@ -14,7 +14,9 @@
 #include "step_pipeline.hpp"
 #include "subdomain.hpp"
 
+#include <iosfwd>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace coollbm::solver {
@@ -75,6 +77,7 @@ public:
 	// Controls whether stream_collide writes macroscopic rho/u/T for interior
 	// cells on subsequent steps (damping reference planes still stay updated).
 	void set_step_writes_macros(bool write);
+	bool step_writes_macros() const;
 	// One time step of a step-wise driver (nested scheduler, tests); the first
 	// call initializes.
 	void advance() { initialize_once(); step(); }
@@ -87,14 +90,16 @@ public:
 	// Distributed runs: every rank waits for the others.
 	void barrier() const;
 	void refresh_macros();      // rho, u, T current on the devices
-	void publish_flags();       // device flags into all halo layers
+	void bake_flag_hints();     // bake static runtime hint bits into device flags
+	void publish_flags();       // device flags into all halo layers (+ refresh hints)
 	void free_slip(uint face_mask);
 	void prepare_advection();   // velocity and flags with halos for particle kernels
 	Subgrid_Statistics subgrid_statistics();
+	LiveFieldMetrics live_field_metrics();
 	HaloExchanger& halos() { return halos_; }
 
 	// Device statistics (running means and second moments).
-	bool enable_statistics(bool include_temperature, uint later_mib);
+	bool enable_statistics(bool include_temperature, uint later_mib, bool include_m2=true);
 	void disable_statistics();
 	void reset_statistics();
 	void sample_statistics(ulong samples);
@@ -102,7 +107,7 @@ public:
 	void read_statistics(vector<float>& mean_u, vector<float>& mean_rho, vector<float>& mean_T,
 		vector<float>& m2_u, vector<float>& m2_v, vector<float>& m2_w);
 
-	// Velocity probes gathered on the devices (not in MPI mode).
+	// Velocity probes gathered on the devices (local multi-GPU and MPI).
 	bool configure_probes(const vector<ulong>& global_cells, uint later_mib);
 	void disable_probes();
 	bool probes_active() const;
@@ -112,6 +117,10 @@ public:
 	// moving body also sets the wall velocity of its cells.
 	void voxelize(const Mesh& mesh, uchar flag=CELL_SOLID, const float3& rotation_center=float3(0.0f),
 		const float3& linear_velocity=float3(0.0f), const float3& rotational_velocity=float3(0.0f));
+
+	// Exact bit-for-bit device state checkpoint serialization (DDFs, macros, step parity).
+	bool write_checkpoint_block(std::ostream& out, std::string& error);
+	bool read_checkpoint_block(std::istream& in, ulong& restored_step, std::string& error);
 
 private:
 	void build_wall_columns();
@@ -128,6 +137,7 @@ private:
 	std::unique_ptr<ImmersedForcing> forcing_;
 	bool initialized_ = false;
 	bool ever_initialized_ = false;
+	ulong probe_total_count_ = 0u;
 
 	FieldView<float> density_;
 	FieldView<float> velocity_;

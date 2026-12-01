@@ -115,6 +115,9 @@ __device__ __forceinline__ bool culbm_advection_velocity(const float3 global_pos
   const ulong local_count = (ulong)local_nx * (ulong)local_ny * (ulong)local_nz;
   float3 sum = cuda_float3(0.0f);
   float fluid_weight = 0.0f;
+  const bool use_prev_only = (alpha == 0.0f);
+  const bool use_curr_only = (alpha == 1.0f);
+#pragma unroll
   for (uint corner = 0u; corner < 8u; ++corner) {
     const uint ox = corner & 1u;
     const uint oy = (corner >> 1u) & 1u;
@@ -127,13 +130,25 @@ __device__ __forceinline__ bool culbm_advection_velocity(const float3 global_pos
       continue;
     const ulong index = culbm_advection_local_index((uint)(x0 + (int)ox), (uint)(y0 + (int)oy), (uint)(z0 + (int)oz),
                                                     local_nx, local_ny);
-    if ((flags[index] & (uchar)1u) != 0u)
+    if ((__ldg(&flags[index]) & (uchar)1u) != 0u)
       continue;
-    const float ux = fmaf(alpha, current_u[index] - previous_u[index], previous_u[index]);
-    const float uy =
-        fmaf(alpha, current_u[local_count + index] - previous_u[local_count + index], previous_u[local_count + index]);
-    const float uz = fmaf(alpha, current_u[2ull * local_count + index] - previous_u[2ull * local_count + index],
-                          previous_u[2ull * local_count + index]);
+    float ux, uy, uz;
+    if (use_prev_only) {
+      ux = __ldg(&previous_u[index]);
+      uy = __ldg(&previous_u[local_count + index]);
+      uz = __ldg(&previous_u[2ull * local_count + index]);
+    } else if (use_curr_only) {
+      ux = __ldg(&current_u[index]);
+      uy = __ldg(&current_u[local_count + index]);
+      uz = __ldg(&current_u[2ull * local_count + index]);
+    } else {
+      const float p_ux = __ldg(&previous_u[index]);
+      const float p_uy = __ldg(&previous_u[local_count + index]);
+      const float p_uz = __ldg(&previous_u[2ull * local_count + index]);
+      ux = fmaf(alpha, __ldg(&current_u[index]) - p_ux, p_ux);
+      uy = fmaf(alpha, __ldg(&current_u[local_count + index]) - p_uy, p_uy);
+      uz = fmaf(alpha, __ldg(&current_u[2ull * local_count + index]) - p_uz, p_uz);
+    }
     sum += weight * cuda_float3(ux, uy, uz);
     fluid_weight += weight;
   }

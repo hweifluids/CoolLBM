@@ -2,13 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -252,47 +255,52 @@ Vec3d triangle_centroid(const Triangle& triangle) {
     return (triangle.a + triangle.b + triangle.c) / 3.0;
 }
 
-bool ray_intersects_box(const Vec3d& origin, const Vec3d& direction, const Aabb& box) {
-    double t_min = 0.0;
-    double t_max = std::numeric_limits<double>::infinity();
-    for (int axis = 0; axis < 3; ++axis) {
-        const double o = component(origin, axis);
-        const double d = component(direction, axis);
-        const double lo = component(box.lo, axis);
-        const double hi = component(box.hi, axis);
-        if (std::abs(d) < 1.0e-18) {
-            if (o < lo || o > hi) return false;
-            continue;
-        }
-        double a = (lo - o) / d;
-        double b = (hi - o) / d;
-        if (a > b) std::swap(a, b);
-        t_min = std::max(t_min, a);
-        t_max = std::min(t_max, b);
-        if (t_max < t_min) return false;
-    }
-    return t_max > 0.0;
+inline bool boxes_overlap(const Aabb& a, const Aabb& b) noexcept {
+    return a.lo.x <= b.hi.x && a.hi.x >= b.lo.x &&
+           a.lo.y <= b.hi.y && a.hi.y >= b.lo.y &&
+           a.lo.z <= b.hi.z && a.hi.z >= b.lo.z;
 }
 
-bool ray_intersects_triangle(const Vec3d& origin,
-                             const Vec3d& direction,
-                             const Triangle& triangle,
-                             double& distance) {
-    const Vec3d edge1 = triangle.b - triangle.a;
-    const Vec3d edge2 = triangle.c - triangle.a;
-    const Vec3d p = cross(direction, edge2);
-    const double determinant = dot(edge1, p);
-    const double scale = std::max(1.0, triangle.max_edge * triangle.max_edge);
-    if (std::abs(determinant) <= 1.0e-14 * scale) return false;
+// Fast slab intersection for strictly positive ray directions (inv_dir > 0).
+inline bool ray_intersects_box_pos(const Vec3d& origin, const Vec3d& inv_dir, const Aabb& box) noexcept {
+    const double tx0 = (box.lo.x - origin.x) * inv_dir.x;
+    const double tx1 = (box.hi.x - origin.x) * inv_dir.x;
+    const double ty0 = (box.lo.y - origin.y) * inv_dir.y;
+    const double ty1 = (box.hi.y - origin.y) * inv_dir.y;
+    const double tz0 = (box.lo.z - origin.z) * inv_dir.z;
+    const double tz1 = (box.hi.z - origin.z) * inv_dir.z;
+    const double t_min = std::max(0.0, std::max(tx0, std::max(ty0, tz0)));
+    const double t_max = std::min(tx1, std::min(ty1, tz1));
+    return t_max >= t_min && t_max > 0.0;
+}
+
+struct BvhTri {
+    Vec3d a;
+    Vec3d edge1;
+    Vec3d edge2;
+    Vec3d normal;
+    double det_eps = 1.0e-14;
+    std::uint32_t component = 0;
+    std::uint32_t tri_idx = 0;
+    std::array<VertexKey, 3> vkeys;
+};
+
+inline bool ray_intersects_bvh_tri(const Vec3d& origin,
+                                   const Vec3d& direction,
+                                   const BvhTri& tri,
+                                   double& distance) noexcept {
+    const Vec3d p = cross(direction, tri.edge2);
+    const double determinant = dot(tri.edge1, p);
+    if (std::abs(determinant) <= tri.det_eps) return false;
     const double inverse = 1.0 / determinant;
-    const Vec3d t = origin - triangle.a;
+    const Vec3d t = origin - tri.a;
     const double u = dot(t, p) * inverse;
-    const double barycentric_epsilon = 2.0e-12;
+    constexpr double barycentric_epsilon = 2.0e-12;
     if (u < -barycentric_epsilon || u > 1.0 + barycentric_epsilon) return false;
-    const Vec3d q = cross(t, edge1);
+    const Vec3d q = cross(t, tri.edge1);
     const double v = dot(direction, q) * inverse;
     if (v < -barycentric_epsilon || u + v > 1.0 + barycentric_epsilon) return false;
-    const double hit = dot(edge2, q) * inverse;
+    const double hit = dot(tri.edge2, q) * inverse;
     if (hit <= 1.0e-12) return false;
     distance = hit;
     return true;
@@ -302,63 +310,150 @@ struct BvhNode {
     Aabb bounds;
     std::uint32_t left = 0;
     std::uint32_t right = 0;
-    std::size_t begin = 0;
-    std::size_t count = 0;
+    std::uint32_t begin = 0;
+    std::uint32_t count = 0;
+};
+
+struct BvhHit {
+    std::uint32_t component = 0;
+    double distance = 0.0;
+};
+
+struct BvhScratch {
+    std::vector<BvhHit> hits;
+    std::vector<std::uint32_t> stack;
+    BvhScratch() {
+        hits.reserve(32);
+        stack.reserve(128);
+    }
 };
 
 class TriangleBvh {
 public:
     TriangleBvh(const std::vector<Triangle>& triangles,
-                const std::vector<bool>& watertight_components)
-        : triangles_(triangles) {
-        order_.reserve(triangles.size());
+                const std::vector<bool>& watertight_components) {
+        std::vector<std::uint32_t> order;
+        order.reserve(triangles.size());
+        std::vector<Aabb> boxes(triangles.size());
+        std::vector<Vec3d> centroids(triangles.size());
         for (std::size_t i = 0; i < triangles.size(); ++i) {
-            if (watertight_components[triangles[i].component]) order_.push_back(i);
+            if (watertight_components[triangles[i].component]) {
+                order.push_back(static_cast<std::uint32_t>(i));
+                boxes[i] = triangle_bounds(triangles[i]);
+                centroids[i] = triangle_centroid(triangles[i]);
+            }
         }
-        if (!order_.empty()) {
-            nodes_.reserve(order_.size() * 2);
-            build(0, order_.size());
+        if (!order.empty()) {
+            nodes_.reserve(order.size() * 2);
+            build(0, order.size(), order, boxes, centroids);
+            packed_.resize(order.size());
+            packed_bounds_.resize(order.size());
+            for (std::size_t i = 0; i < order.size(); ++i) {
+                const std::uint32_t idx = order[i];
+                const Triangle& tr = triangles[idx];
+                BvhTri bt;
+                bt.a = tr.a;
+                bt.edge1 = tr.b - tr.a;
+                bt.edge2 = tr.c - tr.a;
+                bt.normal = tr.normal;
+                bt.det_eps = 1.0e-14 * std::max(1.0, tr.max_edge * tr.max_edge);
+                bt.component = tr.component;
+                bt.tri_idx = idx;
+                bt.vkeys = tr.vertex_keys;
+                packed_[i] = bt;
+                packed_bounds_[i] = boxes[idx];
+            }
         }
     }
 
-    bool empty() const {
+    bool empty() const noexcept {
         return nodes_.empty();
     }
 
-    bool inside_union(const Vec3d& point) const {
+    bool inside_union(const Vec3d& point, BvhScratch& scratch) const {
         if (empty()) return false;
         static const std::array<Vec3d, 3> directions = {
             normalized(Vec3d{1.0, 0.347134, 0.159731}),
             normalized(Vec3d{0.173271, 1.0, 0.419117}),
             normalized(Vec3d{0.293113, 0.211731, 1.0}),
         };
-        unsigned inside_votes = 0;
-        for (const Vec3d& direction : directions) {
-            if (inside_union_single_ray(point, direction)) ++inside_votes;
+        static const std::array<Vec3d, 3> inv_dirs = {
+            Vec3d{1.0 / directions[0].x, 1.0 / directions[0].y, 1.0 / directions[0].z},
+            Vec3d{1.0 / directions[1].x, 1.0 / directions[1].y, 1.0 / directions[1].z},
+            Vec3d{1.0 / directions[2].x, 1.0 / directions[2].y, 1.0 / directions[2].z},
+        };
+        const bool v0 = inside_union_single_ray(point, directions[0], inv_dirs[0], scratch);
+        const bool v1 = inside_union_single_ray(point, directions[1], inv_dirs[1], scratch);
+        // 2-vote majority early exit: if rays 0 and 1 agree, ray 2 cannot alter the vote.
+        if (v0 == v1) return v0;
+        return inside_union_single_ray(point, directions[2], inv_dirs[2], scratch);
+    }
+
+    // Returns true when no other component and no non-incident (or sharp-crease
+    // incident) triangle overlaps this triangle's offset-expanded AABB, so
+    // exterior-union parity is strictly uniform across all sub-patches of it.
+    bool triangle_is_isolated(const Triangle& tr,
+                              const std::uint32_t tri_idx,
+                              const double pad,
+                              BvhScratch& scratch) const {
+        if (empty()) return false;
+        Aabb query = triangle_bounds(tr);
+        query.lo.x -= pad; query.lo.y -= pad; query.lo.z -= pad;
+        query.hi.x += pad; query.hi.y += pad; query.hi.z += pad;
+        scratch.stack.clear();
+        scratch.stack.push_back(0);
+        while (!scratch.stack.empty()) {
+            const std::uint32_t ni = scratch.stack.back();
+            scratch.stack.pop_back();
+            const BvhNode& node = nodes_[ni];
+            if (!boxes_overlap(query, node.bounds)) continue;
+            if (node.count != 0) {
+                for (std::uint32_t i = node.begin; i < node.begin + node.count; ++i) {
+                    const BvhTri& other = packed_[i];
+                    if (other.tri_idx == tri_idx) continue;
+                    if (!boxes_overlap(query, packed_bounds_[i])) continue;
+                    if (other.component != tr.component) return false;
+                    // Same component: check whether it shares a vertex with tr.
+                    bool shared_vertex = false;
+                    for (int a = 0; a < 3 && !shared_vertex; ++a) {
+                        for (int b = 0; b < 3; ++b) {
+                            if (tr.vertex_keys[a] == other.vkeys[b]) {
+                                shared_vertex = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!shared_vertex) return false;
+                    // Conservative crease guard: fall back to per-patch rays near acute folds.
+                    if (dot(tr.normal, other.normal) < -0.05) return false;
+                }
+            } else {
+                scratch.stack.push_back(node.left);
+                scratch.stack.push_back(node.right);
+            }
         }
-        return inside_votes >= 2;
+        return true;
     }
 
 private:
-    struct Hit {
-        std::uint32_t component = 0;
-        double distance = 0.0;
-    };
-
-    std::uint32_t build(std::size_t begin, std::size_t end) {
+    std::uint32_t build(std::size_t begin,
+                        std::size_t end,
+                        std::vector<std::uint32_t>& order,
+                        const std::vector<Aabb>& boxes,
+                        const std::vector<Vec3d>& centroids) {
         const std::uint32_t node_index = static_cast<std::uint32_t>(nodes_.size());
         nodes_.push_back({});
         BvhNode node;
         Aabb centroid_bounds;
         for (std::size_t i = begin; i < end; ++i) {
-            const Triangle& triangle = triangles_[order_[i]];
-            grow(node.bounds, triangle_bounds(triangle));
-            grow(centroid_bounds, triangle_centroid(triangle));
+            const std::uint32_t idx = order[i];
+            grow(node.bounds, boxes[idx]);
+            grow(centroid_bounds, centroids[idx]);
         }
         const std::size_t count = end - begin;
         if (count <= 8) {
-            node.begin = begin;
-            node.count = count;
+            node.begin = static_cast<std::uint32_t>(begin);
+            node.count = static_cast<std::uint32_t>(count);
             nodes_[node_index] = node;
             return node_index;
         }
@@ -367,62 +462,64 @@ private:
         if (extent.y > extent.x) axis = 1;
         if (component(extent, 2) > component(extent, axis)) axis = 2;
         const std::size_t middle = begin + count / 2;
-        std::nth_element(order_.begin() + static_cast<std::ptrdiff_t>(begin),
-                         order_.begin() + static_cast<std::ptrdiff_t>(middle),
-                         order_.begin() + static_cast<std::ptrdiff_t>(end),
-                         [&](std::size_t lhs, std::size_t rhs) {
-                             const double a = component(triangle_centroid(triangles_[lhs]), axis);
-                             const double b = component(triangle_centroid(triangles_[rhs]), axis);
+        std::nth_element(order.begin() + static_cast<std::ptrdiff_t>(begin),
+                         order.begin() + static_cast<std::ptrdiff_t>(middle),
+                         order.begin() + static_cast<std::ptrdiff_t>(end),
+                         [&](std::uint32_t lhs, std::uint32_t rhs) {
+                             const double a = component(centroids[lhs], axis);
+                             const double b = component(centroids[rhs], axis);
                              return a == b ? lhs < rhs : a < b;
                          });
-        node.left = build(begin, middle);
-        node.right = build(middle, end);
+        node.left = build(begin, middle, order, boxes, centroids);
+        node.right = build(middle, end, order, boxes, centroids);
         nodes_[node_index] = node;
         return node_index;
     }
 
     bool inside_union_single_ray(const Vec3d& point,
-                                  const Vec3d& direction) const {
-        // Geometry construction is intentionally deterministic and serial.
-        // Reuse BVH traversal scratch across the millions of point queries
-        // instead of allocating two vectors for every ray.
-        hits_.clear();
-        stack_.clear();
-        stack_.push_back(0);
-        while (!stack_.empty()) {
-            const std::uint32_t index = stack_.back();
-            stack_.pop_back();
+                                  const Vec3d& direction,
+                                  const Vec3d& inv_dir,
+                                  BvhScratch& scratch) const {
+        scratch.hits.clear();
+        scratch.stack.clear();
+        scratch.stack.push_back(0);
+        while (!scratch.stack.empty()) {
+            const std::uint32_t index = scratch.stack.back();
+            scratch.stack.pop_back();
             const BvhNode& node = nodes_[index];
-            if (!ray_intersects_box(point, direction, node.bounds)) continue;
+            if (!ray_intersects_box_pos(point, inv_dir, node.bounds)) continue;
             if (node.count != 0) {
-                for (std::size_t i = node.begin; i < node.begin + node.count; ++i) {
-                    const Triangle& triangle = triangles_[order_[i]];
+                const std::uint32_t end = node.begin + node.count;
+                for (std::uint32_t i = node.begin; i < end; ++i) {
+                    const BvhTri& tri = packed_[i];
                     double distance = 0.0;
-                    if (ray_intersects_triangle(point, direction, triangle, distance)) {
-                        hits_.push_back({triangle.component, distance});
+                    if (ray_intersects_bvh_tri(point, direction, tri, distance)) {
+                        scratch.hits.push_back({tri.component, distance});
                     }
                 }
             } else {
-                stack_.push_back(node.left);
-                stack_.push_back(node.right);
+                scratch.stack.push_back(node.left);
+                scratch.stack.push_back(node.right);
             }
         }
-        std::sort(hits_.begin(), hits_.end(), [](const Hit& a, const Hit& b) {
+        if (scratch.hits.empty()) return false;
+        if (scratch.hits.size() == 1u) return true;
+        std::sort(scratch.hits.begin(), scratch.hits.end(), [](const BvhHit& a, const BvhHit& b) {
             if (a.component != b.component) return a.component < b.component;
             return a.distance < b.distance;
         });
         std::size_t begin = 0;
-        while (begin < hits_.size()) {
-            const std::uint32_t current_component = hits_[begin].component;
+        while (begin < scratch.hits.size()) {
+            const std::uint32_t current_component = scratch.hits[begin].component;
             unsigned char parity = 0;
             double previous_distance = -std::numeric_limits<double>::infinity();
             std::size_t end = begin;
-            while (end < hits_.size() && hits_[end].component == current_component) {
+            while (end < scratch.hits.size() && scratch.hits[end].component == current_component) {
                 const double tolerance =
-                    1.0e-9 * std::max(1.0, std::abs(hits_[end].distance));
-                if (std::abs(hits_[end].distance - previous_distance) > tolerance) {
+                    1.0e-9 * std::max(1.0, std::abs(scratch.hits[end].distance));
+                if (std::abs(scratch.hits[end].distance - previous_distance) > tolerance) {
                     parity ^= 1U;
-                    previous_distance = hits_[end].distance;
+                    previous_distance = scratch.hits[end].distance;
                 }
                 ++end;
             }
@@ -432,11 +529,9 @@ private:
         return false;
     }
 
-    const std::vector<Triangle>& triangles_;
-    std::vector<std::size_t> order_;
+    std::vector<BvhTri> packed_;
+    std::vector<Aabb> packed_bounds_;
     std::vector<BvhNode> nodes_;
-    mutable std::vector<Hit> hits_;
-    mutable std::vector<std::uint32_t> stack_;
 };
 
 struct ProjectedVertex {
@@ -637,6 +732,8 @@ bool append_patch(const Triangle& source,
                   const Vec3d& c,
                   bool component_watertight,
                   const TriangleBvh* bvh,
+                  BvhScratch& bvh_scratch,
+                  int uniform_orientation,
                   const Config& config,
                   std::vector<Marker>& markers,
                   GeometryReport& report,
@@ -658,7 +755,9 @@ bool append_patch(const Triangle& source,
     const Vec3d centroid = (a + b + c) / 3.0;
     bool keep = true;
     if (config.geometry_policy == GeometryPolicy::ExteriorUnion) {
-        if (!component_watertight || bvh == nullptr || bvh->empty()) {
+        if (uniform_orientation != 0) {
+            if (uniform_orientation < 0) outward = outward * -1.0;
+        } else if (!component_watertight || bvh == nullptr || bvh->empty()) {
             status.ambiguous = true;
             ++report.ambiguous_patches;
             if (config.strict_geometry) {
@@ -667,8 +766,8 @@ bool append_patch(const Triangle& source,
             }
         } else {
             const double offset = classification_offset(a, b, c, config.marker_spacing_lu);
-            const bool minus_inside = bvh->inside_union(centroid - outward * offset);
-            const bool plus_inside = bvh->inside_union(centroid + outward * offset);
+            const bool minus_inside = bvh->inside_union(centroid - outward * offset, bvh_scratch);
+            const bool plus_inside = bvh->inside_union(centroid + outward * offset, bvh_scratch);
             if (minus_inside != plus_inside) {
                 if (plus_inside) outward = outward * -1.0;
             } else if (minus_inside) {
@@ -724,11 +823,14 @@ bool append_patch(const Triangle& source,
 bool append_subdivided_triangle(const Triangle& source,
                                 bool component_watertight,
                                 const TriangleBvh* bvh,
+                                BvhScratch& bvh_scratch,
+                                int uniform_orientation,
                                 const Config& config,
                                 std::vector<Marker>& markers,
                                 GeometryReport& report,
                                 TriangleStatus& status,
                                 std::uint64_t& candidate_patch_count,
+                                std::atomic<std::uint64_t>& global_candidate_count,
                                 std::vector<PolygonPatch>& stack,
                                 std::string& error) {
     const double spacing = static_cast<double>(config.marker_spacing_lu);
@@ -766,7 +868,8 @@ bool append_subdivided_triangle(const Triangle& source,
             return false;
         }
         const std::uint64_t emitted = divisions * divisions;
-        if (emitted > config.max_markers - candidate_patch_count) {
+        if (emitted > config.max_markers - candidate_patch_count ||
+            global_candidate_count.fetch_add(emitted, std::memory_order_relaxed) + emitted > config.max_markers) {
             error = "surface-IBM candidate patch count exceeds culbm_surface_ibm_max_markers";
             return false;
         }
@@ -783,14 +886,14 @@ bool append_subdivided_triangle(const Triangle& source,
                 const Vec3d b = point_at(i + 1, j);
                 const Vec3d c = point_at(i, j + 1);
                 if (!append_patch(source, a, b, c,
-                                  component_watertight, bvh, config,
+                                  component_watertight, bvh, bvh_scratch, uniform_orientation, config,
                                   markers, report, status, error)) {
                     return false;
                 }
                 if (j + 1 < row_count) {
                     const Vec3d d = point_at(i + 1, j + 1);
                     if (!append_patch(source, b, d, c,
-                                      component_watertight, bvh, config,
+                                      component_watertight, bvh, bvh_scratch, uniform_orientation, config,
                                       markers, report, status, error)) {
                         return false;
                     }
@@ -836,7 +939,8 @@ bool append_subdivided_triangle(const Triangle& source,
             // Count candidate patches, including patches later rejected as
             // internal by ExteriorUnion. This keeps max_markers a hard bound
             // on construction work as well as on retained marker storage.
-            if (emitted > config.max_markers - candidate_patch_count) {
+            if (emitted > config.max_markers - candidate_patch_count ||
+                global_candidate_count.fetch_add(emitted, std::memory_order_relaxed) + emitted > config.max_markers) {
                 error = "surface-IBM candidate patch count exceeds culbm_surface_ibm_max_markers";
                 return false;
             }
@@ -856,7 +960,7 @@ bool append_subdivided_triangle(const Triangle& source,
                 }
                 if (!append_patch(source,
                                   a, b, c,
-                                  component_watertight, bvh, config,
+                                  component_watertight, bvh, bvh_scratch, uniform_orientation, config,
                                   markers, report, status, error)) {
                     return false;
                 }
@@ -1059,21 +1163,24 @@ bool build_surface_ibm_geometry_impl(const Mesh& mesh,
         }
     }
 
-    std::unordered_map<std::size_t, std::uint32_t> component_ids;
-    component_ids.reserve(triangles.size());
+    std::vector<std::uint32_t> root_to_component(triangles.size(), std::numeric_limits<std::uint32_t>::max());
+    std::size_t component_count = 0;
     for (std::size_t i = 0; i < triangles.size(); ++i) {
         const std::size_t root = sets.find(i);
-        auto inserted = component_ids.emplace(root, static_cast<std::uint32_t>(component_ids.size()));
-        triangles[i].component = inserted.first->second;
+        std::uint32_t& cid = root_to_component[root];
+        if (cid == std::numeric_limits<std::uint32_t>::max()) {
+            if (component_count >= static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
+                error = "surface-IBM connected-component count overflow";
+                return false;
+            }
+            cid = static_cast<std::uint32_t>(component_count++);
+        }
+        triangles[i].component = cid;
     }
-    report.connected_components = component_ids.size();
-    if (component_ids.size() > std::numeric_limits<std::uint32_t>::max()) {
-        error = "surface-IBM connected-component count overflow";
-        return false;
-    }
+    report.connected_components = component_count;
 
-    std::vector<bool> component_open(component_ids.size(), false);
-    std::vector<bool> component_nonmanifold(component_ids.size(), false);
+    std::vector<bool> component_open(component_count, false);
+    std::vector<bool> component_nonmanifold(component_count, false);
     for (const auto& entry : edges) {
         const EdgeRecord& edge = entry.second;
         const std::uint32_t component_id = triangles[edge.first_triangle].component;
@@ -1085,8 +1192,8 @@ bool build_surface_ibm_geometry_impl(const Mesh& mesh,
             component_nonmanifold[component_id] = true;
         }
     }
-    std::vector<bool> watertight_components(component_ids.size(), true);
-    for (std::size_t i = 0; i < component_ids.size(); ++i) {
+    std::vector<bool> watertight_components(component_count, true);
+    for (std::size_t i = 0; i < component_count; ++i) {
         watertight_components[i] = !component_open[i] && !component_nonmanifold[i];
         if (watertight_components[i]) ++report.watertight_components;
     }
@@ -1126,73 +1233,164 @@ bool build_surface_ibm_geometry_impl(const Mesh& mesh,
         error = "surface-IBM triangle BVH index range overflow";
         return false;
     }
-    TriangleBvh bvh(triangles, watertight_components);
-    const TriangleBvh* classifier =
-        config.geometry_policy == GeometryPolicy::ExteriorUnion ? &bvh : nullptr;
+    std::unique_ptr<TriangleBvh> bvh;
+    if (config.geometry_policy == GeometryPolicy::ExteriorUnion) {
+        bvh = std::make_unique<TriangleBvh>(triangles, watertight_components);
+    }
+    const TriangleBvh* classifier = bvh.get();
 
     std::vector<TriangleStatus> statuses(triangles.size());
-    std::vector<PolygonPatch> subdivision_stack;
-    subdivision_stack.reserve(64);
-    std::uint64_t candidate_patch_count = 0;
-    for (std::size_t triangle_index = 0; triangle_index < triangles.size(); ++triangle_index) {
-        const Triangle& triangle = triangles[triangle_index];
-        TriangleStatus& status = statuses[triangle_index];
-        if (!slab) {
-            if (!append_subdivided_triangle(triangle, watertight_components[triangle.component],
-                    classifier, config, markers, report, status, candidate_patch_count,
-                    subdivision_stack, error)) {
-                markers.clear();
-                report.markers = 0;
-                return false;
+    std::atomic<std::uint64_t> global_candidate_count{0};
+    std::atomic<bool> any_failed{false};
+
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const std::size_t num_threads = triangles.size() >= 64u
+        ? std::min<std::size_t>(std::min(hw, 16u), triangles.size())
+        : 1u;
+
+    struct WorkerResult {
+        std::vector<Marker> markers;
+        GeometryReport report_delta;
+        std::string error;
+        bool failed = false;
+    };
+    std::vector<WorkerResult> worker_results(num_threads);
+
+    auto process_range = [&](const std::size_t tid, const std::size_t t_begin, const std::size_t t_end) {
+        WorkerResult& wr = worker_results[tid];
+        BvhScratch bvh_scratch;
+        std::vector<PolygonPatch> subdivision_stack;
+        subdivision_stack.reserve(64);
+        std::uint64_t local_candidates = 0;
+        const double max_offset_pad = std::max(static_cast<double>(config.marker_spacing_lu) * 0.02, 1.0e-5);
+
+        for (std::size_t triangle_index = t_begin; triangle_index < t_end; ++triangle_index) {
+            if (any_failed.load(std::memory_order_relaxed)) break;
+            const Triangle& triangle = triangles[triangle_index];
+            TriangleStatus& status = statuses[triangle_index];
+            const bool wt = watertight_components[triangle.component];
+
+            // Parent-triangle AABB-disjoint fast path: for isolated watertight
+            // triangles, exterior parity is uniform across all sub-patches.
+            int uniform_orientation = 0;
+            if (classifier != nullptr && !classifier->empty() && wt) {
+                const double pad = std::max(max_offset_pad, triangle.max_edge * 1.0e-3);
+                if (classifier->triangle_is_isolated(triangle, static_cast<std::uint32_t>(triangle_index), pad, bvh_scratch)) {
+                    const Vec3d c = triangle_centroid(triangle);
+                    const double off = classification_offset(triangle.a, triangle.b, triangle.c, config.marker_spacing_lu);
+                    const bool m_in = classifier->inside_union(c - triangle.normal * off, bvh_scratch);
+                    const bool p_in = classifier->inside_union(c + triangle.normal * off, bvh_scratch);
+                    if (m_in != p_in) {
+                        uniform_orientation = p_in ? -1 : 1;
+                    }
+                }
             }
-            continue;
-        }
-        // Classify against the intact watertight solid, but subdivide only
-        // the part of its surface owned by this slab. No artificial cap is
-        // introduced at an interface, and large foundation faces are never
-        // tessellated when the outer ground uses bounce-back.
-        std::vector<Vec3d> polygon{triangle.a, triangle.b, triangle.c};
-        if (slab) {
+
+            if (!slab) {
+                if (!append_subdivided_triangle(triangle, wt, classifier, bvh_scratch, uniform_orientation,
+                        config, wr.markers, wr.report_delta, status, local_candidates,
+                        global_candidate_count, subdivision_stack, wr.error)) {
+                    wr.failed = true;
+                    any_failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                continue;
+            }
+            // Classify against the intact watertight solid, but subdivide only
+            // the part of its surface owned by this slab (stack-allocated polygon).
             const double low = std::min({triangle.a.z, triangle.b.z, triangle.c.z});
             const double high = std::max({triangle.a.z, triangle.b.z, triangle.c.z});
             if (low >= slab->upper_z_lu || high < slab->lower_z_lu ||
                 (!slab->include_lower_plane && high <= slab->lower_z_lu)) continue;
+
+            std::array<Vec3d, 8> poly = {triangle.a, triangle.b, triangle.c};
+            std::size_t poly_n = 3u;
             for (int side = 0; side < 2; ++side) {
-                if (polygon.empty()) break;
+                if (poly_n == 0u) break;
                 const double cut = side == 0 ? slab->lower_z_lu : slab->upper_z_lu;
-                std::vector<Vec3d> clipped;
-                Vec3d previous = polygon.back();
+                std::array<Vec3d, 8> clipped;
+                std::size_t clipped_n = 0u;
+                Vec3d previous = poly[poly_n - 1u];
                 bool previous_inside = side == 0 ? previous.z >= cut : previous.z <= cut;
-                for (const Vec3d& current : polygon) {
+                for (std::size_t k = 0u; k < poly_n; ++k) {
+                    const Vec3d& current = poly[k];
                     const bool inside = side == 0 ? current.z >= cut : current.z <= cut;
-                    if (inside != previous_inside) {
+                    if (inside != previous_inside && clipped_n < clipped.size()) {
                         Vec3d point = previous + (current - previous) *
                             ((cut - previous.z) / (current.z - previous.z));
                         point.z = cut;
-                        clipped.push_back(point);
+                        clipped[clipped_n++] = point;
                     }
-                    if (inside) clipped.push_back(current);
+                    if (inside && clipped_n < clipped.size()) clipped[clipped_n++] = current;
                     previous = current;
                     previous_inside = inside;
                 }
-                polygon = std::move(clipped);
+                poly = clipped;
+                poly_n = clipped_n;
+            }
+            for (std::size_t vertex = 1u; vertex + 1u < poly_n; ++vertex) {
+                Triangle patch = triangle;
+                patch.a = poly[0]; patch.b = poly[vertex]; patch.c = poly[vertex + 1u];
+                patch.area = 0.5 * norm(cross(patch.b - patch.a, patch.c - patch.a));
+                patch.max_edge = std::max({norm(patch.b - patch.a), norm(patch.c - patch.b),
+                                           norm(patch.a - patch.c)});
+                if (!(patch.area > 1.0e-20)) continue;
+                if (!append_subdivided_triangle(
+                        patch, wt, classifier, bvh_scratch, uniform_orientation,
+                        config, wr.markers, wr.report_delta, status, local_candidates,
+                        global_candidate_count, subdivision_stack, wr.error)) {
+                    wr.failed = true;
+                    any_failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
             }
         }
-        for (std::size_t vertex = 1; vertex + 1 < polygon.size(); ++vertex) {
-            Triangle patch = triangle;
-            patch.a = polygon[0]; patch.b = polygon[vertex]; patch.c = polygon[vertex+1];
-            patch.area = 0.5 * norm(cross(patch.b-patch.a, patch.c-patch.a));
-            patch.max_edge = std::max({norm(patch.b-patch.a), norm(patch.c-patch.b),
-                                       norm(patch.a-patch.c)});
-            if (!(patch.area > 1.0e-20)) continue;
-            if (!append_subdivided_triangle(
-                    patch, watertight_components[triangle.component], classifier,
-                    config, markers, report, status, candidate_patch_count,
-                    subdivision_stack, error)) {
-                markers.clear();
-                report.markers = 0;
-                return false;
-            }
+    };
+
+    if (num_threads <= 1u) {
+        process_range(0u, 0u, triangles.size());
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(num_threads - 1u);
+        const std::size_t chunk = (triangles.size() + num_threads - 1u) / num_threads;
+        for (std::size_t tid = 1u; tid < num_threads; ++tid) {
+            const std::size_t t0 = std::min(triangles.size(), tid * chunk);
+            const std::size_t t1 = std::min(triangles.size(), t0 + chunk);
+            threads.emplace_back([&, tid, t0, t1]() { process_range(tid, t0, t1); });
+        }
+        process_range(0u, 0u, std::min(triangles.size(), chunk));
+        for (std::thread& th : threads) th.join();
+    }
+
+    for (const WorkerResult& wr : worker_results) {
+        if (wr.failed) {
+            error = wr.error;
+            markers.clear();
+            report.markers = 0;
+            return false;
+        }
+    }
+
+    std::size_t total_markers = 0u;
+    for (const WorkerResult& wr : worker_results) {
+        total_markers += wr.markers.size();
+        report.internal_patches += wr.report_delta.internal_patches;
+        report.ambiguous_patches += wr.report_delta.ambiguous_patches;
+        report.marker_area_lu2 += wr.report_delta.marker_area_lu2;
+        report.retained_area_lu2 += wr.report_delta.retained_area_lu2;
+    }
+    if (total_markers > config.max_markers) {
+        error = "surface-IBM marker count exceeds culbm_surface_ibm_max_markers";
+        markers.clear();
+        report.markers = 0;
+        return false;
+    }
+    markers.reserve(total_markers);
+    std::uint64_t next_id = 0u;
+    for (WorkerResult& wr : worker_results) {
+        for (Marker& m : wr.markers) {
+            m.global_id = next_id++;
+            markers.push_back(m);
         }
     }
 
