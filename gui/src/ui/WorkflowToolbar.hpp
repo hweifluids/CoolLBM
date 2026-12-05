@@ -24,6 +24,7 @@ public:
     void setCheckpointInfo(bool hasCheckpoint, std::uint64_t step);
     void setUndoRedoState(bool canUndo, bool canRedo);
     void setFrameList(const QStringList& labels, int currentIndex);
+    void setFieldLevels(const QVector<int>& levels, int activeLevelFilter);
     void setAnimationPlaying(bool playing);
     void setLeftPanelCollapsed(bool collapsed);
     void setConsoleVisible(bool visible);
@@ -51,6 +52,7 @@ signals:
     void nextFrameRequested();
     void lastFrameRequested();
     void frameIndexSelected(int index);
+    void fieldLevelSelected(int levelFilter);
 
     void screenshotRequested();
     void exportAnimationRequested();
@@ -86,6 +88,7 @@ private:
     QToolButton* btnNext_ = nullptr;
     QToolButton* btnLast_ = nullptr;
     QComboBox* frameCombo_ = nullptr;
+    QComboBox* levelCombo_ = nullptr;
 
     QToolButton* btnScreenshot_ = nullptr;
     QToolButton* btnVideo_ = nullptr;

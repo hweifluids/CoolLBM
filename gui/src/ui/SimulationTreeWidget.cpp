@@ -272,12 +272,18 @@ void SimulationTreeWidget::promptRenameSelected() {
                            key.startsWith(QStringLiteral("derived.item:")) ||
                            key.startsWith(QStringLiteral("plot.item:")) ||
                            key.startsWith(QStringLiteral("geom.item:")) ||
+                           key.startsWith(QStringLiteral("nesting.box:")) ||
                            key.startsWith(QStringLiteral("probes.item:")) ||
                            key.startsWith(QStringLiteral("report.item:")) ||
                            key.startsWith(QStringLiteral("fieldfn.item:"));
     if (!renamable) return;
     bool ok = false;
-    const QString baseLabel = cur->text(0).section(QStringLiteral(" ["), 0, 0).section(QStringLiteral(" = "), 0, 0);
+    QString baseLabel = cur->text(0).section(QStringLiteral(" ["), 0, 0).section(QStringLiteral(" = "), 0, 0);
+    if (key.startsWith(QStringLiteral("nesting.box:"))) {
+        const int colon = baseLabel.indexOf(QStringLiteral(": "));
+        if (colon >= 0) baseLabel = baseLabel.mid(colon + 2);
+        baseLabel = baseLabel.section(QStringLiteral(" ("), 0, 0);
+    }
     const QString next = QInputDialog::getText(
         this, QStringLiteral("Rename Item"), QStringLiteral("New Name:"), QLineEdit::Normal, baseLabel, &ok).trimmed();
     if (ok && !next.isEmpty()) {
@@ -309,6 +315,10 @@ bool SimulationTreeWidget::eventFilter(QObject* watched, QEvent* event) {
             const QString key = selectedNodeKey();
             if (key.startsWith(QStringLiteral("geom.item:"))) {
                 emit removeGeometryRequested(key.mid(10).toInt());
+                return true;
+            }
+            if (key.startsWith(QStringLiteral("nesting.box:"))) {
+                emit removeNestingBoxRequested(key.mid(12).toInt());
                 return true;
             }
             if (key.startsWith(QStringLiteral("derived.item:"))) {
@@ -427,13 +437,26 @@ void SimulationTreeWidget::rebuildFromModel(const SimulationModel& model, const 
                 name += QStringLiteral(" [Missing STL]");
             }
         }
+        if (g.is_rotating()) {
+            if (std::fabs(g.rpm) > 1.0e-12) {
+                name += QStringLiteral(" [Rotating %1 RPM]").arg(g.rpm, 0, 'f', 0);
+            } else {
+                name += QStringLiteral(" [Rotating]");
+            }
+            if (!g.moving_voxels) {
+                name += QStringLiteral(" [Static Tangential]");
+            }
+        }
+        if (g.curved_wall.has_value() && *g.curved_wall) {
+            name += QStringLiteral(" [Curved Wall]");
+        }
         auto* gItem = makeNode(partsNode, name, QStringLiteral("geom.item:%1").arg(i), ic(GlyphId::Geometry));
         if (stlMissing) {
             gItem->setToolTip(0, QStringLiteral("Warning: STL mesh file could not be found on disk."));
         }
     }
     auto* opsNode = makeNode(geomRoot, QStringLiteral("Operations"), QStringLiteral("geom.ops"), ic(GlyphId::Solver));
-    makeNode(opsNode, QStringLiteral("Vertical Grid Nesting"), QStringLiteral("continua.nesting"), ic(GlyphId::Mesh));
+    makeNode(opsNode, QStringLiteral("Grid Nesting & Refinement"), QStringLiteral("continua.nesting"), ic(GlyphId::Mesh));
 
     // 2. Continua (exact STAR-CCM+ Physics 1 + Mesh 1)
     auto* contRoot = makeNode(simRoot, QStringLiteral("Continua"), QStringLiteral("continua.root"), ic(GlyphId::Continua));
@@ -452,10 +475,25 @@ void SimulationTreeWidget::rebuildFromModel(const SimulationModel& model, const 
              QStringLiteral("continua.units"), ic(GlyphId::Physics));
     makeNode(modelsNode, QStringLiteral("Fluid Properties"), QStringLiteral("continua.physics"), ic(GlyphId::Physics));
     if (model.deck.sgs.enabled) {
-        makeNode(modelsNode, QStringLiteral("Smagorinsky-Lilly LES"), QStringLiteral("continua.sgs"), ic(GlyphId::Physics));
+        QString sgsLabel = QStringLiteral("Smagorinsky-Lilly LES");
+        if (model.deck.sgs.model == Subgrid_Model::WALE) sgsLabel = QStringLiteral("WALE LES");
+        else if (model.deck.sgs.model == Subgrid_Model::Vreman) sgsLabel = QStringLiteral("Vreman LES");
+        makeNode(modelsNode, sgsLabel, QStringLiteral("continua.sgs"), ic(GlyphId::Physics));
     }
     if (model.deck.wall_model.enabled) {
         makeNode(modelsNode, QStringLiteral("Equilibrium Wall Model"), QStringLiteral("continua.wall"), ic(GlyphId::Boundary));
+    }
+    bool anyPartCurvedWall = false;
+    for (const auto& g : model.deck.geometries) {
+        if (g.curved_wall.has_value() && *g.curved_wall) { anyPartCurvedWall = true; break; }
+    }
+    if (model.deck.curved_wall.enabled || anyPartCurvedWall) {
+        QString cwModeLabel = QStringLiteral("Auto");
+        if (model.deck.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::Bouzidi) cwModeLabel = QStringLiteral("Bouzidi");
+        else if (model.deck.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::WallModel) cwModeLabel = QStringLiteral("Reichardt WM");
+        makeNode(modelsNode,
+                 QStringLiteral("Curved Wall Boundary (%1)").arg(cwModeLabel),
+                 QStringLiteral("continua.curved_wall"), ic(GlyphId::Boundary));
     }
     if (model.deck.surface_ibm.enabled) {
         makeNode(modelsNode, QStringLiteral("SurfaceIBM"), QStringLiteral("continua.ibm"), ic(GlyphId::Geometry));
@@ -476,7 +514,16 @@ void SimulationTreeWidget::rebuildFromModel(const SimulationModel& model, const 
     auto* meshRoot = makeNode(contRoot, QStringLiteral("Mesh 1"), QStringLiteral("continua.mesh_root"), ic(GlyphId::Mesh));
     makeNode(meshRoot, QStringLiteral("Grid Sizing"), QStringLiteral("continua.domain"), ic(GlyphId::Mesh));
     makeNode(meshRoot, QStringLiteral("Domain Decomposition"), QStringLiteral("continua.gpu_split"), ic(GlyphId::HpcExport));
-    makeNode(meshRoot, QStringLiteral("Vertical Nesting"), QStringLiteral("continua.nesting"), ic(GlyphId::Mesh));
+    auto* nestNode = makeNode(meshRoot, QStringLiteral("Grid Nesting & Refinement"), QStringLiteral("continua.nesting"), ic(GlyphId::Mesh));
+    for (int i = 0; i < static_cast<int>(model.deck.nesting_boxes.size()); ++i) {
+        const auto& b = model.deck.nesting_boxes[static_cast<std::size_t>(i)];
+        const int ratio = 1 << (i + 1);
+        const QString bName = b.name.empty() ? QStringLiteral("Box_%1").arg(i + 1) : QString::fromStdString(b.name);
+        makeNode(nestNode,
+                 QStringLiteral("L%1: %2 (%3x)").arg(i + 1).arg(bName).arg(ratio),
+                 QStringLiteral("nesting.box:%1").arg(i),
+                 ic(GlyphId::Clip));
+    }
 
     // 3. Regions
     auto* regRoot = makeNode(simRoot, QStringLiteral("Regions"), QStringLiteral("regions.root"), ic(GlyphId::Region));
@@ -765,7 +812,19 @@ void SimulationTreeWidget::onContextMenu(const QPoint& pos) {
         if (key.startsWith(QStringLiteral("geom.item:"))) {
             menu.addSeparator();
             const int idx = key.mid(10).toInt();
+            menu.addAction(QStringLiteral("Create 3D Refinement Box Around Part"), this, [this, idx]() { emit fitNestingBoxToGeometryRequested(idx); });
+            menu.addAction(QStringLiteral("Rename..."), this, &SimulationTreeWidget::promptRenameSelected);
             menu.addAction(QStringLiteral("Delete"), this, [this, idx]() { emit removeGeometryRequested(idx); });
+        }
+    } else if (key == QStringLiteral("continua.nesting") || key.startsWith(QStringLiteral("nesting.box:"))) {
+        menu.addAction(QStringLiteral("Add 3D Refinement Box"), this, &SimulationTreeWidget::addNestingBoxRequested);
+        if (key.startsWith(QStringLiteral("nesting.box:"))) {
+            const int idx = key.mid(12).toInt();
+            menu.addSeparator();
+            menu.addAction(QStringLiteral("Move Up (Coarser Level)"), this, [this, idx]() { emit moveNestingBoxRequested(idx, -1); });
+            menu.addAction(QStringLiteral("Move Down (Finer Level)"), this, [this, idx]() { emit moveNestingBoxRequested(idx, +1); });
+            menu.addAction(QStringLiteral("Rename..."), this, &SimulationTreeWidget::promptRenameSelected);
+            menu.addAction(QStringLiteral("Delete Box"), this, [this, idx]() { emit removeNestingBoxRequested(idx); });
         }
     } else if (key == QStringLiteral("derived.root") || key.startsWith(QStringLiteral("derived.item:")) || key.startsWith(QStringLiteral("probes.item:"))) {
         auto* newPart = menu.addMenu(QStringLiteral("New Part"));

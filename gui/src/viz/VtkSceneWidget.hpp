@@ -88,9 +88,13 @@ public:
                            vtkSmartPointer<vtkDataSet> particleDs,
                            const QString& particlePath);
     void clearLoadedResults();
+    void setCurrentSimulationStep(std::uint64_t step);
+    void clearCurrentSimulationStep();
     void setTimeAverageDataset(vtkSmartPointer<vtkDataSet> avgDs);
     void setExportPreviewBox(bool visible, const double bounds[6]);
     void setInteractiveExportBox(bool enabled, const double bounds[6]);
+    void setInteractiveNestingBox(int boxIndex, const double bounds[6]);
+    void setSelectedNestingBox(int boxIndex);
 
     // Interactive 3D point query probe mode
     void setPointProbeMode(bool enabled);
@@ -180,6 +184,9 @@ signals:
                                const std::array<double, 3>& start,
                                const std::array<double, 3>& end);
     void exportBoxEdited(double xmin, double xmax, double ymin, double ymax, double zmin, double zmax);
+    void nestingBoxEdited(int boxIndex,
+                          const std::array<double, 3>& minCorner,
+                          const std::array<double, 3>& maxCorner);
     void pointProbed(double x, double y, double z, const QVector<QPair<QString, QString>>& fieldReadouts);
     void createSolverProbeRequested(double x, double y, double z);
     void cameraModified(const CameraPreset& preset);
@@ -227,9 +234,11 @@ private:
     void extractFieldMetadata(vtkDataSet* ds);
     void trimCache();
     vtkSmartPointer<vtkDataSet> workingDatasetForField(const QString& fieldName);
+    std::uint64_t resolveCurrentStep() const;
     vtkSmartPointer<vtkPolyData> loadStlCached(const QString& path);
     vtkSmartPointer<vtkPolyData> buildGeometryPolyData(const coollbm::generic::GeometrySpec& g,
-                                                       const std::filesystem::path& baseDir);
+                                                       const std::filesystem::path& baseDir,
+                                                       const coollbm::generic::CoolLBMDeck* deck = nullptr);
     vtkSmartPointer<vtkPolyData> buildAllGeometriesPolyData(const SimulationModel& model);
     vtkSmartPointer<vtkPolyData> buildBoundaryFacePolyData(const SimulationModel& model,
                                                            const SimulationDiagnostics& diag,
@@ -260,6 +269,9 @@ private:
     QVector<vtkSmartPointer<vtkBoxWidget2>> boxWidgets_;
     QVector<vtkSmartPointer<vtkLineWidget2>> lineWidgets_;
     vtkSmartPointer<vtkBoxWidget2> exportBoxWidget_;
+    vtkSmartPointer<vtkBoxWidget2> nestingBoxWidget_;
+    int activeNestingBoxIndex_ = -1;
+    int selectedNestingBoxIndex_ = -1;
     vtkSmartPointer<vtkActor> probeMarkerActor_;
 
     vtkSmartPointer<vtkDataSet> activeDataset_;
@@ -268,6 +280,8 @@ private:
     vtkSmartPointer<vtkDataSet> activeParticles_;
     QString activeFieldPath_;
     QString activeParticlePath_;
+    bool hasExplicitStep_ = false;
+    std::uint64_t currentStep_ = 0u;
     QVector<LoadedFieldInfo> availableFields_;
     SceneVisualSettings lastVisual_;
     coollbm::generic::CoolLBMDeck lastDeck_;

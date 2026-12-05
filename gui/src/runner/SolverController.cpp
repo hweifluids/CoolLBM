@@ -311,14 +311,21 @@ bool SolverController::launchPreparedDeck(const coollbm::generic::CoolLBMDeck& d
     QString program = solverExe;
     QStringList args = solverArgs;
     if (ranks > 1) {
-        const QString mpiExe = resolveMpiExecutable(prefs.mpiExecPath);
-        if (!mpiExe.isEmpty()) {
-            program = mpiExe;
-            args.clear();
-            args << QStringLiteral("-n") << QString::number(ranks) << solverExe;
-            args.append(solverArgs);
+        QString infoRaw, infoErr;
+        const bool solverHasMpi = querySolverInfo(solverExe, infoRaw, infoErr) &&
+                                  infoRaw.contains(QStringLiteral("mpi=1"), Qt::CaseInsensitive);
+        if (solverHasMpi) {
+            const QString mpiExe = resolveMpiExecutable(prefs.mpiExecPath);
+            if (!mpiExe.isEmpty()) {
+                program = mpiExe;
+                args.clear();
+                args << QStringLiteral("-n") << QString::number(ranks) << solverExe;
+                args.append(solverArgs);
+            } else {
+                emit consoleLine(QStringLiteral("[CoolLBM] Multi-GPU split (%1 GPUs) requested; mpiexec not found — launching single-process P2P multi-GPU.").arg(ranks), false);
+            }
         } else {
-            emit consoleLine(QStringLiteral("[Warning] Multi-GPU split (%1 ranks) requested, but mpiexec was not found; running single-rank.").arg(ranks), true);
+            emit consoleLine(QStringLiteral("[CoolLBM] Multi-GPU split (%1 GPUs) launching in single-process P2P multi-GPU mode.").arg(ranks), false);
         }
     }
 
@@ -507,8 +514,8 @@ QString SolverController::patchTomlParameter(const QString& tomlText,
     else if (targetSection == QStringLiteral("physics.sgs") && targetKey == QStringLiteral("cs")) conflictingKey = QStringLiteral("cs_squared");
     else if (targetSection == QStringLiteral("physics.sgs") && targetKey == QStringLiteral("cs_squared")) conflictingKey = QStringLiteral("cs");
 
-    // Support indexed array-of-tables syntax such as geometry[0].rotate_deg or probes[1].interval
-    static const QRegularExpression arrRe(QStringLiteral("^([A-Za-z0-9_]+)\\[(\\d+)\\]$"));
+    // Support indexed array-of-tables syntax such as geometry[0].rotate_deg, probes[1].interval, or nesting.boxes[0].min
+    static const QRegularExpression arrRe(QStringLiteral("^([A-Za-z0-9_.]+)\\[(\\d+)\\]$"));
     const QRegularExpressionMatch arrMatch = arrRe.match(targetSection);
     if (arrMatch.hasMatch()) {
         const QString arrayName = arrMatch.captured(1);

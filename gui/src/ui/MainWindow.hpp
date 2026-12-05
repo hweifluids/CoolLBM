@@ -117,6 +117,11 @@ private slots:
 
     void onAddGeometry(const QString& kind);
     void onRemoveGeometry(int index);
+    void onAddNestingBox();
+    void onFitNestingBoxToGeometry(int geomIndex);
+    void onMoveNestingBox(int index, int delta);
+    void onRemoveNestingBox(int index);
+    void onNestingBoxGizmoToggled(int index, bool enabled);
     void onAddDerivedPart(const QString& kindName);
     void onRemoveDerivedPart(const QString& partId);
     void onAddProbe(bool isLine);
@@ -155,6 +160,7 @@ private slots:
     void onExportAnimation();
 
     void onFrameIndexSelected(int index);
+    void onFieldLevelSelected(int levelFilter);
     void onPlayFramesToggled();
     void onAnimationTimerTick();
 
@@ -214,7 +220,9 @@ private:
     SimulationModel model_;
     ResultCatalog resultCatalog_;
     QVector<ResultEntry> activeFieldFrames_;
+    int activeFieldLevelFilter_ = -2;
     int currentFrameIndex_ = -1;
+    int activeNestingBoxGizmoIndex_ = -1;
     QString currentProjectPath_;
     QString workspaceDir_;
     std::unique_ptr<QLockFile> projectLock_;

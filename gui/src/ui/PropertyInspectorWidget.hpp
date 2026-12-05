@@ -32,6 +32,7 @@ public:
     void setLiveTelemetry(const LiveTelemetry& sample);
     void clearLiveTelemetry();
     void setCheckpointInfo(const CheckpointInfo& info);
+    void setActiveNestingBoxGizmo(int index) { activeNestingBoxGizmoIndex_ = index; }
     void inspectNode(const QString& nodeKey, const SimulationModel& model);
     QString currentNodeKey() const { return currentNodeKey_; }
 
@@ -42,6 +43,11 @@ signals:
     void selectModelsRequested();
     void addGeometryRequested(const QString& kind);
     void removeGeometryRequested(int index);
+    void addNestingBoxRequested();
+    void fitNestingBoxToGeometryRequested(int geomIndex);
+    void moveNestingBoxRequested(int index, int delta);
+    void removeNestingBoxRequested(int index);
+    void nestingBoxGizmoToggled(int index, bool enabled);
     void addDerivedPartRequested(const QString& kindName);
     void removeDerivedPartRequested(const QString& partId);
     void addProbeRequested(bool isLine);
@@ -106,6 +112,7 @@ private:
     bool hasLiveTelemetry_ = false;
     LiveTelemetry lastTelemetry_;
     CheckpointInfo checkpointInfo_;
+    int activeNestingBoxGizmoIndex_ = -1;
 };
 
 } // namespace coollbm::gui

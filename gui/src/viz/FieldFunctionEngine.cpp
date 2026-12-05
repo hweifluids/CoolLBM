@@ -807,6 +807,9 @@ QString FieldFunctionEngine::fieldUnit(const QString& fieldName,
     if (k == QStringLiteral("tke")) {
         return si ? QStringLiteral("m^2/s^2") : QStringLiteral("lu^2/ts^2");
     }
+    if (k == QStringLiteral("tls")) {
+        return si ? QStringLiteral("m") : QStringLiteral("lu");
+    }
     if (k.contains(QStringLiteral("temp")) || k == QStringLiteral("t")) {
         return si ? QStringLiteral("K") : QStringLiteral("lu");
     }

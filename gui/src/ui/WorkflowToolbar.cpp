@@ -86,12 +86,20 @@ WorkflowToolbar::WorkflowToolbar(QWidget* parent)
     frameCombo_->addItem(QStringLiteral("No Solution"));
     frameCombo_->setEnabled(false);
 
+    levelCombo_ = new QComboBox(this);
+    levelCombo_->setObjectName(QStringLiteral("toolbar_level_combo"));
+    levelCombo_->setFixedWidth(74);
+    levelCombo_->setFixedHeight(24);
+    levelCombo_->setToolTip(QStringLiteral("Filter Multi-Level Nested Output (L0/L1/L2)"));
+    levelCombo_->setVisible(false);
+
     lay->addWidget(btnFirst_);
     lay->addWidget(btnPrev_);
     lay->addWidget(btnPlay_);
     lay->addWidget(btnNext_);
     lay->addWidget(btnLast_);
     lay->addWidget(frameCombo_, 0, Qt::AlignVCenter);
+    lay->addWidget(levelCombo_, 0, Qt::AlignVCenter);
     lay->addWidget(new DotSeparatorWidget(this));
 
     btnScreenshot_ = makeBtn(QStringLiteral("Save Active Image (PNG)"));
@@ -169,6 +177,10 @@ WorkflowToolbar::WorkflowToolbar(QWidget* parent)
     connect(frameCombo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
         if (frameCombo_->signalsBlocked()) return;
         emit frameIndexSelected(idx);
+    });
+    connect(levelCombo_, &QComboBox::currentIndexChanged, this, [this](int idx) {
+        if (levelCombo_->signalsBlocked() || idx < 0) return;
+        emit fieldLevelSelected(levelCombo_->itemData(idx).toInt());
     });
 
     connect(btnScreenshot_, &QToolButton::clicked, this, &WorkflowToolbar::screenshotRequested);
@@ -285,6 +297,27 @@ void WorkflowToolbar::setFrameList(const QStringList& labels, int currentIndex) 
     btnNext_->setEnabled(hasFrames);
     btnLast_->setEnabled(hasFrames);
     btnVideo_->setEnabled(labels.size() > 1);
+}
+
+void WorkflowToolbar::setFieldLevels(const QVector<int>& levels, int activeLevelFilter) {
+    if (!levelCombo_) return;
+    levelCombo_->blockSignals(true);
+    levelCombo_->clear();
+    if (levels.size() <= 1) {
+        levelCombo_->setVisible(false);
+        levelCombo_->blockSignals(false);
+        return;
+    }
+    levelCombo_->addItem(QStringLiteral("All Lvls"), -2);
+    int selectIdx = 0;
+    for (int lv : levels) {
+        const int idx = levelCombo_->count();
+        levelCombo_->addItem(QStringLiteral("L%1 (%2x)").arg(lv).arg(1 << lv), lv);
+        if (lv == activeLevelFilter) selectIdx = idx;
+    }
+    levelCombo_->setCurrentIndex(selectIdx);
+    levelCombo_->setVisible(true);
+    levelCombo_->blockSignals(false);
 }
 
 void WorkflowToolbar::setAnimationPlaying(bool playing) {

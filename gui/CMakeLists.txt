@@ -60,6 +60,7 @@ find_package(Threads REQUIRED)
 # Lightweight CPU-only CoolLBM deck/config library (zero CUDA driver dependency)
 # ---------------------------------------------------------------------------
 add_library(coollbm_gui_deck STATIC
+    "${COOLLBM_REPO_ROOT}/src/box_nesting_plan.cpp"
     "${COOLLBM_REPO_ROOT}/src/generic/toml_parser.cpp"
     "${COOLLBM_REPO_ROOT}/src/generic/deck.cpp"
     "${COOLLBM_REPO_ROOT}/src/surface_ibm_config.cpp"

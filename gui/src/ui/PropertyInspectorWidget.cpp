@@ -818,6 +818,19 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addReadOnly(QStringLiteral("Lattice Mach Number"), QString::number(d.mach, 'f', 4));
         addReadOnly(QStringLiteral("Reynolds Number"), QString::number(d.reynolds, 'g', 5));
         addReadOnly(QStringLiteral("Est. VRAM / GPU"), QStringLiteral("%1 MiB (%2 GPU rank(s))").arg(d.estimatedVramMiBPerGpu, 0, 'f', 1).arg(d.totalGpus));
+        if (!d.boxLevels.isEmpty()) {
+            addSection(QStringLiteral("3D Box Nesting Levels (%1)").arg(d.boxLevels.size()));
+            addReadOnly(QStringLiteral("Cell Updates / Coarse Step"),
+                        QStringLiteral("%1 M").arg(d.totalUpdatesPerCoarseStep / 1.0e6, 0, 'f', 2));
+            for (int li = 0; li < d.boxLevels.size(); ++li) {
+                const auto& lv = d.boxLevels[li];
+                addReadOnly(QStringLiteral("L%1 (%2x) %3").arg(li).arg(lv.ratio).arg(lv.label),
+                            QStringLiteral("%1x%2x%3 | dx=%4 %5 | %6M cells")
+                                .arg(lv.res[0]).arg(lv.res[1]).arg(lv.res[2])
+                                .arg(lv.dx, 0, 'g', 4).arg(lenUnit)
+                                .arg(static_cast<double>(lv.cells) / 1.0e6, 0, 'f', 2));
+            }
+        }
         if (checkpointInfo_.valid) {
             addReadOnly(QStringLiteral("Restart Checkpoint"),
                         QStringLiteral("Step %1 (t = %2 %3) - Resumable")
@@ -856,8 +869,21 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                     : (model_.deck.collision == Collision_Operator::MRT ? QStringLiteral("MRT") : QStringLiteral("SRT")));
         addReadOnly(QStringLiteral("DDF Storage"), model_.deck.ddf_storage == DDF_Storage::FP32 ? QStringLiteral("FP32") : (model_.deck.ddf_storage == DDF_Storage::FP16S ? QStringLiteral("FP16S") : QStringLiteral("FP16C")));
         addReadOnly(QStringLiteral("Unit System"), si ? QStringLiteral("SI (Metric)") : QStringLiteral("Lattice"));
-        addReadOnly(QStringLiteral("Viscous Regime"), model_.deck.sgs.enabled ? QStringLiteral("Smagorinsky-Lilly LES") : QStringLiteral("Laminar"));
+        const auto sgsName = [&]() -> QString {
+            if (!model_.deck.sgs.enabled) return QStringLiteral("Laminar");
+            if (model_.deck.sgs.model == Subgrid_Model::WALE) return QStringLiteral("WALE LES");
+            if (model_.deck.sgs.model == Subgrid_Model::Vreman) return QStringLiteral("Vreman LES");
+            return QStringLiteral("Smagorinsky-Lilly LES");
+        }();
+        const auto cwName = [&]() -> QString {
+            if (!model_.deck.curved_wall.enabled) return QStringLiteral("Disabled");
+            if (model_.deck.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::Bouzidi) return QStringLiteral("Bouzidi 2nd-Order");
+            if (model_.deck.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::WallModel) return QStringLiteral("Reichardt Wall Model");
+            return QStringLiteral("Auto (Bouzidi / Reichardt WM)");
+        }();
+        addReadOnly(QStringLiteral("Viscous Regime"), sgsName);
         addReadOnly(QStringLiteral("Wall Treatment"), model_.deck.wall_model.enabled ? QStringLiteral("Equilibrium Wall Model") : QStringLiteral("No-Slip"));
+        addReadOnly(QStringLiteral("Curved Wall Boundary"), cwName);
         addReadOnly(QStringLiteral("Immersed Boundary"), model_.deck.surface_ibm.enabled ? QStringLiteral("SurfaceIBM") : QStringLiteral("Voxelized"));
         addReadOnly(QStringLiteral("Thermal Energy"), model_.deck.thermal_enabled ? (model_.deck.thermal_lattice == Temperature_Lattice::Q19 ? QStringLiteral("D3Q19") : QStringLiteral("D3Q7")) : QStringLiteral("Disabled"));
         addReadOnly(QStringLiteral("Lagrangian Particles"), model_.deck.particles.enabled ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
@@ -875,7 +901,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addDouble(QStringLiteral("Reference Velocity"), model_.deck.reference_velocity, 1e-6, 1e6, 5, 0.1, QStringLiteral("m/s"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.reference_velocity = v; commit(next, QStringLiteral("Edit Reference Velocity"), false);
         });
-        addDouble(QStringLiteral("LBM Reference Velocity"), model_.deck.lbm_reference_velocity, 1e-4, 0.35, 5, 0.01, QStringLiteral("lu/ts"), [this, commit](double v) {
+        addDouble(QStringLiteral("LBM Reference Velocity"), model_.deck.lbm_reference_velocity, 1e-4, 0.30, 5, 0.01, QStringLiteral("lu/ts"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.lbm_reference_velocity = v; commit(next, QStringLiteral("Edit LBM Reference Velocity"), false);
         });
         addDouble(QStringLiteral("Reference Density"), model_.deck.density, 1e-5, 1e5, 5, 0.1, si ? QStringLiteral("kg/m^3") : QStringLiteral("lbm"), [this, commit](double v) {
@@ -976,7 +1002,14 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
             model_.deck.resolution[1] ? model_.deck.resolution[1] : model_.deck.resolved_grid[1],
             model_.deck.resolution[2] ? model_.deck.resolution[2] : model_.deck.resolved_grid[2]};
         addUint3(QStringLiteral("Resolution (Nx, Ny, Nz)"), curRes, 4, 8192, [this, commit](auto v) {
-            SimulationModel next = model_; next.deck.resolution = v; next.deck.has_resolution = true; next.deck.has_size = false;
+            SimulationModel next = model_;
+            next.deck.resolution = v;
+            next.deck.has_resolution = true;
+            if (next.deck.unit_mode == coollbm::generic::UnitMode::SI && next.deck.has_size && next.deck.size[0] > 0.0) {
+                next.deck.cell_size = next.deck.size[0] / static_cast<double>(std::max<std::uint32_t>(1u, v[0]));
+            } else {
+                next.deck.has_size = false;
+            }
             commit(next, QStringLiteral("Edit Resolution"), true);
         });
         addSection(QStringLiteral("Domain Decomposition"));
@@ -986,30 +1019,206 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         const SimulationDiagnostics d = model_.computeDiagnostics();
         addReadOnly(QStringLiteral("Total GPU Ranks"), QString::number(d.totalGpus));
         addReadOnly(QStringLiteral("Est. VRAM / GPU"), QStringLiteral("%1 MiB").arg(d.estimatedVramMiBPerGpu, 0, 'f', 1));
+        if (model_.deck.nesting_enabled && !model_.deck.nesting_boxes.empty()) {
+            addReadOnly(QStringLiteral("3D Box Alignment"),
+                        QStringLiteral("Auto-snapped to multiples of [%1, %2, %3]")
+                            .arg(model_.deck.gpu_split[0]).arg(model_.deck.gpu_split[1]).arg(model_.deck.gpu_split[2]));
+        }
         return;
     }
 
     if (nodeKey == QStringLiteral("continua.nesting")) {
-        resetGrid(QStringLiteral("Vertical Grid Nesting"));
-        addSection(QStringLiteral("Conservative Vertical Nesting"));
-        addBool(QStringLiteral("Enabled"), model_.deck.nesting_enabled, [this, commit](bool on) {
-            SimulationModel next = model_; next.deck.nesting_enabled = on; commit(next, QStringLiteral("Toggle Nesting"), true);
-        });
-        QStringList zList;
-        for (double z : model_.deck.nesting_z_interfaces) zList << QString::number(z, 'g', 6);
-        addText(QStringLiteral("Z Interfaces"), zList.join(QStringLiteral(", ")), [this, commit](const QString& txt) {
-            SimulationModel next = model_;
-            next.deck.nesting_z_interfaces.clear();
-            for (const QString& tok : txt.split(',', Qt::SkipEmptyParts)) {
-                bool ok = false;
-                const double v = tok.trimmed().toDouble(&ok);
-                if (ok && v > 0.0) next.deck.nesting_z_interfaces.push_back(v);
+        resetGrid(QStringLiteral("Grid Nesting & Refinement"));
+        addSection(QStringLiteral("Nesting Strategy"));
+        const int curMode = !model_.deck.nesting_enabled ? 0
+                            : (!model_.deck.nesting_boxes.empty() ? 2 : 1);
+        addCombo(QStringLiteral("Nesting Mode"),
+                 {QStringLiteral("Off (Uniform Grid)"),
+                  QStringLiteral("Vertical Slabs (z_interfaces)"),
+                  QStringLiteral("3D Refinement Boxes ([[nesting.boxes]])")},
+                 curMode, [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     if (idx == 0) {
+                         next.deck.nesting_enabled = false;
+                     } else if (idx == 1) {
+                         next.deck.nesting_enabled = true;
+                         next.deck.nesting_boxes.clear();
+                         if (next.deck.nesting_z_interfaces.empty()) {
+                             const SimulationDiagnostics diag = next.computeDiagnostics();
+                             const double lz = diag.valid ? (static_cast<double>(diag.grid[2]) * diag.dx) : 1.0;
+                             next.deck.nesting_z_interfaces.push_back(0.5 * lz);
+                         }
+                     } else {
+                         next.deck.nesting_enabled = true;
+                         next.deck.nesting_z_interfaces.clear();
+                         if (next.deck.nesting_boxes.empty()) {
+                             const SimulationDiagnostics diag = next.computeDiagnostics();
+                             const double lx = diag.valid ? (static_cast<double>(diag.grid[0]) * diag.dx) : 1.0;
+                             const double ly = diag.valid ? (static_cast<double>(diag.grid[1]) * diag.dx) : 1.0;
+                             const double lz = diag.valid ? (static_cast<double>(diag.grid[2]) * diag.dx) : 1.0;
+                             coollbm::generic::BoxRefinementSpec box;
+                             box.name = "L1_2x";
+                             box.min_corner = {next.deck.origin[0] + 0.25 * lx,
+                                               next.deck.origin[1] + 0.25 * ly,
+                                               next.deck.origin[2]};
+                             box.max_corner = {next.deck.origin[0] + 0.75 * lx,
+                                               next.deck.origin[1] + 0.75 * ly,
+                                               next.deck.origin[2] + 0.60 * lz};
+                             next.deck.nesting_boxes.push_back(box);
+                         }
+                     }
+                     commit(next, QStringLiteral("Change Nesting Mode"), true);
+                 });
+
+        if (curMode == 1) {
+            addSection(QStringLiteral("Vertical Slab Interfaces"));
+            QStringList zList;
+            for (double z : model_.deck.nesting_z_interfaces) zList << QString::number(z, 'g', 6);
+            addText(QStringLiteral("Z Interfaces"), zList.join(QStringLiteral(", ")), [this, commit](const QString& txt) {
+                SimulationModel next = model_;
+                next.deck.nesting_z_interfaces.clear();
+                for (const QString& tok : txt.split(',', Qt::SkipEmptyParts)) {
+                    bool ok = false;
+                    const double v = tok.trimmed().toDouble(&ok);
+                    if (ok && v > 0.0) next.deck.nesting_z_interfaces.push_back(v);
+                }
+                commit(next, QStringLiteral("Edit Nesting Z Interfaces"), true);
+            });
+        } else if (curMode == 2) {
+            addSection(QStringLiteral("3D Volumetric Refinement Boxes (Outer -> Inner)"));
+            addPicker(QStringLiteral("Add Refinement Level"),
+                      QStringLiteral("+ Add 3D Refinement Box (L%1, %2x)")
+                          .arg(model_.deck.nesting_boxes.size() + 1)
+                          .arg(1 << (model_.deck.nesting_boxes.size() + 1)),
+                      QStringLiteral("Add a nested 3D refinement box inside the previous level"),
+                      [this]() { emit addNestingBoxRequested(); });
+            if (!model_.deck.geometries.empty()) {
+                addPicker(QStringLiteral("Auto-Fit Geometry"),
+                          QStringLiteral("Fit Refinement Box Around '%1'")
+                              .arg(QString::fromStdString(model_.deck.geometries.front().name)),
+                          QStringLiteral("Create a padded 3D refinement box around the first geometry part"),
+                          [this]() { emit fitNestingBoxToGeometryRequested(0); });
             }
-            commit(next, QStringLiteral("Edit Nesting Z Interfaces"), true);
-        });
+        }
+
         const SimulationDiagnostics d = model_.computeDiagnostics();
-        addReadOnly(QStringLiteral("Nesting Levels"), QString::number(model_.deck.nesting_enabled ? (model_.deck.nesting_z_interfaces.size() + 1) : 1));
-        addReadOnly(QStringLiteral("Total Nested Cells"), QString::number(static_cast<qulonglong>(d.totalNestedCells)));
+        addSection(QStringLiteral("Resolved Multi-Level Summary"));
+        const int levels = !model_.deck.nesting_enabled ? 1
+                           : (!model_.deck.nesting_boxes.empty()
+                                  ? static_cast<int>(model_.deck.nesting_boxes.size() + 1)
+                                  : static_cast<int>(model_.deck.nesting_z_interfaces.size() + 1));
+        addReadOnly(QStringLiteral("Nesting Levels"), QString::number(levels));
+        addReadOnly(QStringLiteral("Total Cells"), QStringLiteral("%1 (%2 M)")
+                                                       .arg(static_cast<qulonglong>(d.totalNestedCells))
+                                                       .arg(static_cast<double>(d.totalNestedCells) / 1.0e6, 0, 'f', 2));
+        addReadOnly(QStringLiteral("Est. VRAM / GPU"), QStringLiteral("%1 MiB (%2 GPU rank(s))")
+                                                           .arg(d.estimatedVramMiBPerGpu, 0, 'f', 1).arg(d.totalGpus));
+        for (int li = 0; li < d.boxLevels.size(); ++li) {
+            const auto& lv = d.boxLevels[li];
+            addReadOnly(QStringLiteral("L%1 (%2x) %3").arg(li).arg(lv.ratio).arg(lv.label),
+                        QStringLiteral("%1x%2x%3 | dx=%4 %5 | %6M cells")
+                            .arg(lv.res[0]).arg(lv.res[1]).arg(lv.res[2])
+                            .arg(lv.dx, 0, 'g', 4).arg(lenUnit)
+                            .arg(static_cast<double>(lv.cells) / 1.0e6, 0, 'f', 2));
+        }
+        return;
+    }
+
+    if (nodeKey.startsWith(QStringLiteral("nesting.box:"))) {
+        const int idx = nodeKey.mid(12).toInt();
+        if (idx >= 0 && idx < static_cast<int>(model_.deck.nesting_boxes.size())) {
+            const auto& b = model_.deck.nesting_boxes[static_cast<std::size_t>(idx)];
+            const int ratio = 1 << (idx + 1);
+            const QString bName = b.name.empty() ? QStringLiteral("L%1_%2x").arg(idx + 1).arg(ratio) : QString::fromStdString(b.name);
+            resetGrid(QStringLiteral("Refinement Box L%1: %2").arg(idx + 1).arg(bName));
+            addSection(QStringLiteral("3D Refinement Box (Level L%1, %2x)").arg(idx + 1).arg(ratio));
+            addText(QStringLiteral("Name"), bName, [this, idx, commit](const QString& v) {
+                const QString trimmed = v.trimmed();
+                if (trimmed.isEmpty()) return;
+                SimulationModel next = model_;
+                next.deck.nesting_boxes[static_cast<std::size_t>(idx)].name = trimmed.toStdString();
+                commit(next, QStringLiteral("Rename Refinement Box"), true);
+            });
+            addVec3(QStringLiteral("Min Corner (x, y, z)"), b.min_corner, 5, [this, idx, commit](auto v) {
+                SimulationModel next = model_;
+                next.deck.nesting_boxes[static_cast<std::size_t>(idx)].min_corner = v;
+                next.deck.nesting_enabled = true;
+                commit(next, QStringLiteral("Edit Refinement Box Min"), true);
+            });
+            addVec3(QStringLiteral("Max Corner (x, y, z)"), b.max_corner, 5, [this, idx, commit](auto v) {
+                SimulationModel next = model_;
+                next.deck.nesting_boxes[static_cast<std::size_t>(idx)].max_corner = v;
+                next.deck.nesting_enabled = true;
+                commit(next, QStringLiteral("Edit Refinement Box Max"), true);
+            });
+            const std::array<double, 3> center = {
+                0.5 * (b.min_corner[0] + b.max_corner[0]),
+                0.5 * (b.min_corner[1] + b.max_corner[1]),
+                0.5 * (b.min_corner[2] + b.max_corner[2])
+            };
+            const std::array<double, 3> extent = {
+                std::max(1e-6, b.max_corner[0] - b.min_corner[0]),
+                std::max(1e-6, b.max_corner[1] - b.min_corner[1]),
+                std::max(1e-6, b.max_corner[2] - b.min_corner[2])
+            };
+            addVec3(QStringLiteral("Center (x, y, z)"), center, 5, [this, idx, extent, commit](auto c) {
+                SimulationModel next = model_;
+                auto& box = next.deck.nesting_boxes[static_cast<std::size_t>(idx)];
+                for (int a = 0; a < 3; ++a) {
+                    box.min_corner[a] = c[a] - 0.5 * extent[a];
+                    box.max_corner[a] = c[a] + 0.5 * extent[a];
+                }
+                commit(next, QStringLiteral("Move Refinement Box"), true);
+            });
+            addVec3(QStringLiteral("Size (Lx, Ly, Lz)"), extent, 5, [this, idx, center, commit](auto s) {
+                SimulationModel next = model_;
+                auto& box = next.deck.nesting_boxes[static_cast<std::size_t>(idx)];
+                for (int a = 0; a < 3; ++a) {
+                    const double hs = 0.5 * std::max(1e-6, s[a]);
+                    box.min_corner[a] = center[a] - hs;
+                    box.max_corner[a] = center[a] + hs;
+                }
+                commit(next, QStringLiteral("Resize Refinement Box"), true);
+            });
+            addBool(QStringLiteral("Interactive 3D Box Gizmo"), activeNestingBoxGizmoIndex_ == idx, [this, idx](bool on) {
+                activeNestingBoxGizmoIndex_ = on ? idx : -1;
+                emit nestingBoxGizmoToggled(idx, on);
+            });
+
+            addSection(QStringLiteral("Quick Actions"));
+            addPicker(QStringLiteral("Ground Alignment"), QStringLiteral("Snap Bottom to Domain Floor (z_min)"),
+                      QStringLiteral("Set box min_z equal to domain origin z for rolling-ground/floor contact"),
+                      [this, idx, commit]() {
+                          SimulationModel next = model_;
+                          next.deck.nesting_boxes[static_cast<std::size_t>(idx)].min_corner[2] = next.deck.origin[2];
+                          commit(next, QStringLiteral("Snap Box to Ground"), true);
+                      });
+            if (idx > 0) {
+                addPicker(QStringLiteral("Hierarchy Order"), QStringLiteral("Move Up (Coarser Level)"),
+                          QStringLiteral("Swap this box with the coarser outer level"),
+                          [this, idx]() { emit moveNestingBoxRequested(idx, -1); });
+            }
+            if (idx + 1 < static_cast<int>(model_.deck.nesting_boxes.size())) {
+                addPicker(QStringLiteral("Hierarchy Order"), QStringLiteral("Move Down (Finer Level)"),
+                          QStringLiteral("Swap this box with the finer inner level"),
+                          [this, idx]() { emit moveNestingBoxRequested(idx, +1); });
+            }
+            addPicker(QStringLiteral("Remove"), QStringLiteral("Delete Refinement Box"),
+                      QStringLiteral("Remove this 3D refinement box"),
+                      [this, idx]() { emit removeNestingBoxRequested(idx); });
+
+            const SimulationDiagnostics d = model_.computeDiagnostics();
+            if (idx + 1 < d.boxLevels.size()) {
+                const auto& lv = d.boxLevels[idx + 1];
+                addSection(QStringLiteral("Snapped Grid Resolution"));
+                addReadOnly(QStringLiteral("Snapped Resolution"), QStringLiteral("%1 x %2 x %3").arg(lv.res[0]).arg(lv.res[1]).arg(lv.res[2]));
+                addReadOnly(QStringLiteral("Cell Size dx"), QStringLiteral("%1 %2").arg(lv.dx, 0, 'g', 5).arg(lenUnit));
+                addReadOnly(QStringLiteral("Time Step dt"), QStringLiteral("%1 %2").arg(lv.dt, 0, 'g', 5).arg(timeUnit));
+                addReadOnly(QStringLiteral("Level Cells"), QStringLiteral("%1 (%2 M)")
+                                                               .arg(static_cast<qulonglong>(lv.cells))
+                                                               .arg(static_cast<double>(lv.cells) / 1.0e6, 0, 'f', 2));
+            }
+        }
         return;
     }
 
@@ -1045,14 +1254,34 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
     }
 
     if (nodeKey == QStringLiteral("continua.sgs")) {
-        resetGrid(QStringLiteral("Smagorinsky-Lilly LES"));
-        addSection(QStringLiteral("Smagorinsky-Lilly LES"));
+        resetGrid(QStringLiteral("Subgrid-Scale LES"));
+        addSection(QStringLiteral("Turbulence SGS Model"));
         addBool(QStringLiteral("Enabled"), model_.deck.sgs.enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.sgs.enabled = on; commit(next, QStringLiteral("Toggle SGS LES"), false);
         });
-        addDouble(QStringLiteral("Smagorinsky Constant Cs"), model_.deck.sgs.smagorinsky_constant, 0.0, 1.0, 5, 0.01, QString(), [this, commit](double v) {
-            SimulationModel next = model_; next.deck.sgs.smagorinsky_constant = static_cast<float>(v); commit(next, QStringLiteral("Edit Cs"), false);
-        });
+        const int sgsIdx = (model_.deck.sgs.model == Subgrid_Model::WALE) ? 1
+                           : (model_.deck.sgs.model == Subgrid_Model::Vreman ? 2 : 0);
+        addCombo(QStringLiteral("SGS Model"),
+                 {QStringLiteral("Smagorinsky-Lilly"), QStringLiteral("WALE (Nicoud & Ducros)"), QStringLiteral("Vreman")},
+                 sgsIdx, [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.sgs.model = (idx == 1) ? Subgrid_Model::WALE
+                                                      : (idx == 2 ? Subgrid_Model::Vreman : Subgrid_Model::Smagorinsky);
+                     commit(next, QStringLiteral("Change SGS Model"), false);
+                 });
+        if (model_.deck.sgs.model == Subgrid_Model::WALE) {
+            addDouble(QStringLiteral("WALE Constant Cw"), model_.deck.sgs.wale_constant, 0.0, 2.0, 4, 0.025, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.sgs.wale_constant = static_cast<float>(v); commit(next, QStringLiteral("Edit Cw"), false);
+            });
+        } else if (model_.deck.sgs.model == Subgrid_Model::Vreman) {
+            addDouble(QStringLiteral("Vreman Constant Cv"), model_.deck.sgs.vreman_constant, 0.0, 2.0, 4, 0.01, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.sgs.vreman_constant = static_cast<float>(v); commit(next, QStringLiteral("Edit Cv"), false);
+            });
+        } else {
+            addDouble(QStringLiteral("Smagorinsky Constant Cs"), model_.deck.sgs.smagorinsky_constant, 0.0, 1.0, 5, 0.01, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.sgs.smagorinsky_constant = static_cast<float>(v); commit(next, QStringLiteral("Edit Cs"), false);
+            });
+        }
         addBool(QStringLiteral("Scalar Coupling"), model_.deck.sgs.scalar_coupling, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.sgs.scalar_coupling = on; commit(next, QStringLiteral("Toggle SGS Scalar Coupling"), false);
         });
@@ -1064,6 +1293,42 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         });
         addInt(QStringLiteral("Diagnostics Interval"), clampInt(model_.deck.sgs_diagnostics_interval, 0, 10000000), 0, 10000000, QStringLiteral("steps"), [this, commit](int v) {
             SimulationModel next = model_; next.deck.sgs_diagnostics_interval = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit SGS Diagnostics Interval"), false);
+        });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("continua.curved_wall")) {
+        resetGrid(QStringLiteral("Curved Wall Boundary"));
+        addSection(QStringLiteral("Sub-Voxel Curved Wall (Bouzidi / Reichardt WM)"));
+        addBool(QStringLiteral("Enabled Globally"), model_.deck.curved_wall.enabled, [this, commit](bool on) {
+            SimulationModel next = model_;
+            next.deck.curved_wall.enabled = on;
+            if (on) next.deck.surface_ibm.enabled = false;
+            commit(next, QStringLiteral("Toggle Curved Wall Boundary"), true);
+        });
+        const int cwIdx = (model_.deck.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::Bouzidi) ? 1
+                          : (model_.deck.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::WallModel ? 2 : 0);
+        addCombo(QStringLiteral("Boundary Mode"),
+                 {QStringLiteral("Auto (Bouzidi / Wall Model)"),
+                  QStringLiteral("Bouzidi (2nd-Order No-Slip)"),
+                  QStringLiteral("Reichardt Wall Model (High-Re)")},
+                 cwIdx, [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.curved_wall.mode = (idx == 1) ? coollbm::solver::Curved_Wall_Mode::Bouzidi
+                                                             : (idx == 2 ? coollbm::solver::Curved_Wall_Mode::WallModel : coollbm::solver::Curved_Wall_Mode::Auto);
+                     commit(next, QStringLiteral("Change Curved Wall Mode"), false);
+                 });
+        addDouble(QStringLiteral("Exchange Distance"), model_.deck.curved_wall.exchange_distance_lu, 1.0, 4.0, 3, 0.1, QStringLiteral("lu"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.curved_wall.exchange_distance_lu = static_cast<float>(v); commit(next, QStringLiteral("Edit Exchange Distance"), false);
+        });
+        addDouble(QStringLiteral("von Karman kappa"), model_.deck.curved_wall.kappa, 0.1, 1.0, 4, 0.01, QString(), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.curved_wall.kappa = static_cast<float>(v); commit(next, QStringLiteral("Edit Curved Wall kappa"), false);
+        });
+        addDouble(QStringLiteral("Smooth Wall Intercept B"), model_.deck.curved_wall.smooth_wall_B, 0.0, 20.0, 3, 0.1, QString(), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.curved_wall.smooth_wall_B = static_cast<float>(v); commit(next, QStringLiteral("Edit Curved Wall B"), false);
+        });
+        addDouble(QStringLiteral("Roughness z0"), model_.deck.curved_wall.z0_m, 0.0, 10.0, 5, 0.001, QStringLiteral("m"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.curved_wall.z0_m = static_cast<float>(v); commit(next, QStringLiteral("Edit Curved Wall z0"), false);
         });
         return;
     }
@@ -1104,7 +1369,15 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addBool(QStringLiteral("Enabled"), model_.deck.surface_ibm.enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.surface_ibm.enabled = on; commit(next, QStringLiteral("Toggle SurfaceIBM"), true);
         });
-        addCombo(QStringLiteral("Delta Kernel"), {QStringLiteral("Roma3Point")}, 0, [](int) {});
+        addCombo(QStringLiteral("Delta Kernel"), {QStringLiteral("Roma3Point"), QStringLiteral("Linear2Point")},
+                 model_.deck.surface_ibm.delta_kernel == coollbm::surface_ibm::DeltaKernel::Linear2Point ? 1 : 0,
+                 [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.surface_ibm.delta_kernel = (idx == 1)
+                         ? coollbm::surface_ibm::DeltaKernel::Linear2Point
+                         : coollbm::surface_ibm::DeltaKernel::Roma3Point;
+                     commit(next, QStringLiteral("Change IBM Delta Kernel"), false);
+                 });
         addCombo(QStringLiteral("Geometry Policy"), {QStringLiteral("ExteriorUnion"), QStringLiteral("AllTriangles")},
                  model_.deck.surface_ibm.geometry_policy == coollbm::surface_ibm::GeometryPolicy::AllTriangles ? 1 : 0,
                  [this, commit](int idx) {
@@ -1114,7 +1387,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                          : coollbm::surface_ibm::GeometryPolicy::ExteriorUnion;
                      commit(next, QStringLiteral("Change IBM Geometry Policy"), false);
                  });
-        addDouble(QStringLiteral("Marker Spacing"), model_.deck.surface_ibm.marker_spacing_lu, 0.2, 4.0, 3, 0.05, QStringLiteral("lu"), [this, commit](double v) {
+        addDouble(QStringLiteral("Marker Spacing"), model_.deck.surface_ibm.marker_spacing_lu, 0.1, 10.0, 3, 0.05, QStringLiteral("lu"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.surface_ibm.marker_spacing_lu = static_cast<float>(v); commit(next, QStringLiteral("Edit IBM Marker Spacing"), false);
         });
         addInt(QStringLiteral("Forcing Iterations"), clampInt(model_.deck.surface_ibm.forcing_iterations, 1, 64), 1, 64, QString(), [this, commit](int v) {
@@ -1126,10 +1399,10 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addDouble(QStringLiteral("Residual Tolerance"), model_.deck.surface_ibm.residual_tolerance, 1e-7, 1.0, 6, 1e-4, QString(), [this, commit](double v) {
             SimulationModel next = model_; next.deck.surface_ibm.residual_tolerance = static_cast<float>(v); commit(next, QStringLiteral("Edit IBM Tolerance"), false);
         });
-        addDouble(QStringLiteral("Retraction"), model_.deck.surface_ibm.retraction_lu, 0.0, 2.0, 3, 0.05, QStringLiteral("lu"), [this, commit](double v) {
+        addDouble(QStringLiteral("Retraction"), model_.deck.surface_ibm.retraction_lu, -2.0, 4.0, 3, 0.05, QStringLiteral("lu"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.surface_ibm.retraction_lu = static_cast<float>(v); commit(next, QStringLiteral("Edit IBM Retraction"), false);
         });
-        addDouble(QStringLiteral("Support Thickness"), model_.deck.surface_ibm.support_thickness_lu, 0.1, 4.0, 3, 0.05, QStringLiteral("lu"), [this, commit](double v) {
+        addDouble(QStringLiteral("Support Thickness"), model_.deck.surface_ibm.support_thickness_lu, 0.1, 10.0, 3, 0.05, QStringLiteral("lu"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.surface_ibm.support_thickness_lu = static_cast<float>(v); commit(next, QStringLiteral("Edit IBM Support Thickness"), false);
         });
         addInt(QStringLiteral("Max Markers"), static_cast<int>(qMin<std::uint64_t>(model_.deck.surface_ibm.max_markers, 100000000ULL)), 1000, 100000000, QString(), [this, commit](int v) {
@@ -1194,6 +1467,19 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                 if (on) next.deck.surface_ibm.enabled = true;
                 commit(next, QStringLiteral("Toggle Part SurfaceIBM"), true);
             });
+            const int cwOverride = !g.curved_wall.has_value() ? 0 : (*g.curved_wall ? 1 : 2);
+            addCombo(QStringLiteral("Curved Wall"),
+                     {QStringLiteral("Inherit Global"), QStringLiteral("Force On"), QStringLiteral("Force Off")},
+                     cwOverride, [this, idx, commit](int c) {
+                         SimulationModel next = model_;
+                         auto& gg = next.deck.geometries[static_cast<std::size_t>(idx)];
+                         if (c == 0) gg.curved_wall = std::nullopt;
+                         else gg.curved_wall = (c == 1);
+                         commit(next, QStringLiteral("Change Part Curved Wall"), true);
+                     });
+            addPicker(QStringLiteral("3D Refinement Box"), QStringLiteral("Fit Refinement Box Around Part"),
+                      QStringLiteral("Create a padded 3D refinement box around this geometry part"),
+                      [this, idx]() { emit fitNestingBoxToGeometryRequested(idx); });
             addCombo(QStringLiteral("Cell Flag"), {QStringLiteral("Solid"), QStringLiteral("Equilibrium")},
                      g.flag == coollbm::generic::GeometryFlag::Equilibrium ? 1 : 0, [this, idx, commit](int c) {
                          SimulationModel next = model_;
@@ -1286,9 +1572,81 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
             addVec3(QStringLiteral("Velocity (u, v, w)"), g.velocity, 5, [this, idx, commit](auto v) {
                 SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].velocity = v; commit(next, QStringLiteral("Edit Body Velocity"), false);
             });
-            addVec3(QStringLiteral("Angular Velocity"), g.angular_velocity, 5, [this, idx, commit](auto v) {
-                SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].angular_velocity = v; commit(next, QStringLiteral("Edit Angular Velocity"), false);
+            addDouble(QStringLiteral("Rotation Speed (RPM)"), g.rpm, -1e5, 1e5, 2, 50.0, QStringLiteral("RPM"), [this, idx, commit](double v) {
+                SimulationModel next = model_;
+                auto& gg = next.deck.geometries[static_cast<std::size_t>(idx)];
+                gg.rpm = v;
+                if (std::fabs(v) > 1.0e-12) {
+                    gg.angular_velocity = {0.0, 0.0, 0.0};
+                    gg.has_rotation_axis = true;
+                }
+                commit(next, QStringLiteral("Edit Rotation RPM"), true);
             });
+            addVec3(QStringLiteral("Rotation Axis (x, y, z)"), g.rotation_axis, 4, [this, idx, commit](auto v) {
+                SimulationModel next = model_;
+                auto& gg = next.deck.geometries[static_cast<std::size_t>(idx)];
+                gg.rotation_axis = v;
+                gg.has_rotation_axis = true;
+                commit(next, QStringLiteral("Edit Rotation Axis"), true);
+            });
+            addBool(QStringLiteral("Custom Rotation Center"), g.has_rotation_center, [this, idx, commit](bool on) {
+                SimulationModel next = model_;
+                auto& gg = next.deck.geometries[static_cast<std::size_t>(idx)];
+                gg.has_rotation_center = on;
+                if (on && gg.rotation_center[0] == 0.0 && gg.rotation_center[1] == 0.0 && gg.rotation_center[2] == 0.0) {
+                    if (gg.kind == coollbm::generic::GeometryKind::Stl) gg.rotation_center = gg.translate;
+                    else if (gg.kind == coollbm::generic::GeometryKind::Box && gg.has_min_max) {
+                        gg.rotation_center = {0.5 * (gg.min_corner[0] + gg.max_corner[0]),
+                                              0.5 * (gg.min_corner[1] + gg.max_corner[1]),
+                                              0.5 * (gg.min_corner[2] + gg.max_corner[2])};
+                    } else gg.rotation_center = gg.center;
+                }
+                commit(next, QStringLiteral("Toggle Custom Rotation Center"), true);
+            });
+            if (g.has_rotation_center) {
+                addVec3(QStringLiteral("Rotation Center"), g.rotation_center, 5, [this, idx, commit](auto v) {
+                    SimulationModel next = model_;
+                    auto& gg = next.deck.geometries[static_cast<std::size_t>(idx)];
+                    gg.rotation_center = v;
+                    gg.has_rotation_center = true;
+                    commit(next, QStringLiteral("Edit Rotation Center"), true);
+                });
+            }
+            addDouble(QStringLiteral("Initial Phase Angle"), g.initial_angle_deg, -360.0, 360.0, 2, 5.0, QStringLiteral("deg"), [this, idx, commit](double v) {
+                SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].initial_angle_deg = v; commit(next, QStringLiteral("Edit Initial Phase Angle"), true);
+            });
+            addDouble(QStringLiteral("Spin-Up Ramp Duration"), g.ramp_duration, 0.0, 1e6, 5, 0.01, si ? QStringLiteral("s") : QStringLiteral("steps"), [this, idx, commit](double v) {
+                SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].ramp_duration = v; commit(next, QStringLiteral("Edit Ramp Duration"), false);
+            });
+            addInt(QStringLiteral("Spin-Up Ramp Steps"), clampInt(g.ramp_steps, 0, 10000000), 0, 10000000, QStringLiteral("steps"), [this, idx, commit](int v) {
+                SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].ramp_steps = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Ramp Steps"), false);
+            });
+            addBool(QStringLiteral("Moving Voxels (Dynamic Mesh)"), g.moving_voxels, [this, idx, commit](bool on) {
+                SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].moving_voxels = on; commit(next, QStringLiteral("Toggle Moving Voxels"), true);
+            });
+            addVec3(QStringLiteral("Angular Velocity (vector)"), g.angular_velocity, 5, [this, idx, commit](auto v) {
+                SimulationModel next = model_;
+                auto& gg = next.deck.geometries[static_cast<std::size_t>(idx)];
+                gg.angular_velocity = v;
+                if (v[0] != 0.0 || v[1] != 0.0 || v[2] != 0.0) gg.rpm = 0.0;
+                commit(next, QStringLiteral("Edit Angular Velocity"), true);
+            });
+            if (g.is_rotating()) {
+                const SimulationDiagnostics diag = model_.computeDiagnostics();
+                const double omegaPhys = std::fabs(g.rpm) > 1.0e-12
+                    ? (std::fabs(g.rpm) * 2.0 * 3.14159265358979323846 / 60.0)
+                    : std::sqrt(g.angular_velocity[0] * g.angular_velocity[0] +
+                                g.angular_velocity[1] * g.angular_velocity[1] +
+                                g.angular_velocity[2] * g.angular_velocity[2]);
+                const double dtStep = (si && diag.valid && diag.dt > 0.0) ? diag.dt : 1.0;
+                const double omegaStep = omegaPhys * dtStep;
+                const double stepsPerRev = omegaStep > 1.0e-12 ? (2.0 * 3.14159265358979323846 / omegaStep) : 0.0;
+                addReadOnly(QStringLiteral("Angular Speed"),
+                            QStringLiteral("%1 rad/%2 (%3 steps/rev)")
+                                .arg(omegaPhys, 0, 'f', 3)
+                                .arg(si ? QStringLiteral("s") : QStringLiteral("step"))
+                                .arg(stepsPerRev, 0, 'f', 0));
+            }
             addOptionalDouble(QStringLiteral("Surface Temperature"), g.temperature, model_.deck.reference_temperature, 0.0, 1e5, 2, QStringLiteral("K"), [this, idx, commit](auto opt) {
                 SimulationModel next = model_; next.deck.geometries[static_cast<std::size_t>(idx)].temperature = opt; commit(next, QStringLiteral("Edit Part Temperature"), false);
             });
@@ -1604,7 +1962,7 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addVec3(QStringLiteral("Box Max"), model_.deck.output_clip_max, 5, [this, commit](auto v) {
             SimulationModel next = model_; next.deck.output_clip_max = v; commit(next, QStringLiteral("Edit Output Box Max"), false);
         });
-        addInt(QStringLiteral("Output Stride"), static_cast<int>(qMax<std::uint32_t>(1u, model_.deck.output_stride)), 1, 32, QStringLiteral("cells"), [this, commit](int v) {
+        addInt(QStringLiteral("Output Stride"), static_cast<int>(qMax<std::uint32_t>(1u, model_.deck.output_stride)), 1, 64, QStringLiteral("cells"), [this, commit](int v) {
             SimulationModel next = model_; next.deck.output_stride = static_cast<std::uint32_t>(v); commit(next, QStringLiteral("Edit Output Stride"), false);
         });
 
@@ -2372,7 +2730,11 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
     if (nodeKey == QStringLiteral("geom.ops")) {
         resetGrid(QStringLiteral("Geometry Operations"));
         addSection(QStringLiteral("Mesh Refinement"));
-        addReadOnly(QStringLiteral("Vertical Grid Nesting"), model_.deck.nesting_enabled ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
+        const QString modeStr = !model_.deck.nesting_enabled ? QStringLiteral("Disabled")
+                                : (!model_.deck.nesting_boxes.empty() ? QStringLiteral("3D Refinement Boxes")
+                                                                      : QStringLiteral("Vertical Slabs"));
+        addReadOnly(QStringLiteral("Grid Nesting Mode"), modeStr);
+        addReadOnly(QStringLiteral("3D Refinement Boxes"), QString::number(model_.deck.nesting_boxes.size()));
         addReadOnly(QStringLiteral("Z Interfaces"), QString::number(model_.deck.nesting_z_interfaces.size()));
         return;
     }
@@ -2381,7 +2743,14 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         const SimulationDiagnostics diag = model_.computeDiagnostics();
         resetGrid(QStringLiteral("Continua"));
         addSection(QStringLiteral("Active Continua"));
-        addReadOnly(QStringLiteral("Physics 1"), model_.deck.sgs.enabled ? QStringLiteral("LBM + Smagorinsky-Lilly LES") : QStringLiteral("LBM Laminar"));
+        QString physSummary = QStringLiteral("LBM Laminar");
+        if (model_.deck.sgs.enabled) {
+            if (model_.deck.sgs.model == Subgrid_Model::WALE) physSummary = QStringLiteral("LBM + WALE LES");
+            else if (model_.deck.sgs.model == Subgrid_Model::Vreman) physSummary = QStringLiteral("LBM + Vreman LES");
+            else physSummary = QStringLiteral("LBM + Smagorinsky-Lilly LES");
+        }
+        if (model_.deck.curved_wall.enabled) physSummary += QStringLiteral(" + Curved Wall");
+        addReadOnly(QStringLiteral("Physics 1"), physSummary);
         addReadOnly(QStringLiteral("Mesh 1"), QStringLiteral("%1 x %2 x %3 (%4 cells)")
                                                    .arg(diag.grid[0]).arg(diag.grid[1]).arg(diag.grid[2])
                                                    .arg(static_cast<qulonglong>(diag.totalNestedCells)));
@@ -2462,6 +2831,16 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                                 .arg(t.torqueY, 0, 'g', 4)
                                 .arg(t.torqueZ, 0, 'g', 4)
                                 .arg(si ? QStringLiteral("N*m") : QStringLiteral("lbm")));
+                addReadOnly(QStringLiteral("Coefficients [Cd, Cl, Cs]"),
+                            QStringLiteral("[%1, %2, %3]")
+                                .arg(t.cd, 0, 'f', 4)
+                                .arg(t.cl, 0, 'f', 4)
+                                .arg(t.cs, 0, 'f', 4));
+                addReadOnly(QStringLiteral("Moment Coeff [Cmx, Cmy, Cmz]"),
+                            QStringLiteral("[%1, %2, %3]")
+                                .arg(t.cmX, 0, 'f', 4)
+                                .arg(t.cmY, 0, 'f', 4)
+                                .arg(t.cmZ, 0, 'f', 4));
                 addReadOnly(QStringLiteral("IBM Slip RMS"), QString::number(t.ibmRmsSlip, 'e', 3));
             }
             if (t.hasTemperature) {

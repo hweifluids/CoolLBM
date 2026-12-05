@@ -111,7 +111,8 @@ vtkSmartPointer<vtkPolyData> buildBoundaryPlane(const SimulationModel& model, in
 bool isPointSolid(vtkDataArray* flagsArr, vtkDataArray* fluidArr, vtkIdType idx) {
     if (flagsArr) {
         const int fl = static_cast<int>(std::llround(flagsArr->GetComponent(idx, 0)));
-        if ((fl & 1) != 0) return true;
+        // Exclude both CELL_SOLID (0x01) and CELL_GAS (0x20, nested coarse C_in overlap hole)
+        if ((fl & (1 | 0x20)) != 0) return true;
     }
     if (fluidArr) {
         if (fluidArr->GetComponent(idx, 0) < 0.5) return true;

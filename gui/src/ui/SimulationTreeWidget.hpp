@@ -67,6 +67,10 @@ signals:
     void selectModelsRequested();
     void addGeometryRequested(const QString& kind); // "Box", "Sphere", "Cylinder", "Stl"
     void removeGeometryRequested(int index);
+    void addNestingBoxRequested();
+    void fitNestingBoxToGeometryRequested(int geomIndex);
+    void moveNestingBoxRequested(int index, int delta);
+    void removeNestingBoxRequested(int index);
 
     void addDerivedPartRequested(const QString& kindName);
     void removeDerivedPartRequested(const QString& partId);

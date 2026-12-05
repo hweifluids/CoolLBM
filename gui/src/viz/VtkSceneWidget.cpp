@@ -37,9 +37,11 @@
 #include <vtkCutter.h>
 #include <vtkCylinderSource.h>
 #include <vtkDataArray.h>
+#include <vtkDataSetAttributes.h>
 #include <vtkDataSetMapper.h>
 #include <vtkDataSetReader.h>
 #include <vtkDataSetSurfaceFilter.h>
+#include <vtkUnsignedCharArray.h>
 #include <vtkFeatureEdges.h>
 #include <vtkFloatArray.h>
 #include <vtkGPUVolumeRayCastMapper.h>
@@ -52,6 +54,8 @@
 #include <vtkLight.h>
 #include <vtkLineRepresentation.h>
 #include <vtkLineSource.h>
+#include <vtkCellArray.h>
+#include <vtkPolyLine.h>
 #include <vtkMaskPoints.h>
 #include <vtkNew.h>
 #include <vtkOutlineSource.h>
@@ -137,6 +141,7 @@ public:
     QPointer<VtkSceneWidget> owner;
     QString partId;
     bool isExportRoi = false;
+    int nestingBoxIndex = -1;
 
     void Execute(vtkObject* caller, unsigned long, void*) override {
         auto* widget = vtkBoxWidget2::SafeDownCast(caller);
@@ -149,6 +154,8 @@ public:
         pd->GetBounds(b);
         if (isExportRoi) {
             emit owner->exportBoxEdited(b[0], b[1], b[2], b[3], b[4], b[5]);
+        } else if (nestingBoxIndex >= 0) {
+            emit owner->nestingBoxEdited(nestingBoxIndex, {b[0], b[2], b[4]}, {b[1], b[3], b[5]});
         } else {
             emit owner->derivedPartBoxEdited(partId, {b[0], b[2], b[4]}, {b[1], b[3], b[5]});
         }
@@ -672,6 +679,11 @@ VtkSceneWidget::~VtkSceneWidget() {
         exportBoxWidget_->Off();
         exportBoxWidget_ = nullptr;
     }
+    if (nestingBoxWidget_) {
+        nestingBoxWidget_->RemoveAllObservers();
+        nestingBoxWidget_->Off();
+        nestingBoxWidget_ = nullptr;
+    }
     clearScalarBars();
     clearInteractivePlaneWidgets();
 }
@@ -1090,11 +1102,34 @@ vtkSmartPointer<vtkDataSet> VtkSceneWidget::workingDatasetForField(const QString
     vtkDataSet* base = augmentedDataset_ ? augmentedDataset_.Get() : activeDataset_.Get();
     QString fnErr;
     auto updated = FieldFunctionEngine::ensureField(base, fieldName, lastDeck_, lastUserFns_, timeAverageDataset_, &fnErr);
-    if (updated && updated.Get() != activeDataset_.Get()) {
-        augmentedDataset_ = updated;
+    vtkSmartPointer<vtkDataSet> out = updated ? updated : activeDataset_;
+    if (out && out->GetPointData() && !out->GetPointData()->GetArray(vtkDataSetAttributes::GhostArrayName())) {
+        if (auto* flagsArr = out->GetPointData()->GetArray("flags")) {
+            const vtkIdType n = out->GetNumberOfPoints();
+            bool hasGas = false;
+            for (vtkIdType i = 0; i < n; ++i) {
+                const int fl = static_cast<int>(std::llround(flagsArr->GetComponent(i, 0)));
+                if ((fl & 0x20) != 0) { hasGas = true; break; }
+            }
+            if (hasGas) {
+                auto ghosts = vtkSmartPointer<vtkUnsignedCharArray>::New();
+                ghosts->SetName(vtkDataSetAttributes::GhostArrayName());
+                ghosts->SetNumberOfTuples(n);
+                for (vtkIdType i = 0; i < n; ++i) {
+                    const int fl = static_cast<int>(std::llround(flagsArr->GetComponent(i, 0)));
+                    ghosts->SetValue(i, ((fl & 0x20) != 0)
+                        ? static_cast<unsigned char>(vtkDataSetAttributes::HIDDENPOINT)
+                        : static_cast<unsigned char>(0u));
+                }
+                out->GetPointData()->AddArray(ghosts);
+            }
+        }
+    }
+    if (out && out.Get() != activeDataset_.Get()) {
+        augmentedDataset_ = out;
         return augmentedDataset_;
     }
-    return updated ? updated : activeDataset_;
+    return out;
 }
 
 vtkSmartPointer<vtkPolyData> VtkSceneWidget::loadStlCached(const QString& path) {
@@ -1115,11 +1150,95 @@ vtkSmartPointer<vtkPolyData> VtkSceneWidget::loadStlCached(const QString& path) 
     return nullptr;
 }
 
+namespace {
+
+double computeRotatingAngleDeg(const coollbm::generic::GeometrySpec& g,
+                               const coollbm::generic::CoolLBMDeck* deck,
+                               const std::uint64_t step,
+                               std::array<double, 3>& unitAxisOut) {
+    constexpr double kPi = 3.14159265358979323846;
+    unitAxisOut = {0.0, 0.0, 1.0};
+    double omegaStep = 0.0;
+    const bool si = (deck == nullptr) || (deck->unit_mode == coollbm::generic::UnitMode::SI);
+    double dt = 1.0;
+    if (si && deck != nullptr) {
+        if (deck->resolved_dt > 0.0) {
+            dt = deck->resolved_dt;
+        } else {
+            double dx = deck->cell_size;
+            if (!(dx > 0.0) && deck->resolution[0] > 0u && deck->size[0] > 0.0) {
+                dx = deck->size[0] / static_cast<double>(deck->resolution[0]);
+            }
+            if (dx > 0.0 && deck->reference_velocity > 0.0 && deck->lbm_reference_velocity > 0.0) {
+                dt = (deck->lbm_reference_velocity * dx) / deck->reference_velocity;
+            }
+        }
+    }
+    if (std::fabs(g.rpm) > 1.0e-12) {
+        const double len = std::sqrt(g.rotation_axis[0] * g.rotation_axis[0] +
+                                     g.rotation_axis[1] * g.rotation_axis[1] +
+                                     g.rotation_axis[2] * g.rotation_axis[2]);
+        if (len > 1.0e-12) {
+            unitAxisOut = {g.rotation_axis[0] / len, g.rotation_axis[1] / len, g.rotation_axis[2] / len};
+        }
+        omegaStep = g.rpm * (2.0 * kPi / 60.0) * dt;
+    } else {
+        const double mag = std::sqrt(g.angular_velocity[0] * g.angular_velocity[0] +
+                                     g.angular_velocity[1] * g.angular_velocity[1] +
+                                     g.angular_velocity[2] * g.angular_velocity[2]);
+        if (mag > 1.0e-12) {
+            unitAxisOut = {g.angular_velocity[0] / mag, g.angular_velocity[1] / mag, g.angular_velocity[2] / mag};
+        }
+        omegaStep = mag * dt;
+    }
+    std::uint64_t rampSteps = g.ramp_steps;
+    if (rampSteps == 0u && g.ramp_duration > 0.0) {
+        rampSteps = static_cast<std::uint64_t>(std::llround(g.ramp_duration / std::max(dt, 1.0e-12)));
+    }
+    const double theta0 = g.initial_angle_deg * (kPi / 180.0);
+    const double s = static_cast<double>(step);
+    double theta = theta0;
+    if (rampSteps == 0u || step >= rampSteps) {
+        theta = theta0 + omegaStep * (s - 0.5 * static_cast<double>(rampSteps));
+    } else {
+        const double tr = static_cast<double>(rampSteps);
+        theta = theta0 + 0.5 * omegaStep * (s - (tr / kPi) * std::sin(kPi * s / tr));
+    }
+    return theta * (180.0 / kPi);
+}
+
+} // namespace
+
+void VtkSceneWidget::setCurrentSimulationStep(std::uint64_t step) {
+    hasExplicitStep_ = true;
+    currentStep_ = step;
+}
+
+void VtkSceneWidget::clearCurrentSimulationStep() {
+    hasExplicitStep_ = false;
+    currentStep_ = 0u;
+}
+
+std::uint64_t VtkSceneWidget::resolveCurrentStep() const {
+    if (hasExplicitStep_) return currentStep_;
+    if (activeFieldPath_.isEmpty()) return 0u;
+    const QString stem = QFileInfo(activeFieldPath_).completeBaseName();
+    const int us = stem.lastIndexOf(QLatin1Char('_'));
+    if (us >= 0 && us + 1 < stem.size()) {
+        bool ok = false;
+        const qulonglong val = stem.mid(us + 1).toULongLong(&ok);
+        if (ok) return static_cast<std::uint64_t>(val);
+    }
+    return 0u;
+}
+
 vtkSmartPointer<vtkPolyData> VtkSceneWidget::buildGeometryPolyData(const coollbm::generic::GeometrySpec& g,
-                                                                   const std::filesystem::path& baseDir) {
+                                                                   const std::filesystem::path& baseDir,
+                                                                   const coollbm::generic::CoolLBMDeck* deck) {
     const bool hasRot = (std::fabs(g.rotate_deg[0]) > 1.0e-6 ||
                          std::fabs(g.rotate_deg[1]) > 1.0e-6 ||
                          std::fabs(g.rotate_deg[2]) > 1.0e-6);
+    vtkSmartPointer<vtkPolyData> poly;
     if (g.kind == coollbm::generic::GeometryKind::Box) {
         vtkNew<vtkCubeSource> cube;
         double cx = g.center[0], cy = g.center[1], cz = g.center[2];
@@ -1144,18 +1263,16 @@ vtkSmartPointer<vtkPolyData> VtkSceneWidget::buildGeometryPolyData(const coollbm
         tf->SetInputConnection(cube->GetOutputPort());
         tf->SetTransform(tr);
         tf->Update();
-        return detachPolyData(tf->GetOutput());
-    }
-    if (g.kind == coollbm::generic::GeometryKind::Sphere) {
+        poly = detachPolyData(tf->GetOutput());
+    } else if (g.kind == coollbm::generic::GeometryKind::Sphere) {
         vtkNew<vtkSphereSource> sph;
         sph->SetCenter(g.center[0], g.center[1], g.center[2]);
         sph->SetRadius(qMax(1.0e-4, g.radius));
         sph->SetThetaResolution(qBound(16, g.tessellation, 96));
         sph->SetPhiResolution(qBound(12, g.tessellation / 2, 64));
         sph->Update();
-        return detachPolyData(sph->GetOutput());
-    }
-    if (g.kind == coollbm::generic::GeometryKind::Cylinder) {
+        poly = detachPolyData(sph->GetOutput());
+    } else if (g.kind == coollbm::generic::GeometryKind::Cylinder) {
         vtkNew<vtkCylinderSource> cyl;
         cyl->SetRadius(qMax(1.0e-4, g.radius));
         cyl->SetHeight(qMax(1.0e-4, g.height));
@@ -1170,9 +1287,8 @@ vtkSmartPointer<vtkPolyData> VtkSceneWidget::buildGeometryPolyData(const coollbm
         tf->SetInputConnection(cyl->GetOutputPort());
         tf->SetTransform(tr);
         tf->Update();
-        return detachPolyData(tf->GetOutput());
-    }
-    if (g.kind == coollbm::generic::GeometryKind::Stl && !g.file.empty()) {
+        poly = detachPolyData(tf->GetOutput());
+    } else if (g.kind == coollbm::generic::GeometryKind::Stl && !g.file.empty()) {
         std::filesystem::path p(g.file);
         if (!p.is_absolute() && !baseDir.empty()) {
             p = baseDir / p;
@@ -1187,10 +1303,31 @@ vtkSmartPointer<vtkPolyData> VtkSceneWidget::buildGeometryPolyData(const coollbm
             tf->SetInputData(rawStl);
             tf->SetTransform(tr);
             tf->Update();
-            return detachPolyData(tf->GetOutput());
+            poly = detachPolyData(tf->GetOutput());
         }
     }
-    return nullptr;
+
+    if (poly && g.is_rotating() && g.moving_voxels) {
+        std::array<double, 3> axis = {0.0, 0.0, 1.0};
+        const double angleDeg = computeRotatingAngleDeg(g, deck, resolveCurrentStep(), axis);
+        if (std::fabs(angleDeg) > 1.0e-6) {
+            double b[6] = {};
+            poly->GetBounds(b);
+            const double px = g.has_rotation_center ? g.rotation_center[0] : 0.5 * (b[0] + b[1]);
+            const double py = g.has_rotation_center ? g.rotation_center[1] : 0.5 * (b[2] + b[3]);
+            const double pz = g.has_rotation_center ? g.rotation_center[2] : 0.5 * (b[4] + b[5]);
+            vtkNew<vtkTransform> rtr;
+            rtr->Translate(px, py, pz);
+            rtr->RotateWXYZ(angleDeg, axis[0], axis[1], axis[2]);
+            rtr->Translate(-px, -py, -pz);
+            vtkNew<vtkTransformPolyDataFilter> rtf;
+            rtf->SetInputData(poly);
+            rtf->SetTransform(rtr);
+            rtf->Update();
+            poly = detachPolyData(rtf->GetOutput());
+        }
+    }
+    return poly;
 }
 
 vtkSmartPointer<vtkPolyData> VtkSceneWidget::buildAllGeometriesPolyData(const SimulationModel& model) {
@@ -1198,7 +1335,7 @@ vtkSmartPointer<vtkPolyData> VtkSceneWidget::buildAllGeometriesPolyData(const Si
     vtkNew<vtkAppendPolyData> append;
     int count = 0;
     for (const auto& g : model.deck.geometries) {
-        auto pd = buildGeometryPolyData(g, model.deck.base_dir);
+        auto pd = buildGeometryPolyData(g, model.deck.base_dir, &model.deck);
         if (pd && pd->GetNumberOfPoints() > 0) {
             append->AddInputData(pd);
             ++count;
@@ -1705,6 +1842,51 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
             renderer_->AddActor(actor);
             sceneProps_.append(actor);
         }
+        static const std::array<std::array<double, 3>, 4> kBoxPalette = {{
+            {0.00, 0.64, 0.78}, // L1 (2x): Teal
+            {0.90, 0.54, 0.00}, // L2 (4x): Amber
+            {0.54, 0.31, 0.96}, // L3 (8x): Violet
+            {0.12, 0.62, 0.39}  // L4+ (16x): Emerald
+        }};
+        for (int bi = 0; bi < static_cast<int>(model.deck.nesting_boxes.size()); ++bi) {
+            const auto& b = model.deck.nesting_boxes[static_cast<std::size_t>(bi)];
+            const double x0 = std::min(b.min_corner[0], b.max_corner[0]);
+            const double x1 = std::max(b.min_corner[0], b.max_corner[0]);
+            const double y0 = std::min(b.min_corner[1], b.max_corner[1]);
+            const double y1 = std::max(b.min_corner[1], b.max_corner[1]);
+            const double z0 = std::min(b.min_corner[2], b.max_corner[2]);
+            const double z1 = std::max(b.min_corner[2], b.max_corner[2]);
+            if (x1 <= x0 || y1 <= y0 || z1 <= z0) continue;
+
+            const auto& col = kBoxPalette[static_cast<std::size_t>(bi % 4)];
+            const bool selected = (bi == selectedNestingBoxIndex_ || bi == activeNestingBoxIndex_);
+
+            vtkNew<vtkOutlineSource> wire;
+            wire->SetBounds(x0, x1, y0, y1, z0, z1);
+            wire->Update();
+            vtkNew<vtkPolyDataMapper> wireMapper;
+            wireMapper->SetInputData(detachPolyData(wire->GetOutput()));
+            auto wireActor = vtkSmartPointer<vtkActor>::New();
+            wireActor->SetMapper(wireMapper);
+            wireActor->GetProperty()->SetColor(col[0], col[1], col[2]);
+            wireActor->GetProperty()->SetLineWidth(selected ? 2.8f : 1.8f);
+            wireActor->GetProperty()->SetOpacity(selected ? 0.95 : 0.80);
+            renderer_->AddActor(wireActor);
+            sceneProps_.append(wireActor);
+
+            vtkNew<vtkCubeSource> cube;
+            cube->SetBounds(x0, x1, y0, y1, z0, z1);
+            cube->Update();
+            vtkNew<vtkPolyDataMapper> faceMapper;
+            faceMapper->SetInputData(detachPolyData(cube->GetOutput()));
+            auto faceActor = vtkSmartPointer<vtkActor>::New();
+            faceActor->SetMapper(faceMapper);
+            faceActor->GetProperty()->SetColor(col[0], col[1], col[2]);
+            faceActor->GetProperty()->SetOpacity(activeDataset_ ? (selected ? 0.08 : 0.03) : (selected ? 0.14 : 0.07));
+            faceActor->SetPickable(0);
+            renderer_->AddActor(faceActor);
+            sceneProps_.append(faceActor);
+        }
     };
 
     for (const DisplayerSpec& d : scene.displayers) {
@@ -1776,7 +1958,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
 
             if (d.partRefs.contains(QStringLiteral("geometries"))) {
                 for (const auto& g : model.deck.geometries) {
-                    auto poly = buildGeometryPolyData(g, model.deck.base_dir);
+                    auto poly = buildGeometryPolyData(g, model.deck.base_dir, &model.deck);
                     if (!poly) continue;
                     vtkNew<vtkPolyDataMapper> mapper;
                     mapper->SetInputData(poly);
@@ -1784,6 +1966,7 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                     actor->SetMapper(mapper);
                     applySurfaceRepresentation(actor, d, scene.attributes);
                     if (!d.solidColorMode) {
+                        const bool isCurvedWall = g.curved_wall.has_value() ? *g.curved_wall : model.deck.curved_wall.enabled;
                         if (g.surface_ibm) {
                             actor->GetProperty()->SetColor(0.12, 0.50, 0.62);
                             actor->GetProperty()->SetMetallic(0.22);
@@ -1791,12 +1974,86 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                         } else if (g.flag == coollbm::generic::GeometryFlag::Equilibrium) {
                             actor->GetProperty()->SetColor(0.24, 0.64, 0.42);
                             actor->GetProperty()->SetOpacity(qMin(0.60, d.opacity));
+                        } else if (isCurvedWall && d.colorByBoundaryType) {
+                            actor->GetProperty()->SetColor(0.24, 0.46, 0.72);
+                            actor->GetProperty()->SetMetallic(0.20);
+                            actor->GetProperty()->SetRoughness(0.38);
                         } else {
                             actor->GetProperty()->SetColor(0.56, 0.61, 0.66);
                         }
                     }
                     renderer_->AddActor(actor);
                     sceneProps_.append(actor);
+
+                    // Subtle rotation axis & swept-radius ring overlay for rotating machinery parts
+                    if (g.is_rotating() && !activeDataset_) {
+                        double b[6] = {};
+                        poly->GetBounds(b);
+                        const double px = g.has_rotation_center ? g.rotation_center[0] : 0.5 * (b[0] + b[1]);
+                        const double py = g.has_rotation_center ? g.rotation_center[1] : 0.5 * (b[2] + b[3]);
+                        const double pz = g.has_rotation_center ? g.rotation_center[2] : 0.5 * (b[4] + b[5]);
+                        std::array<double, 3> ax = {0.0, 0.0, 1.0};
+                        computeRotatingAngleDeg(g, &model.deck, 0u, ax);
+                        const double halfSpan = std::max({b[1] - b[0], b[3] - b[2], b[5] - b[4]}) * 0.5;
+                        const double ringR = std::max(halfSpan, diag.dx * 2.0);
+                        const double axLen = std::max(ringR * 0.45, diag.dx * 4.0);
+
+                        vtkNew<vtkLineSource> axLine;
+                        axLine->SetPoint1(px - ax[0] * axLen, py - ax[1] * axLen, pz - ax[2] * axLen);
+                        axLine->SetPoint2(px + ax[0] * axLen, py + ax[1] * axLen, pz + ax[2] * axLen);
+                        axLine->Update();
+                        vtkNew<vtkPolyDataMapper> axMap;
+                        axMap->SetInputData(detachPolyData(axLine->GetOutput()));
+                        auto axAct = vtkSmartPointer<vtkActor>::New();
+                        axAct->SetMapper(axMap);
+                        axAct->GetProperty()->SetColor(0.08, 0.56, 0.78);
+                        axAct->GetProperty()->SetLineWidth(2.0f);
+                        axAct->GetProperty()->SetOpacity(0.85);
+                        renderer_->AddActor(axAct);
+                        sceneProps_.append(axAct);
+
+                        // Build orthonormal basis (u, v) perpendicular to ax for swept disk ring
+                        std::array<double, 3> ref = (std::fabs(ax[2]) < 0.9)
+                            ? std::array<double, 3>{0.0, 0.0, 1.0}
+                            : std::array<double, 3>{1.0, 0.0, 0.0};
+                        std::array<double, 3> u = {
+                            ref[1] * ax[2] - ref[2] * ax[1],
+                            ref[2] * ax[0] - ref[0] * ax[2],
+                            ref[0] * ax[1] - ref[1] * ax[0]};
+                        const double un = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+                        if (un > 1.0e-12) { u[0] /= un; u[1] /= un; u[2] /= un; }
+                        std::array<double, 3> v = {
+                            ax[1] * u[2] - ax[2] * u[1],
+                            ax[2] * u[0] - ax[0] * u[2],
+                            ax[0] * u[1] - ax[1] * u[0]};
+                        constexpr int kSeg = 64;
+                        vtkNew<vtkPoints> rPts;
+                        vtkNew<vtkPolyLine> rLine;
+                        rLine->GetPointIds()->SetNumberOfIds(kSeg + 1);
+                        for (int si = 0; si <= kSeg; ++si) {
+                            const double ang = 2.0 * 3.14159265358979323846 * static_cast<double>(si) / static_cast<double>(kSeg);
+                            const double ca = std::cos(ang), sa = std::sin(ang);
+                            rPts->InsertNextPoint(
+                                px + ringR * (ca * u[0] + sa * v[0]),
+                                py + ringR * (ca * u[1] + sa * v[1]),
+                                pz + ringR * (ca * u[2] + sa * v[2]));
+                            rLine->GetPointIds()->SetId(si, si);
+                        }
+                        vtkNew<vtkCellArray> rCells;
+                        rCells->InsertNextCell(rLine);
+                        vtkNew<vtkPolyData> rPoly;
+                        rPoly->SetPoints(rPts);
+                        rPoly->SetLines(rCells);
+                        vtkNew<vtkPolyDataMapper> rMap;
+                        rMap->SetInputData(rPoly);
+                        auto rAct = vtkSmartPointer<vtkActor>::New();
+                        rAct->SetMapper(rMap);
+                        rAct->GetProperty()->SetColor(0.08, 0.56, 0.78);
+                        rAct->GetProperty()->SetLineWidth(1.4f);
+                        rAct->GetProperty()->SetOpacity(0.55);
+                        renderer_->AddActor(rAct);
+                        sceneProps_.append(rAct);
+                    }
                 }
             }
 
@@ -2460,6 +2717,41 @@ void VtkSceneWidget::setInteractiveExportBox(bool enabled, const double bounds[6
     safeRender();
 }
 
+void VtkSceneWidget::setSelectedNestingBox(int boxIndex) {
+    selectedNestingBoxIndex_ = boxIndex;
+}
+
+void VtkSceneWidget::setInteractiveNestingBox(int boxIndex, const double bounds[6]) {
+    activeNestingBoxIndex_ = (boxIndex >= 0 && bounds) ? boxIndex : -1;
+    if (boxIndex < 0 || !bounds || isOffscreenPlatform_ || !renderWindow_ || !renderWindow_->GetInteractor()) {
+        if (nestingBoxWidget_) {
+            nestingBoxWidget_->RemoveAllObservers();
+            nestingBoxWidget_->Off();
+            nestingBoxWidget_ = nullptr;
+        }
+        safeRender();
+        return;
+    }
+    if (nestingBoxWidget_) {
+        nestingBoxWidget_->RemoveAllObservers();
+        nestingBoxWidget_->Off();
+        nestingBoxWidget_ = nullptr;
+    }
+    vtkNew<vtkBoxRepresentation> rep;
+    rep->SetPlaceFactor(1.0);
+    rep->PlaceWidget(const_cast<double*>(bounds));
+    nestingBoxWidget_ = vtkSmartPointer<vtkBoxWidget2>::New();
+    nestingBoxWidget_->SetInteractor(renderWindow_->GetInteractor());
+    nestingBoxWidget_->SetRepresentation(rep);
+    nestingBoxWidget_->RotationEnabledOff();
+    vtkNew<BoxInteractionCallback> cb;
+    cb->owner = this;
+    cb->nestingBoxIndex = boxIndex;
+    nestingBoxWidget_->AddObserver(vtkCommand::EndInteractionEvent, cb);
+    nestingBoxWidget_->On();
+    safeRender();
+}
+
 void VtkSceneWidget::setPointProbeMode(bool enabled) {
     const bool changed = (pointProbeMode_ != enabled);
     pointProbeMode_ = enabled;
@@ -2993,6 +3285,7 @@ bool VtkSceneWidget::exportAnimation(const QVector<ResultEntry>& frames,
     for (int i = 0; i < frames.size(); ++i) {
         QString loadErr;
         if (!loadFieldFileSync(frames[i].absolutePath, loadErr)) continue;
+        setCurrentSimulationStep(frames[i].step);
         renderScene(scene, model);
         QCoreApplication::processEvents();
         if (!self) {

@@ -18,6 +18,7 @@ struct HpcExportOptions {
     int cpusPerTask = 4;
     QString remoteBinary = QStringLiteral("CoolLBM");
     QString moduleCommands = QStringLiteral("module load cuda mpi");
+    bool cudaAwareMpi = true;
     bool copyExternalAssets = true;
 };
 

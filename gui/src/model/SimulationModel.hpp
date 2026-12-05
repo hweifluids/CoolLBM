@@ -20,7 +20,9 @@ enum class CaseTemplateKind {
     CylinderWakeNestedIbmParticles,
     TurbulentChannelWallModel,
     RayleighBenardThermal,
-    BluffBodyAerodynamics
+    BluffBodyAerodynamics,
+    RotatingRotorHover,
+    BoxNestedExternalAero
 };
 
 // Pure STAR-CCM+ Derived Part geometry/extraction objects (NO display styling here).
@@ -281,6 +283,15 @@ struct PluginJobSpec {
     static PluginJobSpec fromJson(const QJsonObject& obj);
 };
 
+struct BoxLevelDiag {
+    QString label;
+    std::uint32_t ratio = 1u;
+    std::array<std::uint32_t, 3> res = {0u, 0u, 0u};
+    double dx = 1.0;
+    double dt = 1.0;
+    std::uint64_t cells = 0u;
+};
+
 struct SimulationDiagnostics {
     bool valid = false;
     QString errorMessage;
@@ -288,6 +299,8 @@ struct SimulationDiagnostics {
     std::array<std::uint32_t, 3> grid = {0u, 0u, 0u};
     std::uint64_t baseCells = 0u;
     std::uint64_t totalNestedCells = 0u;
+    QVector<BoxLevelDiag> boxLevels;
+    double totalUpdatesPerCoarseStep = 0.0;
     double dx = 1.0;
     double dt = 1.0;
     std::uint64_t steps = 0u;

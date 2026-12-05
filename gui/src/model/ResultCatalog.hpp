@@ -21,6 +21,7 @@ struct ResultEntry {
     QString format;       // vtk, vtkhdf, vti, vtu, vtp, netcdf, csv
     QString absolutePath;
     QString displayLabel;
+    int level = -1;       // -1 = single-level / unknown; 0 = L0 (coarse), 1 = L1 (2x), 2 = L2 (4x), ...
     std::uint64_t step = 0u;
     double timeS = 0.0;
     std::array<std::uint32_t, 3> dimensions = {0u, 0u, 0u};
@@ -42,7 +43,8 @@ public:
     void clear();
 
     const QVector<ResultEntry>& allEntries() const { return entries_; }
-    QVector<ResultEntry> fieldEntries() const;
+    QVector<ResultEntry> fieldEntries(int levelFilter = -2) const; // -2 = all levels, -1 = default/unleveled, >=0 = specific L<k>
+    QVector<int> availableFieldLevels() const;
     QVector<ResultEntry> particleEntries() const;
     QVector<ResultEntry> probeCsvEntries() const;
     QString latestMonitorCsvPath() const;

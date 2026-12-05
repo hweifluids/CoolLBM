@@ -1,5 +1,7 @@
 #include "SimulationModel.hpp"
 
+#include "box_nesting_plan.hpp"
+
 #include <QJsonArray>
 #include <QUuid>
 
@@ -906,6 +908,131 @@ SimulationModel SimulationModel::createTemplate(const CaseTemplateKind kind) {
         d.faces[5].temperature = 283.15;
         d.output_vtk = true;
         d.unsteady_interval = 1000u;
+    } else if (kind == CaseTemplateKind::RotatingRotorHover) {
+        d.case_name = "rotating_rotor_hover";
+        d.unit_mode = coollbm::generic::UnitMode::SI;
+        d.reference_velocity = 80.0;
+        d.lbm_reference_velocity = 0.12;
+        d.density = 1.225;
+        d.has_size = true;
+        d.size = {4.0, 4.0, 4.0};
+        d.origin = {-2.0, -2.0, 0.0};
+        d.cell_size = 0.04;
+        d.velocity_set = Momentum_Lattice::Q19;
+        d.collision = Collision_Operator::MRT;
+        d.ddf_storage = DDF_Storage::FP16C;
+        d.has_steps = true;
+        d.steps = 2000u;
+        d.kinematic_viscosity = 1.48e-5;
+        d.sgs.enabled = true;
+        d.sgs.smagorinsky_constant = 0.14f;
+        d.surface_ibm.enabled = true;
+        d.surface_ibm.forcing_iterations = 4u;
+        d.surface_ibm.marker_spacing_lu = 0.85f;
+        d.faces[0].type = coollbm::generic::BoundaryType::Pressure;
+        d.faces[1].type = coollbm::generic::BoundaryType::Pressure;
+        d.faces[2].type = coollbm::generic::BoundaryType::Pressure;
+        d.faces[3].type = coollbm::generic::BoundaryType::Pressure;
+        d.faces[4].type = coollbm::generic::BoundaryType::Open;
+        d.faces[5].type = coollbm::generic::BoundaryType::Pressure;
+        d.aero_ref_area = 1.94;
+        d.aero_ref_length = 1.57;
+        d.aero_flow_dir = {0.0, 0.0, -1.0};
+        d.aero_lift_dir = {0.0, 0.0, 1.0};
+        d.aero_moment_center = {0.0, 0.0, 2.5};
+
+        coollbm::generic::GeometrySpec rotor;
+        rotor.kind = coollbm::generic::GeometryKind::Box;
+        rotor.name = "rotor_blade";
+        rotor.has_min_max = false;
+        rotor.center = {0.0, 0.0, 2.5};
+        rotor.size = {1.50, 0.14, 0.04};
+        rotor.rotate_deg = {12.0, 0.0, 0.0};
+        rotor.has_rotation_center = true;
+        rotor.rotation_center = {0.0, 0.0, 2.5};
+        rotor.has_rotation_axis = true;
+        rotor.rotation_axis = {0.0, 0.0, 1.0};
+        rotor.rpm = 1000.0;
+        rotor.ramp_duration = 0.02;
+        rotor.surface_ibm = true;
+        d.geometries.push_back(rotor);
+
+        d.output_vtk = true;
+        d.unsteady_interval = 100u;
+    } else if (kind == CaseTemplateKind::BoxNestedExternalAero) {
+        d.case_name = "box_nested_external_aero";
+        d.unit_mode = coollbm::generic::UnitMode::SI;
+        d.reference_velocity = 40.0;
+        d.lbm_reference_velocity = 0.08;
+        d.density = 1.204;
+        d.has_size = true;
+        d.size = {12.0, 6.0, 4.0};
+        d.origin = {-4.0, -3.0, 0.0};
+        d.cell_size = 0.10;
+        d.velocity_set = Momentum_Lattice::Q27;
+        d.collision = Collision_Operator::MRT;
+        d.ddf_storage = DDF_Storage::FP16C;
+        d.has_steps = true;
+        d.steps = 2000u;
+        d.kinematic_viscosity = 1.506e-5;
+        d.sgs.enabled = true;
+        d.sgs.model = Subgrid_Model::WALE;
+        d.sgs.wale_constant = 0.325f;
+        d.curved_wall.enabled = true;
+        d.curved_wall.mode = coollbm::solver::Curved_Wall_Mode::WallModel;
+        d.curved_wall.exchange_distance_lu = 1.5f;
+        d.curved_wall.kappa = 0.41f;
+        d.curved_wall.smooth_wall_B = 5.2f;
+        d.initial_velocity = {40.0, 0.0, 0.0};
+        d.faces[0].type = coollbm::generic::BoundaryType::Velocity;
+        d.faces[0].velocity = {40.0, 0.0, 0.0};
+        d.faces[1].type = coollbm::generic::BoundaryType::Pressure;
+        d.faces[1].density = 1.204;
+        d.faces[2].type = coollbm::generic::BoundaryType::FreeSlip;
+        d.faces[3].type = coollbm::generic::BoundaryType::FreeSlip;
+        d.faces[4].type = coollbm::generic::BoundaryType::Velocity;
+        d.faces[4].velocity = {40.0, 0.0, 0.0};
+        d.faces[5].type = coollbm::generic::BoundaryType::FreeSlip;
+
+        coollbm::generic::GeometrySpec body;
+        body.kind = coollbm::generic::GeometryKind::Sphere;
+        body.name = "aero_body";
+        body.center = {0.0, 0.0, 0.60};
+        body.radius = 0.40;
+        body.tessellation = 64;
+        body.curved_wall = true;
+        d.geometries.push_back(body);
+
+        d.nesting_enabled = true;
+        coollbm::generic::BoxRefinementSpec b1;
+        b1.name = "L1_wake_2x";
+        b1.min_corner = {-1.2, -1.2, 0.0};
+        b1.max_corner = {3.6, 1.2, 1.8};
+        coollbm::generic::BoxRefinementSpec b2;
+        b2.name = "L2_near_4x";
+        b2.min_corner = {-0.7, -0.7, 0.0};
+        b2.max_corner = {1.5, 0.7, 1.3};
+        d.nesting_boxes = {b1, b2};
+
+        d.aero_ref_area = 0.502655;
+        d.aero_ref_length = 0.80;
+        d.aero_flow_dir = {1.0, 0.0, 0.0};
+        d.aero_lift_dir = {0.0, 0.0, 1.0};
+        d.aero_moment_center = {0.0, 0.0, 0.60};
+
+        coollbm::generic::ProbeSpec wakeLine;
+        wakeLine.name = "wake_centerline";
+        wakeLine.is_line = true;
+        wakeLine.start = {0.6, 0.0, 0.6};
+        wakeLine.end = {3.4, 0.0, 0.6};
+        wakeLine.count = 29u;
+        wakeLine.interval = 25u;
+        d.probes.push_back(wakeLine);
+
+        d.statistics_enabled = true;
+        d.statistics_window_steps = 800u;
+        d.output_vtk = true;
+        d.unsteady_interval = 500u;
     } else {
         d.case_name = "bluff_body_aerodynamics";
         d.unit_mode = coollbm::generic::UnitMode::SI;
@@ -1003,7 +1130,46 @@ SimulationDiagnostics SimulationModel::computeDiagnostics() const {
     }
 
     std::uint64_t nestedCells = out.baseCells;
-    if (copy.nesting_enabled && !copy.nesting_z_interfaces.empty()) {
+    out.totalUpdatesPerCoarseStep = static_cast<double>(out.baseCells);
+    if (copy.nesting_enabled && !copy.nesting_boxes.empty()) {
+        std::vector<coollbm::BoxRefinementRegion> regions;
+        regions.reserve(copy.nesting_boxes.size());
+        for (const auto& b : copy.nesting_boxes) {
+            regions.push_back(coollbm::BoxRefinementRegion{b.name, b.min_corner, b.max_corner});
+        }
+        const std::array<bool, 3> periodic = {
+            copy.faces[0].type == coollbm::generic::BoundaryType::Periodic &&
+                copy.faces[1].type == coollbm::generic::BoundaryType::Periodic,
+            copy.faces[2].type == coollbm::generic::BoundaryType::Periodic &&
+                copy.faces[3].type == coollbm::generic::BoundaryType::Periodic,
+            copy.faces[4].type == coollbm::generic::BoundaryType::Periodic &&
+                copy.faces[5].type == coollbm::generic::BoundaryType::Periodic
+        };
+        coollbm::BoxNestingPlan plan;
+        std::string planErr;
+        if (coollbm::build_box_nesting_plan(out.grid, copy.origin, out.dx, out.dt, periodic, regions, plan, planErr, copy.gpu_split)) {
+            std::uint64_t sumCells = 0u;
+            double sumUpdates = 0.0;
+            out.boxLevels.reserve(static_cast<int>(plan.levels.size()));
+            for (std::size_t li = 0u; li < plan.levels.size(); ++li) {
+                const auto& lv = plan.levels[li];
+                BoxLevelDiag bld;
+                bld.label = QString::fromStdString(lv.label);
+                bld.ratio = lv.ratio_to_coarse;
+                bld.res = lv.resolution;
+                bld.dx = lv.dx_si;
+                bld.dt = lv.dt_si;
+                bld.cells = lv.cell_count();
+                sumCells += bld.cells;
+                sumUpdates += static_cast<double>(bld.cells) * static_cast<double>(bld.ratio);
+                out.boxLevels.push_back(bld);
+            }
+            nestedCells = sumCells;
+            out.totalUpdatesPerCoarseStep = sumUpdates;
+        } else {
+            out.warnings.push_back(QStringLiteral("3D box nesting geometry issue: %1").arg(QString::fromStdString(planErr)));
+        }
+    } else if (copy.nesting_enabled && !copy.nesting_z_interfaces.empty()) {
         const double lz = static_cast<double>(out.grid[2]) * out.dx;
         double fineFrac = 0.0;
         for (std::size_t i = 0; i < copy.nesting_z_interfaces.size(); ++i) {
@@ -1012,6 +1178,7 @@ SimulationDiagnostics SimulationModel::computeDiagnostics() const {
             fineFrac += frac * (mult - 1.0);
         }
         nestedCells = static_cast<std::uint64_t>(static_cast<double>(out.baseCells) * (1.0 + fineFrac));
+        out.totalUpdatesPerCoarseStep = static_cast<double>(nestedCells);
     }
     out.totalNestedCells = nestedCells;
 
@@ -1019,6 +1186,12 @@ SimulationDiagnostics SimulationModel::computeDiagnostics() const {
     const double q = (copy.velocity_set == Momentum_Lattice::Q27) ? 27.0 : 19.0;
     const double ddfBytes = (copy.ddf_storage == DDF_Storage::FP32) ? 4.0 : 2.0;
     double bytesPerCell = q * ddfBytes + 17.0;
+    if (copy.sgs.enabled && copy.sgs.model != Subgrid_Model::Smagorinsky) {
+        bytesPerCell += 16.0; // WALE/Vreman double-buffered FP16 velocity gradient snapshots (sgs_vel_a/b)
+    }
+    if (copy.curved_wall.enabled) {
+        bytesPerCell += 2.0;  // sparse boundary q-links + off-wall probe buffers amortized
+    }
     if (copy.thermal_enabled) {
         bytesPerCell += ((copy.thermal_lattice == Temperature_Lattice::Q19) ? 19.0 : 7.0) * ddfBytes + 4.0;
     }
@@ -1029,7 +1202,7 @@ SimulationDiagnostics SimulationModel::computeDiagnostics() const {
                                  (static_cast<double>(out.totalGpus) * 1024.0 * 1024.0);
 
     if (out.tau < 0.505 && !copy.sgs.enabled) {
-        out.warnings.push_back(QStringLiteral("Low relaxation time (tau=%1) without SGS LES; consider enabling Smagorinsky-Lilly LES or increasing viscosity.").arg(out.tau, 0, 'f', 5));
+        out.warnings.push_back(QStringLiteral("Low relaxation time (tau=%1) without SGS LES; consider enabling WALE, Vreman, or Smagorinsky-Lilly LES or increasing viscosity.").arg(out.tau, 0, 'f', 5));
     }
     if (out.mach > 0.25) {
         out.warnings.push_back(QStringLiteral("Lattice Mach number (Ma=%1) exceeds recommended weakly-compressible limit (0.25).").arg(out.mach, 0, 'f', 3));
@@ -1039,6 +1212,38 @@ SimulationDiagnostics SimulationModel::computeDiagnostics() const {
     }
     if (copy.buoyancy && !copy.thermal_enabled) {
         out.warnings.push_back(QStringLiteral("Boussinesq buoyancy requires Thermal Energy Transport to be enabled."));
+    }
+    for (std::size_t gi = 0u; gi < copy.geometries.size(); ++gi) {
+        const auto& g = copy.geometries[gi];
+        if (!g.is_rotating()) continue;
+        double omegaPhys = 0.0;
+        if (std::fabs(g.rpm) > 1.0e-12) {
+            omegaPhys = std::fabs(g.rpm) * (2.0 * 3.14159265358979323846 / 60.0);
+        } else {
+            omegaPhys = std::sqrt(g.angular_velocity[0] * g.angular_velocity[0] +
+                                  g.angular_velocity[1] * g.angular_velocity[1] +
+                                  g.angular_velocity[2] * g.angular_velocity[2]);
+        }
+        double estRadius = 0.0;
+        if (g.kind == coollbm::generic::GeometryKind::Box) {
+            const double lx = g.has_min_max ? (g.max_corner[0] - g.min_corner[0]) : g.size[0];
+            const double ly = g.has_min_max ? (g.max_corner[1] - g.min_corner[1]) : g.size[1];
+            const double lz = g.has_min_max ? (g.max_corner[2] - g.min_corner[2]) : g.size[2];
+            estRadius = 0.5 * std::max({lx, ly, lz});
+        } else if (g.kind == coollbm::generic::GeometryKind::Sphere || g.kind == coollbm::generic::GeometryKind::Cylinder) {
+            estRadius = g.radius;
+        }
+        if (estRadius > 0.0) {
+            const double vTipPhys = omegaPhys * estRadius;
+            const double vTipLbm = vTipPhys * copy.resolved_u_scale;
+            const double tipMachLbm = vTipLbm * std::sqrt(3.0);
+            if (tipMachLbm > 0.30) {
+                const QString partName = g.name.empty() ? QStringLiteral("Part %1").arg(gi + 1u) : QString::fromStdString(g.name);
+                out.warnings.push_back(QStringLiteral("Rotating part '%1' has high lattice tip Mach (Ma_tip=%2); increase Reference Velocity or decrease LBM Reference Velocity.")
+                                           .arg(partName)
+                                           .arg(tipMachLbm, 0, 'f', 3));
+            }
+        }
     }
     return out;
 }

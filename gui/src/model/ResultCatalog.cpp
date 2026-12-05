@@ -26,6 +26,15 @@ bool ResultCatalog::loadFromDirectory(const QString& resultsDir) {
 
     QSet<QString> seenPaths;
 
+    // Helper to extract nested level tag (_L0, _L1, _L2, _level0, ...) from filename
+    static const QRegularExpression levelRe(QStringLiteral("(?:^|[_-])(?:L|level)(\\d+)(?:$|[_.-])"), QRegularExpression::CaseInsensitiveOption);
+    auto detectLevel = [&](const QString& pathOrBase) -> int {
+        const QString base = QFileInfo(pathOrBase).completeBaseName();
+        const auto m = levelRe.match(base);
+        if (m.hasMatch()) return m.captured(1).toInt();
+        return -1;
+    };
+
     // 1. Parse output_manifest.json (v2) if present
     const QString manifestPath = QDir(rootDir_).filePath("output_manifest.json");
     if (QFileInfo::exists(manifestPath)) {
@@ -43,6 +52,7 @@ bool ResultCatalog::loadFromDirectory(const QString& resultsDir) {
                 e.category = vo["category"].toString("instantaneous");
                 e.format = vo["format"].toString(QFileInfo(abs).suffix().toLower());
                 e.absolutePath = abs;
+                e.level = vo.contains("level") ? vo["level"].toInt(-1) : detectLevel(abs);
                 e.step = static_cast<std::uint64_t>(vo["step"].toDouble(0.0));
                 e.timeS = vo["time_s"].toDouble(0.0);
                 const QJsonArray dims = vo["dimensions"].toArray();
@@ -62,12 +72,13 @@ bool ResultCatalog::loadFromDirectory(const QString& resultsDir) {
                         qo["unit"].toString()
                     });
                 }
+                const QString lvlSuffix = (e.level >= 0) ? QStringLiteral(" [L%1]").arg(e.level) : QString();
                 if (e.category == QStringLiteral("time_average")) {
-                    e.displayLabel = QStringLiteral("Average (Step %1)").arg(e.step);
+                    e.displayLabel = QStringLiteral("Average (Step %1)%2").arg(e.step).arg(lvlSuffix);
                 } else if (e.category == QStringLiteral("snapshot")) {
-                    e.displayLabel = QStringLiteral("Snapshot (Step %1)").arg(e.step);
+                    e.displayLabel = QStringLiteral("Snapshot (Step %1)%2").arg(e.step).arg(lvlSuffix);
                 } else {
-                    e.displayLabel = QStringLiteral("Step %1").arg(e.step);
+                    e.displayLabel = QStringLiteral("Step %1%2").arg(e.step).arg(lvlSuffix);
                 }
                 seenPaths.insert(abs.toLower());
                 entries_.push_back(std::move(e));
@@ -90,6 +101,7 @@ bool ResultCatalog::loadFromDirectory(const QString& resultsDir) {
         ResultEntry e;
         e.absolutePath = abs;
         e.format = ext;
+        e.level = detectLevel(abs);
         const QString lowerName = fi.fileName().toLower();
         bool hasHeaderStep = false;
         if (ext == "clbmchk") {
@@ -122,33 +134,46 @@ bool ResultCatalog::loadFromDirectory(const QString& resultsDir) {
             }
             if (lastMatch.hasMatch()) e.step = lastMatch.captured(1).toULongLong();
         }
+        const QString lvlSuffix = (e.level >= 0) ? QStringLiteral(" [L%1]").arg(e.level) : QString();
         if (e.category == QStringLiteral("time_average") && e.step > 0) {
-            e.displayLabel = QStringLiteral("Average (Step %1)").arg(e.step);
+            e.displayLabel = QStringLiteral("Average (Step %1)%2").arg(e.step).arg(lvlSuffix);
         } else if (e.step > 0) {
-            e.displayLabel = QStringLiteral("Step %1").arg(e.step);
+            e.displayLabel = QStringLiteral("Step %1%2").arg(e.step).arg(lvlSuffix);
         } else {
-            e.displayLabel = fi.completeBaseName();
+            e.displayLabel = fi.completeBaseName() + lvlSuffix;
         }
         entries_.push_back(std::move(e));
     }
 
     std::sort(entries_.begin(), entries_.end(), [](const ResultEntry& a, const ResultEntry& b) {
         if (a.step != b.step) return a.step < b.step;
+        if (a.level != b.level) return a.level < b.level;
         return a.displayLabel < b.displayLabel;
     });
     return !entries_.isEmpty();
 }
 
-QVector<ResultEntry> ResultCatalog::fieldEntries() const {
+QVector<ResultEntry> ResultCatalog::fieldEntries(const int levelFilter) const {
     QVector<ResultEntry> out;
     for (const auto& e : entries_) {
         if (e.category == "instantaneous" || e.category == "snapshot" || e.category == "time_average") {
             if (e.format == "vtk" || e.format == "vtkhdf" || e.format == "vti" || e.format == "vtu" || e.format == "vts") {
-                out.push_back(e);
+                if (levelFilter == -2 || e.level == levelFilter) {
+                    out.push_back(e);
+                }
             }
         }
     }
     return out;
+}
+
+QVector<int> ResultCatalog::availableFieldLevels() const {
+    QVector<int> lvls;
+    for (const auto& e : fieldEntries(-2)) {
+        if (e.level >= 0 && !lvls.contains(e.level)) lvls.push_back(e.level);
+    }
+    std::sort(lvls.begin(), lvls.end());
+    return lvls;
 }
 
 QVector<ResultEntry> ResultCatalog::particleEntries() const {

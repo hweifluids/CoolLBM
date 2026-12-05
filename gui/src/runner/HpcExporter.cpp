@@ -140,6 +140,12 @@ bool HpcExporter::exportBundle(const SimulationModel& model,
         slurm += options.moduleCommands.trimmed() + QStringLiteral("\n\n");
     }
     if (totalRanks > 1) {
+        if (options.cudaAwareMpi) {
+            slurm += QStringLiteral("export MPICH_GPU_SUPPORT_ENABLED=1\n");
+            slurm += QStringLiteral("export COOLLBM_CUDA_AWARE_MPI=1\n");
+        } else {
+            slurm += QStringLiteral("export COOLLBM_CUDA_AWARE_MPI=0\n");
+        }
         slurm += QStringLiteral("srun --ntasks=%1 \"%2\" case.coollbm --progress=json --telemetry\n").arg(totalRanks).arg(bin);
     } else {
         slurm += QStringLiteral("\"%1\" case.coollbm --progress=json --telemetry\n").arg(bin);
@@ -167,6 +173,10 @@ bool HpcExporter::exportBundle(const SimulationModel& model,
         pbs += options.moduleCommands.trimmed() + QStringLiteral("\n\n");
     }
     if (totalRanks > 1) {
+        if (options.cudaAwareMpi) {
+            pbs += QStringLiteral("export MPICH_GPU_SUPPORT_ENABLED=1\n");
+            pbs += QStringLiteral("export COOLLBM_CUDA_AWARE_MPI=1\n");
+        }
         pbs += QStringLiteral("mpirun -np %1 \"%2\" case.coollbm --progress=json --telemetry\n").arg(totalRanks).arg(bin);
     } else {
         pbs += QStringLiteral("\"%1\" case.coollbm --progress=json --telemetry\n").arg(bin);

@@ -194,7 +194,13 @@ CaseTemplateDialog::CaseTemplateDialog(QWidget* parent)
          QStringLiteral("Coupled momentum and D3Q7 thermal energy transport with Boussinesq buoyancy.")},
         {CaseTemplateKind::BluffBodyAerodynamics, GlyphId::Boundary,
          QStringLiteral("Bluff-Body Aerodynamics (LES + Buffer & Top Sponge)"),
-         QStringLiteral("External bluff-body flow with far-field nudging, top sponge damping, and wake line probe.")}
+         QStringLiteral("External bluff-body flow with far-field nudging, top sponge damping, and wake line probe.")},
+        {CaseTemplateKind::RotatingRotorHover, GlyphId::Solver,
+         QStringLiteral("Rotating Rotor Hover (Rotating Machinery + SurfaceIBM)"),
+         QStringLiteral("Time-accurate rigid-body rotating rotor in hover with CM-MRT, LES, smooth ramp-up, and thrust/torque monitors.")},
+        {CaseTemplateKind::BoxNestedExternalAero, GlyphId::Mesh,
+         QStringLiteral("External Aerodynamics (3D Box Nesting + WALE + Curved Wall WM)"),
+         QStringLiteral("D3Q27 MRT FP16C external aerodynamics with 2 nested 3D refinement boxes (4x), WALE LES, Reichardt curved wall model, and rolling ground.")}
     };
 
     for (const auto& e : entries) {
@@ -285,15 +291,21 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
 
     auto* turbBox = new QGroupBox(QStringLiteral("Viscous Regime && Wall Treatment"), this);
     auto* turbLay = new QVBoxLayout(turbBox);
-    turbLay->setSpacing(7);
+    turbLay->setSpacing(6);
     auto* radLam = new QRadioButton(QStringLiteral("Laminar (Direct LBM)"), turbBox);
-    auto* radLes = new QRadioButton(QStringLiteral("Smagorinsky-Lilly LES"), turbBox);
+    auto* radLes = new QRadioButton(QStringLiteral("Subgrid-Scale LES"), turbBox);
     radLam->setChecked(!working_.sgs.enabled);
     radLes->setChecked(working_.sgs.enabled);
+    auto* sgsCombo = new QComboBox(turbBox);
+    sgsCombo->addItems({QStringLiteral("Smagorinsky-Lilly"), QStringLiteral("WALE (Nicoud & Ducros)"), QStringLiteral("Vreman")});
+    sgsCombo->setCurrentIndex(working_.sgs.model == Subgrid_Model::WALE ? 1
+                              : (working_.sgs.model == Subgrid_Model::Vreman ? 2 : 0));
+    sgsCombo->setEnabled(working_.sgs.enabled);
     auto* chkWall = new QCheckBox(QStringLiteral("Equilibrium Log-Law Wall Model"), turbBox);
     chkWall->setChecked(working_.wall_model.enabled);
     turbLay->addWidget(radLam);
     turbLay->addWidget(radLes);
+    turbLay->addWidget(sgsCombo);
     turbLay->addWidget(chkWall);
     col1->addWidget(turbBox);
     col1->addStretch(1);
@@ -302,7 +314,15 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     // Column 2: Optional Physical Models
     auto* optBox = new QGroupBox(QStringLiteral("Optional Models"), this);
     auto* optLay = new QVBoxLayout(optBox);
-    optLay->setSpacing(8);
+    optLay->setSpacing(7);
+
+    auto* chkCurved = new QCheckBox(QStringLiteral("Curved Wall Boundary (Bouzidi / Reichardt WM)"), optBox);
+    chkCurved->setChecked(working_.curved_wall.enabled);
+    auto* cwModeCombo = new QComboBox(optBox);
+    cwModeCombo->addItems({QStringLiteral("Auto (Bouzidi / Wall Model)"), QStringLiteral("Bouzidi No-Slip"), QStringLiteral("Reichardt Wall Model")});
+    cwModeCombo->setCurrentIndex(working_.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::Bouzidi ? 1
+                                 : (working_.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::WallModel ? 2 : 0));
+    cwModeCombo->setEnabled(working_.curved_wall.enabled);
 
     auto* chkIbm = new QCheckBox(QStringLiteral("SurfaceIBM (Immersed Boundary)"), optBox);
     chkIbm->setChecked(working_.surface_ibm.enabled);
@@ -320,12 +340,14 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     auto* chkParticles = new QCheckBox(QStringLiteral("Lagrangian Particle Advection"), optBox);
     chkParticles->setChecked(working_.particles.enabled);
 
-    auto* chkNesting = new QCheckBox(QStringLiteral("Conservative Vertical Nesting (2:1)"), optBox);
+    auto* chkNesting = new QCheckBox(QStringLiteral("Grid Nesting (3D Boxes / Vertical Slabs)"), optBox);
     chkNesting->setChecked(working_.nesting_enabled);
 
     auto* chkStats = new QCheckBox(QStringLiteral("Welford Mean && Turbulence Stats"), optBox);
     chkStats->setChecked(working_.statistics_enabled);
 
+    optLay->addWidget(chkCurved);
+    optLay->addWidget(cwModeCombo);
     optLay->addWidget(chkIbm);
     optLay->addWidget(chkThermal);
     optLay->addWidget(thLatCombo);
@@ -349,6 +371,11 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
 
     auto refreshEnabledSummary = [=]() {
         enabledList->clear();
+        QString sgsLabel = QStringLiteral("Laminar");
+        if (radLes->isChecked()) {
+            sgsLabel = sgsCombo->currentIndex() == 1 ? QStringLiteral("WALE LES")
+                       : (sgsCombo->currentIndex() == 2 ? QStringLiteral("Vreman LES") : QStringLiteral("Smagorinsky-Lilly LES"));
+        }
         QStringList active = {
             QStringLiteral("Three Dimensional"),
             QStringLiteral("Explicit Unsteady LBM"),
@@ -358,16 +385,20 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
             ddfCombo->currentIndex() == 0 ? QStringLiteral("DDF Storage (FP16C)")
                                           : (ddfCombo->currentIndex() == 1 ? QStringLiteral("DDF Storage (FP16S)") : QStringLiteral("DDF Storage (FP32)")),
             unitCombo->currentIndex() == 0 ? QStringLiteral("Physical Units (SI)") : QStringLiteral("Lattice Units"),
-            radLes->isChecked() ? QStringLiteral("Smagorinsky-Lilly LES") : QStringLiteral("Laminar")
+            sgsLabel
         };
         if (chkWall->isChecked()) active << QStringLiteral("Equilibrium Wall Model");
+        if (chkCurved->isChecked()) {
+            active << (cwModeCombo->currentIndex() == 1 ? QStringLiteral("Curved Wall (Bouzidi)")
+                       : (cwModeCombo->currentIndex() == 2 ? QStringLiteral("Curved Wall (Reichardt WM)") : QStringLiteral("Curved Wall (Auto)")));
+        }
         if (chkIbm->isChecked()) active << QStringLiteral("SurfaceIBM");
         if (chkThermal->isChecked()) {
             active << (thLatCombo->currentIndex() == 1 ? QStringLiteral("Thermal Energy (D3Q19)") : QStringLiteral("Thermal Energy (D3Q7)"));
         }
         if (chkBuoy->isChecked()) active << QStringLiteral("Boussinesq Buoyancy");
         if (chkParticles->isChecked()) active << QStringLiteral("Lagrangian Multiphase");
-        if (chkNesting->isChecked()) active << QStringLiteral("Vertical Grid Nesting");
+        if (chkNesting->isChecked()) active << QStringLiteral("Grid Nesting & Refinement");
         if (chkStats->isChecked()) active << QStringLiteral("Field Mean & Turbulence");
         enabledList->addItems(active);
     };
@@ -377,10 +408,23 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     connect(collCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
     connect(ddfCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
     connect(unitCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
+    connect(sgsCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
+    connect(cwModeCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
     connect(thLatCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
-    connect(radLes, &QRadioButton::toggled, this, [=](bool) { refreshEnabledSummary(); });
+    connect(radLes, &QRadioButton::toggled, this, [=](bool on) {
+        sgsCombo->setEnabled(on);
+        refreshEnabledSummary();
+    });
     connect(chkWall, &QCheckBox::toggled, this, [=](bool) { refreshEnabledSummary(); });
-    connect(chkIbm, &QCheckBox::toggled, this, [=](bool) { refreshEnabledSummary(); });
+    connect(chkCurved, &QCheckBox::toggled, this, [=](bool on) {
+        cwModeCombo->setEnabled(on);
+        if (on) chkIbm->setChecked(false);
+        refreshEnabledSummary();
+    });
+    connect(chkIbm, &QCheckBox::toggled, this, [=](bool on) {
+        if (on) chkCurved->setChecked(false);
+        refreshEnabledSummary();
+    });
     connect(chkThermal, &QCheckBox::toggled, this, [=](bool on) {
         thLatCombo->setEnabled(on);
         if (!on) chkBuoy->setChecked(false);
@@ -407,7 +451,12 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
                                                                : (ddfCombo->currentIndex() == 1 ? DDF_Storage::FP16S : DDF_Storage::FP32);
         working_.unit_mode = (unitCombo->currentIndex() == 0) ? coollbm::generic::UnitMode::SI : coollbm::generic::UnitMode::Lattice;
         working_.sgs.enabled = radLes->isChecked();
+        working_.sgs.model = (sgsCombo->currentIndex() == 1) ? Subgrid_Model::WALE
+                             : (sgsCombo->currentIndex() == 2 ? Subgrid_Model::Vreman : Subgrid_Model::Smagorinsky);
         working_.wall_model.enabled = chkWall->isChecked();
+        working_.curved_wall.enabled = chkCurved->isChecked();
+        working_.curved_wall.mode = (cwModeCombo->currentIndex() == 1) ? coollbm::solver::Curved_Wall_Mode::Bouzidi
+                                    : (cwModeCombo->currentIndex() == 2 ? coollbm::solver::Curved_Wall_Mode::WallModel : coollbm::solver::Curved_Wall_Mode::Auto);
         working_.surface_ibm.enabled = chkIbm->isChecked();
         working_.thermal_enabled = chkThermal->isChecked();
         working_.thermal_lattice = (thLatCombo->currentIndex() == 1) ? Temperature_Lattice::Q19 : Temperature_Lattice::Q7;
@@ -865,9 +914,11 @@ HpcExportDialog::HpcExportDialog(const SimulationModel& model, QWidget* parent)
     resize(540, 385);
 
     opts_.jobName = QString::fromStdString(model.deck.case_name);
-    const int ranks = static_cast<int>(model.deck.gpu_split[0] * model.deck.gpu_split[1] * model.deck.gpu_split[2]);
-    opts_.gpusPerNode = qMax(1, ranks);
-    opts_.tasksPerNode = qMax(1, ranks);
+    const int ranks = static_cast<int>(qMax<std::uint32_t>(1u, model.deck.gpu_split[0] * model.deck.gpu_split[1] * model.deck.gpu_split[2]));
+    opts_.gpusPerNode = qMin(4, ranks);
+    opts_.nodes = qMax(1, (ranks + opts_.gpusPerNode - 1) / opts_.gpusPerNode);
+    opts_.tasksPerNode = opts_.gpusPerNode;
+    opts_.cpusPerTask = 8;
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(12, 10, 12, 10);
@@ -899,8 +950,26 @@ HpcExportDialog::HpcExportDialog(const SimulationModel& model, QWidget* parent)
     auto* wallEdit = new QLineEdit(opts_.walltime, this);
     auto* nodesSpin = new QSpinBox(this); nodesSpin->setRange(1, 256); nodesSpin->setValue(opts_.nodes);
     auto* gpuSpin = new QSpinBox(this); gpuSpin->setRange(1, 16); gpuSpin->setValue(opts_.gpusPerNode);
+    auto* cpuSpin = new QSpinBox(this); cpuSpin->setRange(1, 128); cpuSpin->setValue(opts_.cpusPerTask);
+    auto* splitInfoLbl = new QLabel(this);
+    splitInfoLbl->setObjectName(QStringLiteral("mutedLabel"));
+    auto refreshSplitInfo = [=]() {
+        const int tot = nodesSpin->value() * gpuSpin->value();
+        splitInfoLbl->setText(QStringLiteral("%1 total rank(s) (deck gpu_split = [%2, %3, %4] = %5)")
+                                  .arg(tot)
+                                  .arg(model.deck.gpu_split[0])
+                                  .arg(model.deck.gpu_split[1])
+                                  .arg(model.deck.gpu_split[2])
+                                  .arg(ranks));
+    };
+    refreshSplitInfo();
+    connect(nodesSpin, qOverload<int>(&QSpinBox::valueChanged), this, [=](int) { refreshSplitInfo(); });
+    connect(gpuSpin, qOverload<int>(&QSpinBox::valueChanged), this, [=](int) { refreshSplitInfo(); });
+
     auto* binEdit = new QLineEdit(opts_.remoteBinary, this);
     auto* modEdit = new QLineEdit(opts_.moduleCommands, this);
+    auto* cudaMpiChk = new QCheckBox(QStringLiteral("Enable CUDA-Aware MPI (MPICH_GPU_SUPPORT_ENABLED=1 / COOLLBM_CUDA_AWARE_MPI=1)"), this);
+    cudaMpiChk->setChecked(opts_.cudaAwareMpi);
     auto* copyChk = new QCheckBox(QStringLiteral("Bundle external STL, profile, and particle seed files"), this);
     copyChk->setChecked(true);
 
@@ -910,8 +979,11 @@ HpcExportDialog::HpcExportDialog(const SimulationModel& model, QWidget* parent)
     form->addRow(QStringLiteral("Walltime"), wallEdit);
     form->addRow(QStringLiteral("Nodes"), nodesSpin);
     form->addRow(QStringLiteral("GPUs / Ranks per Node"), gpuSpin);
+    form->addRow(QStringLiteral("CPUs per Task"), cpuSpin);
+    form->addRow(QStringLiteral("Decomposition"), splitInfoLbl);
     form->addRow(QStringLiteral("Remote Binary"), binEdit);
     form->addRow(QStringLiteral("Module Commands"), modEdit);
+    form->addRow(QStringLiteral("MPI Transport"), cudaMpiChk);
     form->addRow(QStringLiteral("Assets"), copyChk);
 
     root->addWidget(makeFooterSeparator(this));
@@ -919,7 +991,7 @@ HpcExportDialog::HpcExportDialog(const SimulationModel& model, QWidget* parent)
     styleDialogButtons(buttons, QStringLiteral("Export"));
     root->addWidget(buttons);
 
-    connect(buttons, &QDialogButtonBox::accepted, this, [this, dirEdit, jobEdit, partEdit, acctEdit, wallEdit, nodesSpin, gpuSpin, binEdit, modEdit, copyChk]() {
+    connect(buttons, &QDialogButtonBox::accepted, this, [this, dirEdit, jobEdit, partEdit, acctEdit, wallEdit, nodesSpin, gpuSpin, cpuSpin, binEdit, modEdit, cudaMpiChk, copyChk]() {
         opts_.targetDir = dirEdit->text().trimmed();
         if (opts_.targetDir.isEmpty()) {
             QMessageBox::warning(this, QStringLiteral("Export"), QStringLiteral("Specify a target directory."));
@@ -932,8 +1004,10 @@ HpcExportDialog::HpcExportDialog(const SimulationModel& model, QWidget* parent)
         opts_.nodes = nodesSpin->value();
         opts_.gpusPerNode = gpuSpin->value();
         opts_.tasksPerNode = gpuSpin->value();
+        opts_.cpusPerTask = cpuSpin->value();
         opts_.remoteBinary = binEdit->text().trimmed();
         opts_.moduleCommands = modEdit->text().trimmed();
+        opts_.cudaAwareMpi = cudaMpiChk->isChecked();
         opts_.copyExternalAssets = copyChk->isChecked();
         accept();
     });

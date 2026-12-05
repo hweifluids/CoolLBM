@@ -77,7 +77,8 @@ int main(int argc, char* argv[]) {
         CaseTemplateKind::CylinderWakeNestedIbmParticles,
         CaseTemplateKind::TurbulentChannelWallModel,
         CaseTemplateKind::RayleighBenardThermal,
-        CaseTemplateKind::BluffBodyAerodynamics
+        CaseTemplateKind::BluffBodyAerodynamics,
+        CaseTemplateKind::RotatingRotorHover
     };
     for (CaseTemplateKind k : templates) {
         SimulationModel m = SimulationModel::createTemplate(k);
@@ -1226,6 +1227,136 @@ int main(int argc, char* argv[]) {
             parsed.gpu_split = {0u, 1u, 1u};
             expect(!coollbm::generic::resolve_coollbm_deck(parsed, perr),
                    "Core resolve_coollbm_deck rejects gpu_split == 0 in Lattice mode");
+        }
+
+        // Rotating machinery template + TOML + project JSON round-trip
+        {
+            SimulationModel rot = SimulationModel::createTemplate(CaseTemplateKind::RotatingRotorHover);
+            expect(!rot.deck.geometries.empty() && rot.deck.geometries[0].is_rotating(),
+                   "RotatingRotorHover template defines a rotating rotor geometry");
+            rot.deck.geometries[0].initial_angle_deg = 37.5;
+            rot.deck.geometries[0].ramp_steps = 120u;
+            const QJsonObject rotJson = rot.toJson();
+            SimulationModel rotRestored;
+            QString rerr;
+            expect(SimulationModel::fromJson(rotJson, rotRestored, rerr),
+                   "RotatingRotorHover model JSON + TOML round-trip succeeded");
+            expect(!rotRestored.deck.geometries.empty() &&
+                       std::abs(rotRestored.deck.geometries[0].rpm - 1000.0) < 1e-6 &&
+                       rotRestored.deck.geometries[0].has_rotation_center &&
+                       std::abs(rotRestored.deck.geometries[0].rotation_center[2] - 2.5) < 1e-6 &&
+                       std::abs(rotRestored.deck.geometries[0].initial_angle_deg - 37.5) < 1e-6 &&
+                       std::abs(rotRestored.deck.geometries[0].ramp_duration - 0.02) < 1e-6 &&
+                       rotRestored.deck.geometries[0].ramp_steps == 120u,
+                   "Rotating geometry fields (rpm, rotation_center, rotation_axis, initial_angle_deg, ramp_duration, ramp_steps) round-tripped cleanly");
+        }
+
+        // 14. 3D Box Nesting + WALE/Vreman + Curved Wall + Multi-GPU/MPI + Multi-Level ResultCatalog + CELL_GAS Masking
+        {
+            SimulationModel aero = SimulationModel::createTemplate(CaseTemplateKind::BoxNestedExternalAero);
+            aero.deck.gpu_split = {2u, 2u, 1u};
+            const SimulationDiagnostics d = aero.computeDiagnostics();
+            expect(d.valid, "BoxNestedExternalAero template diagnostics valid under 4-GPU split [2,2,1]");
+            expect(d.boxLevels.size() == 3, "BoxNestedExternalAero resolves 3 levels (L0, L1, L2)");
+            expect(d.boxLevels[1].res[0] % 2u == 0u && d.boxLevels[1].res[1] % 2u == 0u &&
+                       d.boxLevels[2].res[0] % 2u == 0u && d.boxLevels[2].res[1] % 2u == 0u,
+                   "3D refinement box child resolutions snap cleanly to gpu_split=[2,2,1] multiples");
+            expect(d.totalNestedCells > d.baseCells && d.totalUpdatesPerCoarseStep > static_cast<double>(d.totalNestedCells),
+                   "3D box nesting diagnostics report exact total cells and effective updates per coarse step");
+
+            // Round-trip WALE/Vreman + curved_wall + moving_voxels=false + [[nesting.boxes]] via JSON & TOML
+            aero.deck.geometries[0].moving_voxels = false;
+            aero.deck.geometries[0].rpm = -1200.0;
+            aero.deck.geometries[0].rotation_axis = {0.0, 1.0, 0.0};
+            const QJsonObject aeroJson = aero.toJson();
+            SimulationModel aero2;
+            QString aerr;
+            expect(SimulationModel::fromJson(aeroJson, aero2, aerr), "BoxNestedExternalAero JSON/TOML round-trip succeeded");
+            expect(aero2.deck.sgs.model == Subgrid_Model::WALE &&
+                       aero2.deck.curved_wall.enabled &&
+                       aero2.deck.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::WallModel &&
+                       aero2.deck.nesting_boxes.size() == 2u &&
+                       !aero2.deck.geometries[0].moving_voxels &&
+                       aero2.deck.geometries[0].curved_wall.value_or(false),
+                   "WALE SGS, Reichardt curved_wall, [[nesting.boxes]], and static tangential moving_voxels=false round-tripped");
+
+            // Dotted array-of-tables patchTomlParameter for nesting.boxes[0].min
+            const QString aeroToml = QString::fromStdString(coollbm::generic::format_coollbm_deck_toml(aero.deck));
+            bool patchedBox = false;
+            const QString patchedAeroToml = SolverController::patchTomlParameter(
+                aeroToml, QStringLiteral("nesting.boxes[0].min"), QStringLiteral("[-1.5, -1.5, 0.0]"), &patchedBox);
+            expect(patchedBox && patchedAeroToml.contains(QStringLiteral("min = [-1.5, -1.5, 0.0]")),
+                   "SolverController::patchTomlParameter patches dotted array-of-tables key nesting.boxes[0].min");
+
+            // HPC exporter emits CUDA-Aware MPI environment flags for multi-GPU jobs
+            QTemporaryDir hpcTmp;
+            HpcExportOptions hpcOpts;
+            hpcOpts.targetDir = hpcTmp.path();
+            hpcOpts.nodes = 2;
+            hpcOpts.gpusPerNode = 4;
+            hpcOpts.tasksPerNode = 4;
+            hpcOpts.cpusPerTask = 16;
+            hpcOpts.cudaAwareMpi = true;
+            QString hpcSum, hpcErr;
+            expect(HpcExporter::exportBundle(aero, hpcOpts, hpcSum, hpcErr), "HpcExporter exports multi-node box-nested bundle");
+            QFile slurmFile(QDir(hpcTmp.path()).filePath(QStringLiteral("run_slurm.sh")));
+            expect(slurmFile.open(QIODevice::ReadOnly), "Read generated run_slurm.sh");
+            const QString slurmText = QString::fromUtf8(slurmFile.readAll());
+            expect(slurmText.contains(QStringLiteral("MPICH_GPU_SUPPORT_ENABLED=1")) &&
+                       slurmText.contains(QStringLiteral("COOLLBM_CUDA_AWARE_MPI=1")) &&
+                       slurmText.contains(QStringLiteral("--cpus-per-task=16")),
+                   "HpcExporter writes CUDA-aware MPI env vars and custom cpus-per-task");
+
+            // Multi-level ResultCatalog grouping (_L0, _L1, _L2)
+            QTemporaryDir mlTmp;
+            for (const QString& fn : {QStringLiteral("car_L0_000100.vtk"),
+                                      QStringLiteral("car_L1_000100.vtk"),
+                                      QStringLiteral("car_L2_000100.vtk")}) {
+                QFile f(QDir(mlTmp.path()).filePath(fn));
+                expect(f.open(QIODevice::WriteOnly), "Create multi-level VTK stub");
+                f.write("# vtk DataFile Version 3.0\n");
+            }
+            ResultCatalog mlCat;
+            expect(mlCat.loadFromDirectory(mlTmp.path()), "ResultCatalog loads multi-level _L0/_L1/_L2 outputs");
+            const QVector<int> lvls = mlCat.availableFieldLevels();
+            expect(lvls.size() == 3 && lvls[0] == 0 && lvls[1] == 1 && lvls[2] == 2,
+                   "ResultCatalog extracts available nested levels [0, 1, 2]");
+            expect(mlCat.fieldEntries(1).size() == 1 && mlCat.fieldEntries(1).first().level == 1,
+                   "ResultCatalog filters field entries cleanly by level L1");
+
+            // ReportEvaluator excludes CELL_GAS (0x20) overlap hole points from volume averages
+            vtkNew<vtkImageData> gasDs;
+            gasDs->SetDimensions(4, 2, 2);
+            gasDs->SetOrigin(0.0, 0.0, 0.0);
+            gasDs->SetSpacing(1.0, 1.0, 1.0);
+            const vtkIdType nGas = gasDs->GetNumberOfPoints();
+            vtkNew<vtkFloatArray> gasVel;
+            gasVel->SetName("velocity");
+            gasVel->SetNumberOfComponents(3);
+            gasVel->SetNumberOfTuples(nGas);
+            vtkNew<vtkFloatArray> gasFlags;
+            gasFlags->SetName("flags");
+            gasFlags->SetNumberOfTuples(nGas);
+            for (vtkIdType i = 0; i < nGas; ++i) {
+                double pt[3];
+                gasDs->GetPoint(i, pt);
+                const bool isGasHole = (pt[0] >= 2.0);
+                gasVel->SetTuple3(i, isGasHole ? 999.0f : 10.0f, 0.0f, 0.0f);
+                gasFlags->SetValue(i, isGasHole ? 32.0f : 0.0f); // 0x20 = CELL_GAS
+            }
+            gasDs->GetPointData()->AddArray(gasVel);
+            gasDs->GetPointData()->AddArray(gasFlags);
+            ReportSpec gasRep;
+            gasRep.kind = ReportKind::VolumeAverage;
+            gasRep.partRef = QStringLiteral("domain_volume");
+            gasRep.fieldFunction = QStringLiteral("velocity");
+            ReportEvaluationResult gasEval = ReportEvaluator::evaluate(gasRep, aero, gasDs.Get());
+            expect(gasEval.ok && std::abs(gasEval.value - 10.0) < 1.0e-3,
+                   "ReportEvaluator excludes CELL_GAS (0x20) coarse-overlap cells from VolumeAverage");
+
+            // FieldFunctionEngine TLS unit
+            expect(FieldFunctionEngine::fieldUnit(QStringLiteral("tls"), aero.deck) == QStringLiteral("m"),
+                   "FieldFunctionEngine returns 'm' unit for turbulent length scale (tls)");
         }
     }
 

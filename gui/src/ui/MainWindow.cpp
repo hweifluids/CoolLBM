@@ -705,6 +705,7 @@ void MainWindow::wireSignals() {
     connect(toolbar_, &WorkflowToolbar::nextFrameRequested, this, [this]() { onFrameIndexSelected(qMin(activeFieldFrames_.size() - 1, currentFrameIndex_ + 1)); });
     connect(toolbar_, &WorkflowToolbar::lastFrameRequested, this, [this]() { onFrameIndexSelected(activeFieldFrames_.size() - 1); });
     connect(toolbar_, &WorkflowToolbar::frameIndexSelected, this, &MainWindow::onFrameIndexSelected);
+    connect(toolbar_, &WorkflowToolbar::fieldLevelSelected, this, &MainWindow::onFieldLevelSelected);
     connect(toolbar_, &WorkflowToolbar::screenshotRequested, this, &MainWindow::onScreenshot);
     connect(toolbar_, &WorkflowToolbar::exportAnimationRequested, this, &MainWindow::onExportAnimation);
     connect(toolbar_, &WorkflowToolbar::cameraViewRequested, this, [this](const QString& v) {
@@ -767,6 +768,10 @@ void MainWindow::wireSignals() {
     connect(simTree_, &SimulationTreeWidget::selectModelsRequested, this, &MainWindow::onSelectModels);
     connect(simTree_, &SimulationTreeWidget::addGeometryRequested, this, &MainWindow::onAddGeometry);
     connect(simTree_, &SimulationTreeWidget::removeGeometryRequested, this, &MainWindow::onRemoveGeometry);
+    connect(simTree_, &SimulationTreeWidget::addNestingBoxRequested, this, &MainWindow::onAddNestingBox);
+    connect(simTree_, &SimulationTreeWidget::fitNestingBoxToGeometryRequested, this, &MainWindow::onFitNestingBoxToGeometry);
+    connect(simTree_, &SimulationTreeWidget::moveNestingBoxRequested, this, &MainWindow::onMoveNestingBox);
+    connect(simTree_, &SimulationTreeWidget::removeNestingBoxRequested, this, &MainWindow::onRemoveNestingBox);
     connect(simTree_, &SimulationTreeWidget::addDerivedPartRequested, this, &MainWindow::onAddDerivedPart);
     connect(simTree_, &SimulationTreeWidget::removeDerivedPartRequested, this, &MainWindow::onRemoveDerivedPart);
     connect(simTree_, &SimulationTreeWidget::addProbeRequested, this, &MainWindow::onAddProbe);
@@ -811,6 +816,11 @@ void MainWindow::wireSignals() {
     connect(inspector_, &PropertyInspectorWidget::selectModelsRequested, this, &MainWindow::onSelectModels);
     connect(inspector_, &PropertyInspectorWidget::addGeometryRequested, this, &MainWindow::onAddGeometry);
     connect(inspector_, &PropertyInspectorWidget::removeGeometryRequested, this, &MainWindow::onRemoveGeometry);
+    connect(inspector_, &PropertyInspectorWidget::addNestingBoxRequested, this, &MainWindow::onAddNestingBox);
+    connect(inspector_, &PropertyInspectorWidget::fitNestingBoxToGeometryRequested, this, &MainWindow::onFitNestingBoxToGeometry);
+    connect(inspector_, &PropertyInspectorWidget::moveNestingBoxRequested, this, &MainWindow::onMoveNestingBox);
+    connect(inspector_, &PropertyInspectorWidget::removeNestingBoxRequested, this, &MainWindow::onRemoveNestingBox);
+    connect(inspector_, &PropertyInspectorWidget::nestingBoxGizmoToggled, this, &MainWindow::onNestingBoxGizmoToggled);
     connect(inspector_, &PropertyInspectorWidget::addDerivedPartRequested, this, &MainWindow::onAddDerivedPart);
     connect(inspector_, &PropertyInspectorWidget::removeDerivedPartRequested, this, &MainWindow::onRemoveDerivedPart);
     connect(inspector_, &PropertyInspectorWidget::addProbeRequested, this, &MainWindow::onAddProbe);
@@ -1353,6 +1363,18 @@ void MainWindow::onModelEdited(const SimulationModel& updated,
 }
 
 void MainWindow::onNodeSelected(const QString& nodeKey) {
+    int selBox = -1;
+    if (nodeKey.startsWith(QStringLiteral("nesting.box:"))) {
+        selBox = nodeKey.mid(12).toInt();
+    } else if (activeNestingBoxGizmoIndex_ >= 0) {
+        onNestingBoxGizmoToggled(activeNestingBoxGizmoIndex_, false);
+    }
+    for (auto* sw : openSceneWidgets_) {
+        if (sw) sw->setSelectedNestingBox(selBox);
+    }
+    if (selBox >= 0 || activeNestingBoxGizmoIndex_ >= 0) {
+        renderAllOpenScenes();
+    }
     inspector_->inspectNode(nodeKey, model_);
     // If the clicked node belongs to an already-open Scene tab, focus it seamlessly.
     if (nodeKey.startsWith(QStringLiteral("scene.item:"))) {
@@ -1840,7 +1862,14 @@ void MainWindow::loadResultsFromDir(const QString& dirPath, bool jumpToLatest) {
         appendConsole(QStringLiteral("No solution outputs found in selected folder."));
         return;
     }
-    activeFieldFrames_ = resultCatalog_.fieldEntries();
+    const QVector<int> levels = resultCatalog_.availableFieldLevels();
+    if (levels.size() <= 1) {
+        activeFieldLevelFilter_ = -2;
+    } else if (activeFieldLevelFilter_ >= 0 && !levels.contains(activeFieldLevelFilter_)) {
+        activeFieldLevelFilter_ = -2;
+    }
+    toolbar_->setFieldLevels(levels, activeFieldLevelFilter_);
+    activeFieldFrames_ = resultCatalog_.fieldEntries(activeFieldLevelFilter_);
     QStringList labels;
     for (const auto& e : activeFieldFrames_) labels << e.displayLabel;
     const int targetIdx = activeFieldFrames_.isEmpty() ? -1 : (jumpToLatest ? activeFieldFrames_.size() - 1 : 0);
@@ -2100,7 +2129,23 @@ void MainWindow::onFrameIndexSelected(int index) {
     QStringList labels;
     for (const auto& e : activeFieldFrames_) labels << e.displayLabel;
     toolbar_->setFrameList(labels, currentFrameIndex_);
+    const std::uint64_t frameStep = activeFieldFrames_[currentFrameIndex_].step;
+    for (auto* sw : openSceneWidgets_) {
+        if (sw) sw->setCurrentSimulationStep(frameStep);
+    }
     dataLoader_->loadFieldFileAsync(activeFieldFrames_[currentFrameIndex_].absolutePath);
+}
+
+void MainWindow::onFieldLevelSelected(int levelFilter) {
+    activeFieldLevelFilter_ = levelFilter;
+    activeFieldFrames_ = resultCatalog_.fieldEntries(activeFieldLevelFilter_);
+    QStringList labels;
+    for (const auto& e : activeFieldFrames_) labels << e.displayLabel;
+    const int targetIdx = activeFieldFrames_.isEmpty() ? -1 : (activeFieldFrames_.size() - 1);
+    toolbar_->setFrameList(labels, targetIdx);
+    if (targetIdx >= 0) {
+        onFrameIndexSelected(targetIdx);
+    }
 }
 
 void MainWindow::onPlayFramesToggled() {
@@ -2424,6 +2469,138 @@ void MainWindow::onRemoveGeometry(int index) {
     onModelEdited(next, QStringLiteral("Delete Geometry Part"), true);
 }
 
+void MainWindow::onAddNestingBox() {
+    SimulationModel next = model_;
+    const SimulationDiagnostics d = next.computeDiagnostics();
+    std::array<double, 3> pMin = next.deck.origin;
+    std::array<double, 3> pMax = {
+        next.deck.origin[0] + std::max(1.0e-3, static_cast<double>(d.grid[0]) * d.dx),
+        next.deck.origin[1] + std::max(1.0e-3, static_cast<double>(d.grid[1]) * d.dx),
+        next.deck.origin[2] + std::max(1.0e-3, static_cast<double>(d.grid[2]) * d.dx)
+    };
+    if (!next.deck.nesting_boxes.empty()) {
+        pMin = next.deck.nesting_boxes.back().min_corner;
+        pMax = next.deck.nesting_boxes.back().max_corner;
+    }
+    coollbm::generic::BoxRefinementSpec box;
+    const int lvl = static_cast<int>(next.deck.nesting_boxes.size()) + 1;
+    box.name = QStringLiteral("L%1_%2x").arg(lvl).arg(1 << lvl).toStdString();
+    for (int a = 0; a < 3; ++a) {
+        const double span = std::max(1.0e-4, pMax[a] - pMin[a]);
+        const double inset = 0.18 * span;
+        box.min_corner[a] = (a == 2 && std::fabs(pMin[2] - next.deck.origin[2]) < 1.0e-6) ? pMin[2] : (pMin[a] + inset);
+        box.max_corner[a] = pMax[a] - inset;
+    }
+    next.deck.nesting_enabled = true;
+    next.deck.nesting_z_interfaces.clear();
+    next.deck.nesting_boxes.push_back(box);
+    onModelEdited(next, QStringLiteral("Add 3D Refinement Box"), true);
+    simTree_->selectNodeByKey(QStringLiteral("nesting.box:%1").arg(model_.deck.nesting_boxes.size() - 1));
+    toast_->showMessage(QStringLiteral("Added 3D refinement box '%1'.").arg(QString::fromStdString(box.name)));
+}
+
+void MainWindow::onFitNestingBoxToGeometry(int geomIndex) {
+    if (geomIndex < 0 || geomIndex >= static_cast<int>(model_.deck.geometries.size())) return;
+    SimulationModel next = model_;
+    const auto& g = next.deck.geometries[static_cast<std::size_t>(geomIndex)];
+    const SimulationDiagnostics d = next.computeDiagnostics();
+    const double domMin[3] = {next.deck.origin[0], next.deck.origin[1], next.deck.origin[2]};
+    const double domMax[3] = {
+        next.deck.origin[0] + std::max(1.0e-3, static_cast<double>(d.grid[0]) * d.dx),
+        next.deck.origin[1] + std::max(1.0e-3, static_cast<double>(d.grid[1]) * d.dx),
+        next.deck.origin[2] + std::max(1.0e-3, static_cast<double>(d.grid[2]) * d.dx)
+    };
+    std::array<double, 3> gMin = {0.0, 0.0, 0.0};
+    std::array<double, 3> gMax = {0.0, 0.0, 0.0};
+    if (g.kind == coollbm::generic::GeometryKind::Box) {
+        if (g.has_min_max) { gMin = g.min_corner; gMax = g.max_corner; }
+        else {
+            for (int a = 0; a < 3; ++a) {
+                gMin[a] = g.center[a] - 0.5 * std::fabs(g.size[a]);
+                gMax[a] = g.center[a] + 0.5 * std::fabs(g.size[a]);
+            }
+        }
+    } else if (g.kind == coollbm::generic::GeometryKind::Sphere) {
+        for (int a = 0; a < 3; ++a) { gMin[a] = g.center[a] - g.radius; gMax[a] = g.center[a] + g.radius; }
+    } else if (g.kind == coollbm::generic::GeometryKind::Cylinder) {
+        const int ax = (g.axis == 'x' || g.axis == 'X') ? 0 : ((g.axis == 'y' || g.axis == 'Y') ? 1 : 2);
+        for (int a = 0; a < 3; ++a) {
+            const double half = (a == ax) ? (0.5 * g.height) : g.radius;
+            gMin[a] = g.center[a] - half;
+            gMax[a] = g.center[a] + half;
+        }
+    } else if (g.kind == coollbm::generic::GeometryKind::Stl && !g.file.empty()) {
+        std::filesystem::path p(g.file);
+        if (!p.is_absolute() && !next.deck.base_dir.empty()) p = next.deck.base_dir / p;
+        const StlMeshQuality mq = VtkSceneWidget::inspectStlMesh(QString::fromStdString(p.generic_string()));
+        if (mq.valid) {
+            gMin = {mq.bounds[0] * g.scale + g.translate[0], mq.bounds[2] * g.scale + g.translate[1], mq.bounds[4] * g.scale + g.translate[2]};
+            gMax = {mq.bounds[1] * g.scale + g.translate[0], mq.bounds[3] * g.scale + g.translate[1], mq.bounds[5] * g.scale + g.translate[2]};
+        } else {
+            for (int a = 0; a < 3; ++a) { gMin[a] = domMin[a] + 0.25 * (domMax[a] - domMin[a]); gMax[a] = domMax[a] - 0.25 * (domMax[a] - domMin[a]); }
+        }
+    }
+    coollbm::generic::BoxRefinementSpec box;
+    const int lvl = static_cast<int>(next.deck.nesting_boxes.size()) + 1;
+    box.name = QStringLiteral("L%1_%2").arg(lvl).arg(QString::fromStdString(g.name)).toStdString();
+    for (int a = 0; a < 3; ++a) {
+        const double span = std::max(4.0 * d.dx, gMax[a] - gMin[a]);
+        const double padLo = (a == 0) ? 0.45 * span : 0.35 * span;
+        const double padHi = (a == 0) ? 1.25 * span : 0.35 * span; // generous wake extension in +X
+        box.min_corner[a] = std::max(domMin[a] + (a == 2 ? 0.0 : 2.0 * d.dx), gMin[a] - padLo);
+        box.max_corner[a] = std::min(domMax[a] - 2.0 * d.dx, gMax[a] + padHi);
+    }
+    next.deck.nesting_enabled = true;
+    next.deck.nesting_z_interfaces.clear();
+    next.deck.nesting_boxes.push_back(box);
+    onModelEdited(next, QStringLiteral("Fit Refinement Box Around %1").arg(QString::fromStdString(g.name)), true);
+    simTree_->selectNodeByKey(QStringLiteral("nesting.box:%1").arg(model_.deck.nesting_boxes.size() - 1));
+    toast_->showMessage(QStringLiteral("Created 3D refinement box around '%1'.").arg(QString::fromStdString(g.name)));
+}
+
+void MainWindow::onMoveNestingBox(int index, int delta) {
+    const int dst = index + delta;
+    if (index < 0 || dst < 0 || index >= static_cast<int>(model_.deck.nesting_boxes.size()) ||
+        dst >= static_cast<int>(model_.deck.nesting_boxes.size())) return;
+    SimulationModel next = model_;
+    std::swap(next.deck.nesting_boxes[static_cast<std::size_t>(index)],
+              next.deck.nesting_boxes[static_cast<std::size_t>(dst)]);
+    onModelEdited(next, QStringLiteral("Reorder 3D Refinement Boxes"), true);
+    simTree_->selectNodeByKey(QStringLiteral("nesting.box:%1").arg(dst));
+}
+
+void MainWindow::onRemoveNestingBox(int index) {
+    if (index < 0 || index >= static_cast<int>(model_.deck.nesting_boxes.size())) return;
+    if (activeNestingBoxGizmoIndex_ == index) {
+        onNestingBoxGizmoToggled(index, false);
+    }
+    SimulationModel next = model_;
+    next.deck.nesting_boxes.erase(next.deck.nesting_boxes.begin() + index);
+    if (next.deck.nesting_boxes.empty() && next.deck.nesting_z_interfaces.empty()) {
+        next.deck.nesting_enabled = false;
+    }
+    onModelEdited(next, QStringLiteral("Delete 3D Refinement Box"), true);
+    simTree_->selectNodeByKey(QStringLiteral("continua.nesting"));
+}
+
+void MainWindow::onNestingBoxGizmoToggled(int index, bool enabled) {
+    activeNestingBoxGizmoIndex_ = (enabled && index >= 0 && index < static_cast<int>(model_.deck.nesting_boxes.size())) ? index : -1;
+    inspector_->setActiveNestingBoxGizmo(activeNestingBoxGizmoIndex_);
+    double bounds[6] = {0.0, 1.0, 0.0, 1.0, 0.0, 1.0};
+    if (activeNestingBoxGizmoIndex_ >= 0) {
+        const auto& b = model_.deck.nesting_boxes[static_cast<std::size_t>(activeNestingBoxGizmoIndex_)];
+        bounds[0] = std::min(b.min_corner[0], b.max_corner[0]);
+        bounds[1] = std::max(b.min_corner[0], b.max_corner[0]);
+        bounds[2] = std::min(b.min_corner[1], b.max_corner[1]);
+        bounds[3] = std::max(b.min_corner[1], b.max_corner[1]);
+        bounds[4] = std::min(b.min_corner[2], b.max_corner[2]);
+        bounds[5] = std::max(b.min_corner[2], b.max_corner[2]);
+    }
+    if (auto* sw = activeSceneWidget()) {
+        sw->setInteractiveNestingBox(activeNestingBoxGizmoIndex_, activeNestingBoxGizmoIndex_ >= 0 ? bounds : nullptr);
+    }
+}
+
 void MainWindow::onAddDerivedPart(const QString& kindName) {
     SimulationModel next = model_;
     const SimulationDiagnostics d = next.computeDiagnostics();
@@ -2578,6 +2755,14 @@ void MainWindow::onOpenSceneTab(const QString& sceneId) {
             p->boxMax = bMax;
             onModelEdited(next, QStringLiteral("Resize Box Threshold"), true);
         }
+    });
+    connect(sw, &VtkSceneWidget::nestingBoxEdited, this,
+            [this](int boxIndex, const std::array<double, 3>& bMin, const std::array<double, 3>& bMax) {
+        if (boxIndex < 0 || boxIndex >= static_cast<int>(model_.deck.nesting_boxes.size())) return;
+        SimulationModel next = model_;
+        next.deck.nesting_boxes[static_cast<std::size_t>(boxIndex)].min_corner = bMin;
+        next.deck.nesting_boxes[static_cast<std::size_t>(boxIndex)].max_corner = bMax;
+        onModelEdited(next, QStringLiteral("Resize 3D Refinement Box"), true);
     });
     connect(sw, &VtkSceneWidget::derivedPartLineEdited, this,
             [this](const QString& partId, const std::array<double, 3>& s, const std::array<double, 3>& e) {
@@ -3331,7 +3516,9 @@ int MainWindow::runSelfTest(const QString& screenshotDumpPath) {
         CaseTemplateKind::CylinderWakeNestedIbmParticles,
         CaseTemplateKind::TurbulentChannelWallModel,
         CaseTemplateKind::RayleighBenardThermal,
-        CaseTemplateKind::BluffBodyAerodynamics
+        CaseTemplateKind::BluffBodyAerodynamics,
+        CaseTemplateKind::RotatingRotorHover,
+        CaseTemplateKind::BoxNestedExternalAero
     };
     for (CaseTemplateKind k : templates) {
         model_ = SimulationModel::createTemplate(k);
@@ -3617,6 +3804,9 @@ bool MainWindow::exportProjectPreviewImages(const QString& outputDir) {
 void MainWindow::feedTelemetrySample(const LiveTelemetry& t) {
     hasLatestTelemetry_ = true;
     latestTelemetry_ = t;
+    for (auto* sw : openSceneWidgets_) {
+        if (sw) sw->setCurrentSimulationStep(t.step);
+    }
     leftRunStatus_->updateTelemetry(t);
     inspector_->setLiveTelemetry(t);
     if (inspector_->currentNodeKey() == QStringLiteral("monitors.root") &&
@@ -3975,6 +4165,13 @@ void MainWindow::onTreeNodeRenamed(const QString& nodeKey, const QString& newNam
         if (idx >= 0 && idx < static_cast<int>(next.deck.geometries.size())) {
             next.deck.geometries[static_cast<std::size_t>(idx)].name = trimmed.toStdString();
             changed = true;
+        }
+    } else if (nodeKey.startsWith(QStringLiteral("nesting.box:"))) {
+        const int idx = nodeKey.mid(12).toInt();
+        if (idx >= 0 && idx < static_cast<int>(next.deck.nesting_boxes.size())) {
+            next.deck.nesting_boxes[static_cast<std::size_t>(idx)].name = trimmed.toStdString();
+            changed = true;
+            rebuildScenes = true;
         }
     } else if (nodeKey.startsWith(QStringLiteral("probes.item:"))) {
         const int idx = nodeKey.mid(12).toInt();
