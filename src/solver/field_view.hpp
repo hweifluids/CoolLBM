@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 #include <vector>
 
@@ -111,12 +112,10 @@ public:
 		hosts_.assign(parts_.size(), nullptr);
 		if constexpr(Copy!=HostCopy::on_demand) cache_hosts();
 		if(distributed_) {
-			// Until the first download the other ranks' cells read as the
-			// initial value of the field.
-			replica_.resize((std::size_t)(cells_*components_));
+			// Lazy allocation: non-root ranks that only download_to_root() never
+			// allocate the global replica buffer unless remote cells are indexed.
 			for(unsigned c=0u; c<components_; ++c) {
-				const T initial = Copy==HostCopy::on_demand ? T() : hosts_[0][(index_t)c*local_cells_];
-				std::fill(replica_.begin()+(std::ptrdiff_t)(c*cells_), replica_.begin()+(std::ptrdiff_t)((c+1u)*cells_), initial);
+				initial_vals_.push_back(Copy==HostCopy::on_demand ? T() : hosts_[0][(index_t)c*local_cells_]);
 			}
 		}
 	}
@@ -147,15 +146,43 @@ public:
 		for(gpu::MirroredBuffer<T>* part : parts_) part->synchronize();
 		if constexpr(std::is_same_v<T, uchar>) {
 			if(strip_runtime_flag_hints_) {
-				const uchar keep_mask = (uchar)~CELL_RT_HINT_MASK;
+				const uchar solid_keep_mask = (uchar)~CELL_RT_HINT_MASK;
+				const uchar fluid_keep_mask = (uchar)~CELL_RT_FLUID_HINTS;
 				for(gpu::MirroredBuffer<T>* part : parts_) {
 					uchar* const data = part->data();
 					const ulong count = part->count();
-					parallel_for(count, [&](const ulong i) { data[i] = (uchar)(data[i] & keep_mask); });
+					parallel_for(count, [&](const ulong i) {
+						const uchar f = data[i];
+						// Preserve CELL_AUX_X (0x40) on BOTH CELL_SOLID and CELL_EQUILIBRIUM (Pressure BCs).
+						data[i] = (uchar)(f & ((f & CELL_BOUNDARY_MASK) ? solid_keep_mask : fluid_keep_mask));
+					});
 				}
 			}
 		}
 		if(distributed_) gather();
+	}
+	// Copy every subdomain to its host mirror and gather only to MPI rank 0
+	// (avoids MPI_Allgather traffic and non-root full-field allocation for I/O).
+	void download_to_root() {
+		if constexpr(Copy==HostCopy::on_demand) ensure_hosts();
+		if(needs_macro_refresh_) detail::before_host_read(*solver_);
+		for(gpu::MirroredBuffer<T>* part : parts_) part->download_async();
+		for(gpu::MirroredBuffer<T>* part : parts_) part->synchronize();
+		if constexpr(std::is_same_v<T, uchar>) {
+			if(strip_runtime_flag_hints_) {
+				const uchar solid_keep_mask = (uchar)~CELL_RT_HINT_MASK;
+				const uchar fluid_keep_mask = (uchar)~CELL_RT_FLUID_HINTS;
+				for(gpu::MirroredBuffer<T>* part : parts_) {
+					uchar* const data = part->data();
+					const ulong count = part->count();
+					parallel_for(count, [&](const ulong i) {
+						const uchar f = data[i];
+						data[i] = (uchar)(f & ((f & CELL_BOUNDARY_MASK) ? solid_keep_mask : fluid_keep_mask));
+					});
+				}
+			}
+		}
+		if(distributed_) gather_to_root();
 	}
 	// Copy every host mirror to its subdomain and wait.
 	void upload() {
@@ -182,6 +209,7 @@ public:
 		const unsigned sx_count = grid_.split(0u), sy_count = grid_.split(1u);
 		const unsigned ix = inner_[0], iy = inner_[1], iz = inner_[2];
 		const unsigned hx = halo_[0], hy = halo_[1], hz = halo_[2];
+		if(distributed_) ensure_replica();
 		parallel_for((ulong)nz_count, [&](const ulong dz) {
 			const unsigned gz = z_begin+(unsigned)dz;
 			const unsigned sz = gz/iz;
@@ -240,7 +268,7 @@ public:
 		if(report) detail::report_saved(filename);
 	}
 	void write_device_to_vtk(const string& path="", const bool si_units=true, const bool report=true, const uint nz_write=0u) {
-		download();
+		download_to_root();
 		write_host_to_vtk(path, si_units, report, nz_write);
 	}
 
@@ -257,6 +285,7 @@ private:
 			(index_t)(gz-sz*inner_[2]+halo_[2])*extent_y_)*extent_x_;
 		if(distributed_) {
 			if(id==owned_) return hosts_[0][local+(index_t)c*local_cells_];
+			ensure_replica();
 			return replica_[(std::size_t)(g+(index_t)c*cells_)];
 		}
 		return hosts_[id][local+(index_t)c*local_cells_];
@@ -270,10 +299,70 @@ private:
 		for(gpu::MirroredBuffer<T>* part : parts_) part->attach_host();
 		cache_hosts();
 	}
+	void ensure_replica() const {
+		if(!distributed_) return;
+		std::call_once(replica_once_, [&]() {
+			replica_.resize((std::size_t)(cells_*components_));
+			for(unsigned c=0u; c<components_; ++c) {
+				const T initial = c<initial_vals_.size() ? initial_vals_[c] : T();
+				std::fill(replica_.begin()+(std::ptrdiff_t)(c*cells_), replica_.begin()+(std::ptrdiff_t)((c+1u)*cells_), initial);
+			}
+		});
+	}
+
+	// MPI: every rank contributes its interior cells; only root rebuilds replica_.
+	void gather_to_root() {
+		const unsigned ix = inner_[0], iy = inner_[1], iz = inner_[2];
+		const unsigned hx = halo_[0], hy = halo_[1], hz = halo_[2];
+		const index_t block = (index_t)ix*iy*iz;
+		const index_t inner_plane = (index_t)ix*iy;
+		const unsigned gnx = grid_.size(0u), gny = grid_.size(1u);
+		const index_t gplane = (index_t)gnx*gny;
+		std::vector<T> local((std::size_t)(block*components_));
+		parallel_for((ulong)iz, [&](const ulong z_idx) {
+			const unsigned z = (unsigned)z_idx;
+			for(unsigned c=0u; c<components_; ++c) {
+				const T* const src_base = hosts_[0]+(index_t)c*local_cells_+
+					((index_t)(z+hz)*extent_y_+(index_t)hy)*extent_x_+(index_t)hx;
+				T* const dst_base = local.data()+(std::size_t)((index_t)c*block+(index_t)z*inner_plane);
+				for(unsigned y=0u; y<iy; ++y)
+					std::memcpy(dst_base+(index_t)y*ix, src_base+(index_t)y*extent_x_, (std::size_t)ix*sizeof(T));
+			}
+		});
+		const bool root = coollbm::mpi_is_root();
+		std::vector<T> all;
+		if(root) all.resize((std::size_t)(block*components_*grid_.count()));
+		coollbm::mpi_gather_equal_bytes(local.data(), (std::uint64_t)(local.size()*sizeof(T)),
+			root ? all.data() : nullptr);
+		if(!root) return;
+		ensure_replica();
+		const unsigned sx_count = grid_.split(0u), sy_count = grid_.split(1u);
+		const unsigned gnz = grid_.size(2u);
+		parallel_for((ulong)gnz, [&](const ulong gz_idx) {
+			const unsigned gz = (unsigned)gz_idx;
+			const unsigned sz = gz/iz;
+			const unsigned lz = gz-sz*iz;
+			for(unsigned sy=0u; sy<sy_count; ++sy) {
+				const unsigned y0 = sy*iy;
+				for(unsigned sx=0u; sx<sx_count; ++sx) {
+					const unsigned x0 = sx*ix;
+					const unsigned id = sx+(sy+sz*sy_count)*sx_count;
+					const T* const source = all.data()+(std::size_t)((index_t)id*block*components_);
+					for(unsigned c=0u; c<components_; ++c) {
+						const T* const src_plane = source+(std::size_t)((index_t)c*block+(index_t)lz*inner_plane);
+						T* const dst_plane = replica_.data()+(std::size_t)((index_t)c*cells_+(index_t)gz*gplane);
+						for(unsigned y=0u; y<iy; ++y)
+							std::memcpy(dst_plane+(index_t)(y0+y)*gnx+x0, src_plane+(index_t)y*ix, (std::size_t)ix*sizeof(T));
+					}
+				}
+			}
+		});
+	}
 
 	// MPI: every rank contributes its interior cells; all ranks rebuild the
 	// replicated global field from the gathered blocks.
 	void gather() {
+		ensure_replica();
 		const unsigned ix = inner_[0], iy = inner_[1], iz = inner_[2];
 		const unsigned hx = halo_[0], hy = halo_[1], hz = halo_[2];
 		const index_t block = (index_t)ix*iy*iz;
@@ -331,7 +420,9 @@ private:
 	unsigned inner_[3] = {1u, 1u, 1u};
 	unsigned halo_[3] = {0u, 0u, 0u};
 	index_t extent_x_ = 1u, extent_y_ = 1u, local_cells_ = 1u;
-	std::vector<T> replica_; // MPI: the whole field, refreshed by download()
+	std::vector<T> initial_vals_;
+	mutable std::once_flag replica_once_;
+	mutable std::vector<T> replica_; // MPI: the whole field, lazily allocated on demand (thread-safe)
 };
 
 } // namespace coollbm::solver

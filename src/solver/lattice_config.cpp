@@ -88,6 +88,13 @@ Subgrid_Configuration subgrid_configuration;
 Wall_Model_Configuration wall_model_configuration;
 float wall_model_level_ratio = 1.0f;
 bool wall_model_level_has_ground = true;
+bool moving_solid_voxels_enabled = false;
+#ifdef FREE_SLIP_BOUNDARIES
+bool free_slip_boundaries_enabled = true;
+#else
+bool free_slip_boundaries_enabled = false;
+#endif
+bool curved_walls_enabled = false;
 std::atomic_uint live_solvers{0u};
 
 bool selections_locked() {
@@ -96,14 +103,29 @@ bool selections_locked() {
 
 } // namespace
 
+const char* get_subgrid_model_name(const Subgrid_Model model) {
+	switch(model) {
+	case Subgrid_Model::WALE: return "WALE";
+	case Subgrid_Model::Vreman: return "Vreman";
+	default: return "Smagorinsky";
+	}
+}
+
 bool set_subgrid_configuration(
 	const Subgrid_Configuration& configuration) {
+	if(configuration.model!=Subgrid_Model::Smagorinsky &&
+	   configuration.model!=Subgrid_Model::WALE &&
+	   configuration.model!=Subgrid_Model::Vreman) return false;
 	const bool valid_fixed =
 		configuration.fixed_eddy_viscosity==-1.0f ||
 		(std::isfinite(configuration.fixed_eddy_viscosity) &&
 		 configuration.fixed_eddy_viscosity>=0.0f);
 	if(!std::isfinite(configuration.smagorinsky_constant) ||
 	   configuration.smagorinsky_constant<0.0f ||
+	   !std::isfinite(configuration.wale_constant) ||
+	   configuration.wale_constant<0.0f ||
+	   !std::isfinite(configuration.vreman_constant) ||
+	   configuration.vreman_constant<0.0f ||
 	   !std::isfinite(configuration.turbulent_prandtl) ||
 	   configuration.turbulent_prandtl<=0.0f || !valid_fixed) return false;
 	const float prefactor = 18.0f*std::sqrt(2.0f)*
@@ -116,8 +138,13 @@ bool set_subgrid_configuration(
 	    !std::isfinite(3.0f*configuration.fixed_eddy_viscosity))) return false;
 	const bool changes =
 		configuration.enabled!=subgrid_configuration.enabled ||
+		configuration.model!=subgrid_configuration.model ||
 		configuration.smagorinsky_constant!=
 			subgrid_configuration.smagorinsky_constant ||
+		configuration.wale_constant!=
+			subgrid_configuration.wale_constant ||
+		configuration.vreman_constant!=
+			subgrid_configuration.vreman_constant ||
 		configuration.scalar_coupling!=
 			subgrid_configuration.scalar_coupling ||
 		configuration.turbulent_prandtl!=
@@ -204,6 +231,7 @@ Wall_Model_Lattice resolve_wall_model_lattice(
 	lattice.re_laminar = (float)(y*y);
 	const Subgrid_Configuration subgrid = get_subgrid_configuration();
 	lattice.sgs = configuration.sgs_layers>0u && subgrid.enabled &&
+		subgrid.model==Subgrid_Model::Smagorinsky &&
 		subgrid.fixed_eddy_viscosity<0.0f;
 	lattice.sgs_layers = lattice.sgs ? (float)configuration.sgs_layers : 0.0f;
 	if(!(std::isfinite(lattice.cd_h) && std::isfinite(lattice.cd_v) &&
@@ -388,6 +416,54 @@ TRT_Relaxation_Diagnostic get_trt_relaxation_diagnostic(
 	return diagnostic;
 }
 
+bool set_moving_solid_voxels_enabled(const bool enabled) {
+	if(selections_locked() && enabled!=moving_solid_voxels_enabled) return false;
+	moving_solid_voxels_enabled = enabled;
+	return true;
+}
+bool get_moving_solid_voxels_enabled() {
+	return moving_solid_voxels_enabled;
+}
+Moving_Solid_Voxels_Scope::Moving_Solid_Voxels_Scope(const bool enabled) {
+	previous_enabled = moving_solid_voxels_enabled;
+	moving_solid_voxels_enabled = enabled;
+}
+Moving_Solid_Voxels_Scope::~Moving_Solid_Voxels_Scope() {
+	moving_solid_voxels_enabled = previous_enabled;
+}
+
+bool set_free_slip_boundaries_enabled(const bool enabled) {
+	if(selections_locked() && enabled!=free_slip_boundaries_enabled) return false;
+	free_slip_boundaries_enabled = enabled;
+	return true;
+}
+bool get_free_slip_boundaries_enabled() {
+	return free_slip_boundaries_enabled;
+}
+Free_Slip_Boundaries_Scope::Free_Slip_Boundaries_Scope(const bool enabled) {
+	previous_enabled = free_slip_boundaries_enabled;
+	free_slip_boundaries_enabled = enabled;
+}
+Free_Slip_Boundaries_Scope::~Free_Slip_Boundaries_Scope() {
+	free_slip_boundaries_enabled = previous_enabled;
+}
+
+bool set_curved_walls_enabled(const bool enabled) {
+	if(selections_locked() && enabled!=curved_walls_enabled) return false;
+	curved_walls_enabled = enabled;
+	return true;
+}
+bool get_curved_walls_enabled() {
+	return curved_walls_enabled;
+}
+Curved_Walls_Scope::Curved_Walls_Scope(const bool enabled) {
+	previous_enabled = curved_walls_enabled;
+	curved_walls_enabled = enabled;
+}
+Curved_Walls_Scope::~Curved_Walls_Scope() {
+	curved_walls_enabled = previous_enabled;
+}
+
 namespace coollbm::solver {
 
 FeatureSet FeatureSet::current() {
@@ -415,6 +491,9 @@ FeatureSet FeatureSet::current() {
 		f.wall_model.sgs_layers = 0.0f;
 	}
 	f.wall_model.ibm_retraction_lu = f.surface_ibm.retraction_lu;
+	f.moving_solid_voxels = get_moving_solid_voxels_enabled();
+	f.free_slip_boundaries = get_free_slip_boundaries_enabled();
+	f.curved_walls = get_curved_walls_enabled();
 	return f;
 }
 

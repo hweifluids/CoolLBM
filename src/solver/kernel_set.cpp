@@ -133,6 +133,8 @@ void add_physics(DeviceConfigBuilder& d, const FeatureSet& f, const Transport& t
 	d.flag("VOLUME_FORCE");
 #ifdef FREE_SLIP_BOUNDARIES
 	d.flag("FREE_SLIP_BOUNDARIES"); // validation builds: mirrored outer walls
+#else
+	if(f.free_slip_boundaries) d.flag("FREE_SLIP_BOUNDARIES");
 #endif
 	d.flag("EQUILIBRIUM_BOUNDARIES");
 	d.flag("FORCE_FIELD");
@@ -147,8 +149,13 @@ void add_physics(DeviceConfigBuilder& d, const FeatureSet& f, const Transport& t
 	const Subgrid_Configuration& sgs = f.subgrid;
 	if(sgs.enabled) {
 		d.flag("SUBGRID").f32("sgs_prefactor", 18.0f*sqrt(2.0f)*sq(sgs.smagorinsky_constant));
-		if(sgs.fixed_eddy_viscosity>=0.0f)
+		if(sgs.fixed_eddy_viscosity>=0.0f) {
 			d.flag("SUBGRID_FIXED_EDDY_VISCOSITY").f32("sgs_fixed_nu_t", sgs.fixed_eddy_viscosity);
+		} else if(sgs.model==Subgrid_Model::WALE) {
+			d.flag("SUBGRID_VEL_GRAD").flag("SUBGRID_WALE").f32("sgs_wale_c2", sq(sgs.wale_constant));
+		} else if(sgs.model==Subgrid_Model::Vreman) {
+			d.flag("SUBGRID_VEL_GRAD").flag("SUBGRID_VREMAN").f32("sgs_vreman_c", sgs.vreman_constant);
+		}
 		if(sgs.scalar_coupling && f.temperature_enabled)
 			d.flag("SUBGRID_SCALAR").f32("sgs_scalar_tau_factor", 1.0f/(3.0f*sgs.turbulent_prandtl*f.temperature_cs2));
 	}
@@ -169,9 +176,17 @@ void add_physics(DeviceConfigBuilder& d, const FeatureSet& f, const Transport& t
 
 	if(f.surface_ibm.enabled) {
 		d.flag("SURFACE_IBM");
+		if(f.surface_ibm.delta_kernel==coollbm::surface_ibm::DeltaKernel::Linear2Point)
+			d.flag("SURFACE_IBM_LINEAR2");
 		if(f.surface_ibm.support_z_min>=0)
 			d.flag("SURFACE_IBM_BOUNDED_Z").i32("ibm_z_min", f.surface_ibm.support_z_min)
 				.i32("ibm_z_max", f.surface_ibm.support_z_max);
+	}
+	if(f.moving_solid_voxels) {
+		d.flag("MOVING_SOLID_VOXELS");
+	}
+	if(f.curved_walls) {
+		d.flag("CURVED_WALLS");
 	}
 
 	// Rotation, inflow nudging and top sponge come from the case setup.
@@ -243,7 +258,8 @@ string kernel_source(const Placement& placement, const Decomposition& grid,
 KernelSet::KernelSet(const gpu::Device& device, FieldSet& fields, const FeatureSet& features,
 	const BodyForces& forces, const int outlet_face, const ulong t)
 	: cells_(fields.cells()), temperature_(features.temperature_enabled), subgrid_(features.subgrid.enabled),
-	  surface_ibm_(features.surface_ibm.enabled) {
+	  subgrid_vel_grad_(features.subgrid.uses_velocity_gradient()),
+	  surface_ibm_(features.surface_ibm.enabled), moving_solid_voxels_(features.moving_solid_voxels) {
 	const Wall_Model_Lattice& wm = features.wall_model;
 	has_damping_tables_ = buffer_nudging_active || top_sponge_active;
 	if(has_damping_tables_) {
@@ -281,6 +297,9 @@ KernelSet::KernelSet(const gpu::Device& device, FieldSet& fields, const FeatureS
 	update_fields_.push((uint)1u);
 	if(temperature_) update_fields_.push(fields.thermal_ddf, fields.temperature);
 
+	pressure_bc_ = gpu::Launch(device, "update_pressure_boundaries");
+	pressure_bc_.push(fields.ddf, fields.velocity, fields.flags, t, (uint)0u, (uint)0u);
+
 	if(temperature_) {
 		outlet_ = gpu::Launch(device, "update_temperature_outlet");
 		outlet_.push(fields.thermal_ddf, fields.temperature, fields.flags, t, outlet_face);
@@ -288,7 +307,7 @@ KernelSet::KernelSet(const gpu::Device& device, FieldSet& fields, const FeatureS
 		free_slip_.push(fields.density, fields.velocity, fields.temperature, fields.flags, (uint)0u, (uint)0u);
 	}
 
-	has_flag_hints_ = wm.enabled || surface_ibm_ || (subgrid_ && wm.sgs);
+	has_flag_hints_ = wm.enabled || surface_ibm_ || (subgrid_ && wm.sgs) || moving_solid_voxels_;
 	if(has_flag_hints_) {
 		bake_flag_hints_ = gpu::Launch(device, "coollbm_bake_flag_hints", cells_);
 		bake_flag_hints_.push(fields.flags);
@@ -316,6 +335,19 @@ KernelSet::KernelSet(const gpu::Device& device, FieldSet& fields, const FeatureS
 	}
 	// update_fields needs the mask for the free-slip faces of wall-modelled bodies.
 	if(wm.ibm && surface_ibm_) update_fields_.push(fields.ibm_mask);
+	if(moving_solid_voxels_) {
+		stream_rot_bodies_slot_ = stream_collide_.slot_count();
+		stream_collide_.push(static_cast<const void*>(nullptr), (uint)0u, fields.mem_reaction);
+		update_rot_bodies_slot_ = update_fields_.slot_count();
+		update_fields_.push(static_cast<const void*>(nullptr), (uint)0u);
+	}
+	if(subgrid_vel_grad_) {
+		initialize_.push(fields.sgs_vel_a, fields.sgs_vel_b);
+		stream_collide_.push(fields.sgs_vel_a, fields.sgs_vel_b);
+		update_fields_.push(fields.sgs_vel_a, fields.sgs_vel_b);
+		sync_sgs_vel_ = gpu::Launch(device, "coollbm_sync_sgs_velocity", cells_);
+		sync_sgs_vel_.push(fields.velocity, fields.flags, fields.sgs_vel_a, fields.sgs_vel_b);
+	}
 }
 
 void KernelSet::init_damping_tables() {
@@ -324,6 +356,10 @@ void KernelSet::init_damping_tables() {
 
 void KernelSet::bake_flag_hints() {
 	if(has_flag_hints_) bake_flag_hints_.submit();
+}
+
+void KernelSet::sync_sgs_velocity() {
+	if(subgrid_vel_grad_) sync_sgs_vel_.submit();
 }
 
 void KernelSet::initialize(const BodyForces& forces, const uint read_force_field) {
@@ -361,10 +397,35 @@ void KernelSet::update_ibm_support(const ulong t, const BodyForces& forces, cons
 	update_fields_.over(count).bind(support_slot_, cells, count, (uint)1u).submit();
 }
 
+void KernelSet::update_ibm_support_dynamic(const ulong t, const BodyForces& forces, const uint read_force_field,
+	gpu::Buffer<ulong>& cells, const ulong capacity) {
+	prepare_macros(t, forces, read_force_field, 1u, 0u);
+	update_fields_.over(capacity).bind(support_slot_, cells, capacity, (uint)2u).submit();
+}
+
 void KernelSet::sample_subgrid(const ulong t, const BodyForces& forces, const uint read_force_field) {
 	prepare_macros(t, forces, read_force_field, 0u, 1u);
 	if(surface_ibm_) update_fields_.over(cells_).bind(support_slot_+1u, (ulong)0ull, (uint)0u);
 	update_fields_.submit();
+}
+
+void KernelSet::pressure_boundaries(const ulong t, const uint face_mask, const Placement& p, const Decomposition& grid) {
+	if(face_mask==0u) return;
+	const uint nx = p.extent[0], ny = p.extent[1], nz = p.extent[2];
+	const auto inside = [](const int c, const uint n) { return c>=0 && c<(int)n; };
+	const bool owns_face[6] = {
+		inside(-p.origin[0], nx),
+		inside((int)grid.size(0u)-1-p.origin[0], nx),
+		inside(-p.origin[1], ny),
+		inside((int)grid.size(1u)-1-p.origin[1], ny),
+		inside(-p.origin[2], nz),
+		inside((int)grid.size(2u)-1-p.origin[2], nz)
+	};
+	const ulong face_areas[3] = { (ulong)ny*(ulong)nz, (ulong)nz*(ulong)nx, (ulong)nx*(ulong)ny };
+	for(uint face=0u; face<6u; ++face) {
+		if(((face_mask>>face)&1u)==0u || !owns_face[face]) continue;
+		pressure_bc_.over(face_areas[face>>1u]).bind(3u, t, face_mask, face).submit();
+	}
 }
 
 void KernelSet::temperature_outlet(const ulong t, const int face, const ulong face_cells) {

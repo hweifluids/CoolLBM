@@ -1,6 +1,7 @@
 #pragma once
 
 #include "particle_advection_config.hpp"
+#include "solver/curved_wall.hpp"
 #include "solver/lattice_config.hpp"
 #include "surface_ibm_config.hpp"
 #include "vk_inlet_settings.hpp"
@@ -103,9 +104,24 @@ struct GeometrySpec {
     // Common
     std::array<double, 3> velocity = {0.0, 0.0, 0.0};
     std::array<double, 3> angular_velocity = {0.0, 0.0, 0.0};
+    bool has_rotation_center = false;
+    std::array<double, 3> rotation_center = {0.0, 0.0, 0.0};
+    bool has_rotation_axis = false;
+    std::array<double, 3> rotation_axis = {0.0, 0.0, 1.0};
+    double rpm = 0.0;
+    double initial_angle_deg = 0.0;
+    double ramp_duration = 0.0;
+    std::uint64_t ramp_steps = 0u;
     bool surface_ibm = false;
+    std::optional<bool> curved_wall; // optional per-geometry curved-wall override
+    bool moving_voxels = true;       // rotating geometry: true=moving voxel SDF, false=static voxel + tangential rotating wall velocity
     GeometryFlag flag = GeometryFlag::Solid;
     std::optional<double> temperature;
+
+    bool is_rotating() const noexcept {
+        return (rpm != 0.0) ||
+               (angular_velocity[0] != 0.0 || angular_velocity[1] != 0.0 || angular_velocity[2] != 0.0);
+    }
 };
 
 struct ProbeSpec {
@@ -116,6 +132,12 @@ struct ProbeSpec {
     std::array<double, 3> end = {0.0, 0.0, 0.0};
     std::uint32_t count = 1u;
     std::uint64_t interval = 1u;
+};
+
+struct BoxRefinementSpec {
+    std::string name;
+    std::array<double, 3> min_corner = {0.0, 0.0, 0.0};
+    std::array<double, 3> max_corner = {0.0, 0.0, 0.0};
 };
 
 struct CoolLBMDeck {
@@ -175,6 +197,9 @@ struct CoolLBMDeck {
     // [physics.surface_ibm]
     coollbm::surface_ibm::Config surface_ibm;
 
+    // [physics.curved_wall]
+    coollbm::solver::Curved_Wall_Configuration curved_wall;
+
     // [initial]
     std::array<double, 3> initial_velocity = {0.0, 0.0, 0.0};
     std::optional<double> initial_density;
@@ -193,6 +218,7 @@ struct CoolLBMDeck {
     // [nesting]
     bool nesting_enabled = false;
     std::vector<double> nesting_z_interfaces;
+    std::vector<BoxRefinementSpec> nesting_boxes;
 
     // [particles]
     coollbm::particle_advection::Config particles;

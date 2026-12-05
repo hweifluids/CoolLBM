@@ -12,6 +12,8 @@ public:
 	virtual void prepare_step() = 0;
 	// Flush any deferred asynchronous step readbacks/validations.
 	virtual void flush_async() {}
+	// Synchronize dynamic geometry and active masks after checkpoint restore.
+	virtual void on_checkpoint_restore(const unsigned long long /*restored_step*/) {}
 };
 
 } // namespace coollbm::solver

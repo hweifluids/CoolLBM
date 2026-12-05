@@ -34,6 +34,8 @@ public:
 	gpu::MirroredBuffer<float> temperature;
 	gpu::Buffer<float> ibm_force;
 	gpu::Buffer<uchar> ibm_mask;
+	gpu::Buffer<ushort> sgs_vel_a;
+	gpu::Buffer<ushort> sgs_vel_b;
 
 	// Subgrid diagnostics: sums of nu_t and rho*nu_t, their maxima and the
 	// sampled cell count, reduced on the device (pinned, read asynchronously).
@@ -43,6 +45,9 @@ public:
 	// Near-wall SGS layer: per column the global z of the first fluid row above
 	// the solid base, 0xFFFF where the column has no wall at z=0.
 	gpu::MirroredBuffer<ushort> wall_columns;
+	// Momentum-exchange reaction force & torque [Fx, Fy, Fz, Tx, Ty, Tz] for
+	// moving/rotating solid voxels (allocated only when moving_solid_voxels is on).
+	gpu::MirroredBuffer<float> mem_reaction;
 
 private:
 	void allocate(const gpu::Device& device, const CellField& field);

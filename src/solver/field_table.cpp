@@ -32,6 +32,12 @@ std::vector<CellField> cell_fields(const LatticeStorage& s) {
 		table.push_back({FieldId::ibm_force, "surface_ibm_force", 4u, 3u, HostCopy::none, 0u});
 		table.push_back({FieldId::ibm_mask, "surface_ibm_mask", 1u, 1u, HostCopy::none, 1u});
 	}
+	if(s.velocity_gradient_sgs) {
+		// Ping-pong packed ushort4 FP16C velocity buffers (ux, uy, uz, valid):
+		// single 64-bit LDG per neighbor, read 8 B/cell + write 8 B/cell per step.
+		table.push_back({FieldId::sgs_vel_a, "sgs_vel_a", 2u, 4u, HostCopy::none, 8u});
+		table.push_back({FieldId::sgs_vel_b, "sgs_vel_b", 2u, 4u, HostCopy::none, 8u});
+	}
 	return table;
 }
 
@@ -47,8 +53,9 @@ CellCost cell_cost(const LatticeStorage& storage) {
 
 unsigned halo_cell_bytes(const LatticeStorage& s) {
 	constexpr unsigned macro_bytes = 17u; // rho, u and flags of one face cell
-	const unsigned momentum = s.face_ddfs*s.ddf_bytes;
-	const unsigned coupled = s.temperature ? (s.face_ddfs+s.temperature_face_ddfs)*s.ddf_bytes : 0u;
+	const unsigned sgs_bytes = s.velocity_gradient_sgs ? 8u : 0u;
+	const unsigned momentum = s.face_ddfs*s.ddf_bytes + sgs_bytes;
+	const unsigned coupled = s.temperature ? (s.face_ddfs+s.temperature_face_ddfs)*s.ddf_bytes + sgs_bytes : 0u;
 	return std::max({momentum, macro_bytes, coupled});
 }
 

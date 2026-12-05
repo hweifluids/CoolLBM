@@ -8,6 +8,7 @@ namespace coollbm::surface_ibm {
 
 enum class DeltaKernel {
     Roma3Point,
+    Linear2Point,
 };
 
 enum class GeometryPolicy {

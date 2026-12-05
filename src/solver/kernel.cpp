@@ -8,6 +8,7 @@ string get_cuda_kernel_source() {
     source += '\n';
 #include "coollbm_lbm_kernels.inc"
 #include "coollbm_runtime_kernels.inc"
+#include "coollbm_curved_wall_kernels.inc"
     source += coollbm::particle_advection_cuda_source();
     source += coollbm::surface_ibm::surface_ibm_cuda_source();
     return source;

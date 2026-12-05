@@ -10,6 +10,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #ifdef COOLLBM_ENABLE_MPI
 #include <mpi.h>
@@ -873,6 +874,93 @@ void mpi_allreduce_sum_uint64(
 #else
 	(void)values;
 	(void)count;
+#endif
+}
+
+bool mpi_cuda_aware_enabled() {
+	if(!mpi_is_distributed()) return false;
+	const char* const explicit_val = std::getenv("COOLLBM_CUDA_AWARE_MPI");
+	if(explicit_val!=nullptr && *explicit_val!='\0') {
+		for(const char* on : {"1", "on", "ON", "true", "TRUE"})
+			if(std::strcmp(explicit_val, on)==0) return true;
+		return false;
+	}
+	const char* const mpich_gpu = std::getenv("MPICH_GPU_SUPPORT_ENABLED");
+	if(mpich_gpu!=nullptr && *mpich_gpu!='\0') {
+		for(const char* on : {"1", "on", "ON", "true", "TRUE"})
+			if(std::strcmp(mpich_gpu, on)==0) return true;
+	}
+	return false;
+}
+
+void mpi_exchange_sparse_bytes(
+	const MpiTransfer* sends,
+	const std::size_t send_count,
+	const MpiTransfer* recvs,
+	const std::size_t recv_count) {
+#ifdef COOLLBM_ENABLE_MPI
+	ensure_initialized();
+	Mpi_Runtime& state = runtime();
+	if(!mpi_is_initialized() || state.size<=1) return;
+	std::lock_guard<std::recursive_mutex> mpi_lock(state.simulation_call_mutex);
+	std::vector<MPI_Request> reqs;
+	reqs.reserve(send_count + recv_count);
+	for(std::size_t i=0u; i<recv_count; ++i) {
+		const MpiTransfer& r = recvs[i];
+		if(r.bytes==0ull) continue;
+		char* const dst = static_cast<char*>(r.buffer);
+		int chunk_idx = 0;
+		for(std::uint64_t off=0ull; off<r.bytes; off+=mpi_chunk_bytes, ++chunk_idx) {
+			const int chunk = (int)std::min(mpi_chunk_bytes, r.bytes-off);
+			MPI_Request req = MPI_REQUEST_NULL;
+			mpi_check(MPI_Irecv(
+				dst+off, chunk, MPI_BYTE, r.peer_rank, r.tag + chunk_idx,
+				state.simulation_communicator, &req), "MPI_Irecv(sparse)");
+			reqs.push_back(req);
+		}
+	}
+	for(std::size_t i=0u; i<send_count; ++i) {
+		const MpiTransfer& s = sends[i];
+		if(s.bytes==0ull) continue;
+		const char* const src = static_cast<const char*>(s.buffer);
+		int chunk_idx = 0;
+		for(std::uint64_t off=0ull; off<s.bytes; off+=mpi_chunk_bytes, ++chunk_idx) {
+			const int chunk = (int)std::min(mpi_chunk_bytes, s.bytes-off);
+			MPI_Request req = MPI_REQUEST_NULL;
+			mpi_check(MPI_Isend(
+				src+off, chunk, MPI_BYTE, s.peer_rank, s.tag + chunk_idx,
+				state.simulation_communicator, &req), "MPI_Isend(sparse)");
+			reqs.push_back(req);
+		}
+	}
+	if(!reqs.empty()) {
+		mpi_check(MPI_Waitall((int)reqs.size(), reqs.data(), MPI_STATUSES_IGNORE),
+			"MPI_Waitall(sparse)");
+	}
+#else
+	(void)sends; (void)send_count; (void)recvs; (void)recv_count;
+#endif
+}
+
+void mpi_alltoall_uint64(
+	const std::uint64_t* send_per_rank,
+	std::uint64_t* recv_per_rank) {
+#ifdef COOLLBM_ENABLE_MPI
+	ensure_initialized();
+	Mpi_Runtime& state = runtime();
+	if(state.size<=1) {
+		if(send_per_rank && recv_per_rank) recv_per_rank[0] = send_per_rank[0];
+		return;
+	}
+	std::lock_guard<std::recursive_mutex> mpi_lock(state.simulation_call_mutex);
+	mpi_check(
+		MPI_Alltoall(
+			send_per_rank, 1, MPI_UNSIGNED_LONG_LONG,
+			recv_per_rank, 1, MPI_UNSIGNED_LONG_LONG,
+			state.simulation_communicator),
+		"MPI_Alltoall(uint64)");
+#else
+	if(send_per_rank && recv_per_rank) recv_per_rank[0] = send_per_rank[0];
 #endif
 }
 

@@ -4,8 +4,11 @@ namespace coollbm::solver {
 
 const char* stage_name(const Stage stage) {
 	switch(stage) {
+	case Stage::pressure_boundaries: return "pressure_boundaries";
 	case Stage::thermal_outlet: return "thermal_outlet";
+	case Stage::rotating_voxels: return "rotating_voxels";
 	case Stage::immersed_forcing: return "immersed_forcing";
+	case Stage::curved_walls: return "curved_walls";
 	case Stage::stream_collide: return "stream_collide";
 	case Stage::population_halo: return "population_halo";
 	case Stage::device_barrier: return "device_barrier";
@@ -16,10 +19,15 @@ const char* stage_name(const Stage stage) {
 
 void StepPipeline::build(const PipelineConfig& config) {
 	stages_.clear();
-	// The outlet reconstructs T from the DDFs of the finished step, and the
-	// IBM forcing needs the base velocity before the collision applies it.
+	// Outer pressure boundaries and thermal outlet reconstruct interior moments
+	// from the finished step, moving solid voxels update flags & refill uncovered
+	// cells before IBM/collision, and IBM forcing needs the base velocity before
+	// collision applies it.
+	if(config.pressure_boundaries) stages_.push_back(Stage::pressure_boundaries);
 	stages_.push_back(Stage::thermal_outlet);
+	if(config.rotating_voxels) stages_.push_back(Stage::rotating_voxels);
 	if(config.immersed_forcing) stages_.push_back(Stage::immersed_forcing);
+	if(config.curved_walls) stages_.push_back(Stage::curved_walls);
 	stages_.push_back(Stage::stream_collide);
 	if(config.split) stages_.push_back(Stage::population_halo);
 	// Exchanges already order multi-GPU steps; a lone subdomain is fenced

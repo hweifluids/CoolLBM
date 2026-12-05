@@ -5,7 +5,7 @@ namespace {
 
 LatticeStorage make_storage(const uint velocity_set, const uint face_ddfs, const uint ddf_bytes,
 	const bool temperature_enabled, const uint temperature_set, const uint temperature_face_ddfs,
-	const bool surface_ibm) {
+	const bool surface_ibm, const bool velocity_gradient_sgs) {
 	LatticeStorage s;
 	s.velocity_set = velocity_set;
 	s.face_ddfs = face_ddfs;
@@ -22,6 +22,7 @@ LatticeStorage make_storage(const uint velocity_set, const uint face_ddfs, const
 	s.temperature_set = temperature_set;
 	s.temperature_face_ddfs = temperature_face_ddfs;
 	s.surface_ibm = surface_ibm;
+	s.velocity_gradient_sgs = velocity_gradient_sgs;
 	return s;
 }
 
@@ -29,13 +30,13 @@ LatticeStorage make_storage(const uint velocity_set, const uint face_ddfs, const
 
 LatticeStorage storage_of(const FeatureSet& f) {
 	return make_storage(f.velocity_set, f.face_ddfs, f.ddf_bytes, f.temperature_enabled, f.temperature_set,
-		f.temperature_face_ddfs, f.surface_ibm.enabled);
+		f.temperature_face_ddfs, f.surface_ibm.enabled, f.subgrid.uses_velocity_gradient());
 }
 
 LatticeStorage current_storage() {
 	return make_storage((uint)get_momentum_lattice(), get_momentum_lattice()==Momentum_Lattice::Q27 ? 9u : 5u,
 		get_ddf_bytes(), get_thermal_lattice_enabled(), get_temperature_set(), get_temperature_transfers(),
-		surface_ibm::get_config().enabled);
+		surface_ibm::get_config().enabled, get_subgrid_configuration().uses_velocity_gradient());
 }
 
 FieldSet::FieldSet(const gpu::Device& device, const FeatureSet& features, const index_t cells, const index_t columns)
@@ -57,6 +58,8 @@ FieldSet::FieldSet(const gpu::Device& device, const FeatureSet& features, const 
 	for(const CellField& field : table) if(is_ibm(field)) allocate(device, field);
 	if(features.wall_model.sgs)
 		wall_columns = gpu::MirroredBuffer<ushort>(device, columns, 1u, gpu::HostMemory::pageable, (ushort)0xFFFFu);
+	if(features.moving_solid_voxels)
+		mem_reaction = gpu::MirroredBuffer<float>(device, 6ull, 1u, gpu::HostMemory::pinned, 0.0f);
 }
 
 void FieldSet::allocate(const gpu::Device& device, const CellField& field) {
@@ -70,7 +73,9 @@ void FieldSet::allocate(const gpu::Device& device, const CellField& field) {
 	case FieldId::thermal_ddf: thermal_ddf = gpu::Buffer<ushort>(device, cells_, parts); break;
 	case FieldId::temperature: temperature = gpu::MirroredBuffer<float>(device, cells_, parts, gpu::HostMemory::pageable, 1.0f); break;
 	case FieldId::ibm_force: ibm_force = gpu::Buffer<float>(device, cells_, parts); break;
-	case FieldId::ibm_mask: ibm_mask = gpu::Buffer<uchar>(device, cells_, parts); break;
+	case FieldId::ibm_mask: ibm_mask = gpu::Buffer<uchar>(device, (cells_ + 3ull) & ~3ull, parts); break;
+	case FieldId::sgs_vel_a: sgs_vel_a = gpu::Buffer<ushort>(device, cells_, parts); break;
+	case FieldId::sgs_vel_b: sgs_vel_b = gpu::Buffer<ushort>(device, cells_, parts); break;
 	}
 }
 

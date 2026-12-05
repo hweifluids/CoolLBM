@@ -1,6 +1,7 @@
 #include "voxelizer.hpp"
 #include "field_set.hpp"
 #include "solver.hpp"
+#include "../coollbm_mpi.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -188,45 +189,48 @@ void voxelize_mesh(Solver& solver, const Mesh& mesh, const uchar flag, const flo
 	const bool moving = length(linear_velocity)!=0.0f || length(rotational_velocity)!=0.0f;
 	if(!solver.initialized()) {
 		// Subdomain::voxelize() already downloaded local flags when flag == CELL_SOLID.
-		if(flag!=CELL_SOLID || solver.distributed()) flags.download();
-		if(moving) solver.velocity().download();
+		// Download strictly per-subdomain host mirrors (no global MPI_Allgather).
+		if(flag!=CELL_SOLID) {
+			for(uint d=0u; d<solver.local_count(); ++d) solver.local(d).fields().flags.download();
+		}
+		if(moving) {
+			for(uint d=0u; d<solver.local_count(); ++d) solver.local(d).fields().velocity.download();
+		}
 	} else {
 		solver.publish_flags();
 	}
 	if(flag==CELL_SOLID) {
 		ulong solid = 0u;
-		if(solver.distributed()) {
-			const ulong total = flags.length();
-			std::atomic<ulong> sum{0u};
-			parallel_for(total, [&](const ulong n) {
-				if((flags[n]&CELL_SOLID)!=0u) sum.fetch_add(1u, std::memory_order_relaxed);
+		for(uint d=0u; d<solver.local_count(); ++d) {
+			const Subdomain& sub = solver.local(d);
+			const Placement& p = sub.placement();
+			const uchar* const lf = sub.fields().flags.data();
+			const ulong ex = (ulong)p.extent[0];
+			const ulong ey = (ulong)p.extent[1];
+			const ulong ez = (ulong)p.extent[2];
+			const ulong hx = (ulong)p.halo[0], hy = (ulong)p.halo[1], hz = (ulong)p.halo[2];
+			const ulong ix = ex - 2u * hx, iy = ey - 2u * hy, iz = ez - 2u * hz;
+			std::vector<ulong> plane_sum((std::size_t)iz, 0u);
+			parallel_for(iz, [&](const ulong z) {
+				ulong cnt = 0u;
+				const ulong z_off = (hz + z) * ey;
+				for(ulong y = 0u; y < iy; ++y) {
+					const ulong row = (z_off + hy + y) * ex + hx;
+					for(ulong x = 0u; x < ix; ++x) cnt += (lf[row + x] & CELL_SOLID) ? 1u : 0u;
+				}
+				plane_sum[(std::size_t)z] = cnt;
 			});
-			solid = sum.load();
-		} else {
-			for(uint d=0u; d<solver.local_count(); ++d) {
-				const Subdomain& sub = solver.local(d);
-				const Placement& p = sub.placement();
-				const uchar* const lf = sub.fields().flags.data();
-				const ulong ex = (ulong)p.extent[0];
-				const ulong ey = (ulong)p.extent[1];
-				const ulong ez = (ulong)p.extent[2];
-				const ulong hx = (ulong)p.halo[0], hy = (ulong)p.halo[1], hz = (ulong)p.halo[2];
-				const ulong ix = ex - 2u * hx, iy = ey - 2u * hy, iz = ez - 2u * hz;
-				std::vector<ulong> plane_sum((std::size_t)iz, 0u);
-				parallel_for(iz, [&](const ulong z) {
-					ulong cnt = 0u;
-					const ulong z_off = (hz + z) * ey;
-					for(ulong y = 0u; y < iy; ++y) {
-						const ulong row = (z_off + hy + y) * ex + hx;
-						for(ulong x = 0u; x < ix; ++x) cnt += (lf[row + x] & CELL_SOLID) ? 1u : 0u;
-					}
-					plane_sum[(std::size_t)z] = cnt;
-				});
-				for(const ulong c : plane_sum) solid += c;
-			}
+			for(const ulong c : plane_sum) solid += c;
 		}
-		log_info("Voxelized cells (whole domain global, no halos): solid = "+to_string(solid)+
-			", fluid = "+to_string(flags.length()-solid)+", total = "+to_string(flags.length())+".");
+		if(solver.distributed()) {
+			std::uint64_t gsolid = static_cast<std::uint64_t>(solid);
+			coollbm::mpi_allreduce_sum_uint64(&gsolid, 1u);
+			solid = static_cast<ulong>(gsolid);
+		}
+		if(coollbm::mpi_is_root()) {
+			log_info("Voxelized cells (whole domain global, no halos): solid = "+to_string(solid)+
+				", fluid = "+to_string(flags.length()-solid)+", total = "+to_string(flags.length())+".");
+		}
 	}
 }
 

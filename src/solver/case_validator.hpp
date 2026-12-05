@@ -10,9 +10,12 @@
 #include "lattice_config.hpp"
 #include "../gpu/gpu.hpp"
 
+#include <memory>
 #include <vector>
 
 namespace coollbm::solver {
+
+class Subdomain;
 
 // The coefficients a solver is constructed with.
 struct CaseCoefficients {
@@ -37,8 +40,9 @@ public:
 		const CaseCoefficients& coefficients);
 	// SurfaceIBM storage needs an attached marker set before initialization.
 	static void check_immersed_boundary(bool storage, bool attached);
-	// Cell types the host flags use.
+	// Cell types the host flags use (global view or strictly local subdomain interiors for MPI).
 	static void check_cell_types(FieldView<uchar>& flags, FieldView<float>& velocity);
+	static void check_local_cell_types(const std::vector<std::unique_ptr<Subdomain>>& locals, bool distributed);
 };
 
 } // namespace coollbm::solver

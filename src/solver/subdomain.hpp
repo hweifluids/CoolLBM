@@ -23,6 +23,7 @@ struct Physics {
 	Transport transport;
 	BodyForces forces;
 	int temperature_outlet_face = 0; // Temperature_Outlet_Face value; 0 = off
+	uint pressure_face_mask = 0u;    // 6-bit mask of zero-gradient outer pressure faces
 };
 
 // Running mean and second moment of rho, u (and T) on the device.
@@ -97,14 +98,17 @@ public:
 
 	// Work queued on the device's compute stream.
 	void bake_flag_hints();
+	void sync_sgs_velocity();
 	void initialize_fields();
 	void set_step_writes_macros(const bool write) { step_writes_macros_ = write; }
 	bool step_writes_macros() const { return step_writes_macros_; }
 	void stream_collide();
 	void refresh_macros(); // rho, u, T from the DDFs; skipped when already current
+	void pressure_boundaries();
 	void temperature_outlet();
 	void free_slip(uint face_mask);
 	void ibm_base_predictor(gpu::MirroredBuffer<ulong>& support, ulong count);
+	void ibm_base_predictor_dynamic(gpu::Buffer<ulong>& support_with_count, ulong capacity);
 	void start_subgrid_sample();
 	Subgrid_Statistics finish_subgrid_sample(); // waits for the device
 	void start_live_metrics_sample();

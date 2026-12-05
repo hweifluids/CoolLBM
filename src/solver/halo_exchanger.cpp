@@ -6,31 +6,29 @@
 namespace coollbm::solver {
 namespace {
 
-bool cuda_aware_mpi_requested() {
-	const char* const value = std::getenv("COOLLBM_CUDA_AWARE_MPI");
-	if(value==nullptr) return false;
-	for(const char* on : {"1", "on", "ON", "true", "TRUE"})
-		if(std::strcmp(value, on)==0) return true;
-	return false;
-}
-
 unsigned slot_of(const HaloField field) {
 	switch(field) {
 	case HaloField::macros: return 0u;
 	case HaloField::flags: return 1u;
 	case HaloField::velocity: return 2u;
 	case HaloField::temperature: return 3u;
+	case HaloField::sgs_velocity: return 5u;
 	default: return 4u;
 	}
 }
 
-const char* kernel_suffix(const HaloField field, const bool temperature_enabled) {
+const char* kernel_suffix(const HaloField field, const bool temperature_enabled, const bool sgs_velocity_enabled) {
 	switch(field) {
 	case HaloField::macros: return "rho_u_flags";
 	case HaloField::flags: return "flags";
 	case HaloField::velocity: return "u";
 	case HaloField::temperature: return "T";
-	default: return temperature_enabled ? "fi_gi" : "fi";
+	case HaloField::sgs_velocity: return "sgs_u";
+	default:
+		if(temperature_enabled && sgs_velocity_enabled) return "fi_gi_sgs";
+		if(temperature_enabled) return "fi_gi";
+		if(sgs_velocity_enabled) return "fi_sgs";
+		return "fi";
 	}
 }
 
@@ -42,12 +40,16 @@ uint halo_cell_bytes(const HaloField field, const FeatureSet& f) {
 	case HaloField::flags: return 1u;
 	case HaloField::velocity: return 12u; // three velocity components
 	case HaloField::temperature: return f.temperature_enabled ? 4u : 0u;
-	default: return (f.face_ddfs+(f.temperature_enabled ? f.temperature_face_ddfs : 0u))*f.ddf_bytes;
+	case HaloField::sgs_velocity: return f.subgrid.uses_velocity_gradient() ? 8u : 0u;
+	default: {
+		const uint ddf = (f.face_ddfs+(f.temperature_enabled ? f.temperature_face_ddfs : 0u))*f.ddf_bytes;
+		return f.subgrid.uses_velocity_gradient() ? (ddf + 8u) : ddf;
+	}
 	}
 }
 
 HaloPort::HaloPort(const gpu::Device& device, FieldSet& fields, const index_t face_capacity,
-	const uint cell_bytes, const ulong t, const bool temperature_enabled) {
+	const uint cell_bytes, const ulong t, const bool temperature_enabled, const bool sgs_velocity_enabled) {
 	// One set of face buffers serves all split axes. Their pinned host mirrors
 	// stage MPI exchanges and the copies between GPUs without peer access.
 	const auto face_buffer = [&]() {
@@ -65,7 +67,7 @@ HaloPort::HaloPort(const gpu::Device& device, FieldSet& fields, const index_t fa
 	// Slots 0 and 1 (axis, time step) are rebound on every exchange.
 	const auto connect = [&](const HaloField field, const auto&... cell_fields) {
 		const unsigned s = slot_of(field);
-		const string suffix = kernel_suffix(field, temperature_enabled);
+		const string suffix = kernel_suffix(field, temperature_enabled, sgs_velocity_enabled);
 		pack_[s] = gpu::Launch(device, "coollbm_halo_pack_"+suffix).block(128u);
 		pack_[s].push(0u, t, to_upper, to_lower, cell_fields...);
 		unpack_[s] = gpu::Launch(device, "coollbm_halo_unpack_"+suffix).block(128u);
@@ -76,9 +78,18 @@ HaloPort::HaloPort(const gpu::Device& device, FieldSet& fields, const index_t fa
 	connect(HaloField::velocity, fields.velocity);
 	if(temperature_enabled) {
 		connect(HaloField::temperature, fields.temperature);
-		connect(HaloField::populations, fields.ddf, fields.thermal_ddf);
+		if(sgs_velocity_enabled)
+			connect(HaloField::populations, fields.ddf, fields.thermal_ddf, fields.sgs_vel_a, fields.sgs_vel_b);
+		else
+			connect(HaloField::populations, fields.ddf, fields.thermal_ddf);
 	} else {
-		connect(HaloField::populations, fields.ddf);
+		if(sgs_velocity_enabled)
+			connect(HaloField::populations, fields.ddf, fields.sgs_vel_a, fields.sgs_vel_b);
+		else
+			connect(HaloField::populations, fields.ddf);
+	}
+	if(sgs_velocity_enabled) {
+		connect(HaloField::sgs_velocity, fields.sgs_vel_a, fields.sgs_vel_b);
 	}
 }
 
@@ -93,13 +104,14 @@ void HaloPort::unpack(const HaloField field, const uint axis, const ulong t, con
 HaloExchanger::HaloExchanger(const Decomposition& grid, std::vector<Subdomain*> locals, const bool distributed,
 	const unsigned owned, const FeatureSet& features)
 	: grid_(grid), locals_(std::move(locals)), distributed_(distributed), owned_(owned), features_(features),
-	  cuda_aware_mpi_(distributed && cuda_aware_mpi_requested()) {
+	  cuda_aware_mpi_(distributed && coollbm::mpi_cuda_aware_enabled()) {
 	if(cuda_aware_mpi_ && coollbm::mpi_is_root())
-		log_info("MPI halo exchanges use CUDA-aware device pointers (COOLLBM_CUDA_AWARE_MPI=1).");
+		log_info("MPI halo exchanges use CUDA-aware device pointers.");
 }
 
 void HaloExchanger::exchange(const HaloField field) {
 	if(field==HaloField::temperature && !features_.temperature_enabled) return;
+	if(field==HaloField::sgs_velocity && !features_.subgrid.uses_velocity_gradient()) return;
 	const uint bytes = halo_cell_bytes(field, features_);
 	for(uint axis=0u; axis<3u; ++axis) {
 		if(!grid_.split_axis(axis)) continue;

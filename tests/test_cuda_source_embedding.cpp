@@ -44,6 +44,12 @@ std::string embedded_runtime_kernels() {
     return source;
 }
 
+std::string embedded_curved_wall_kernels() {
+    std::string source;
+#include "coollbm_curved_wall_kernels.inc"
+    return source;
+}
+
 std::string embedded_particle_advection_kernels() {
     std::string source;
 #include "coollbm_particle_advection_kernels.inc"
@@ -74,8 +80,8 @@ bool compare_source(
 } // namespace
 
 int main(int argc, char** argv) {
-    if(argc!=6) {
-        std::cerr << "expected five canonical CUDA source paths\n";
+    if(argc!=7) {
+        std::cerr << "expected six canonical CUDA source paths\n";
         return 2;
     }
     try {
@@ -85,11 +91,13 @@ int main(int argc, char** argv) {
         ok &= compare_source(
             "runtime kernels", argv[3], embedded_runtime_kernels());
         ok &= compare_source(
+            "curved-wall kernels", argv[4], embedded_curved_wall_kernels());
+        ok &= compare_source(
             "particle-advection kernels",
-            argv[4],
+            argv[5],
             embedded_particle_advection_kernels());
         ok &= compare_source(
-            "SurfaceIBM kernels", argv[5], embedded_surface_ibm_kernels());
+            "SurfaceIBM kernels", argv[6], embedded_surface_ibm_kernels());
         if(!ok) return 1;
         std::cout << "All embedded CUDA sources match their canonical files.\n";
         return 0;

@@ -6,11 +6,13 @@
 // the cell fields.
 
 #include "case_validator.hpp"
+#include "curved_wall.hpp"
 #include "decomposition.hpp"
 #include "field_view.hpp"
 #include "halo_exchanger.hpp"
 #include "immersed_forcing.hpp"
 #include "lattice_config.hpp"
+#include "rotating_body.hpp"
 #include "step_pipeline.hpp"
 #include "subdomain.hpp"
 
@@ -55,6 +57,21 @@ public:
 	bool has_immersed_forcing() const { return forcing_!=nullptr; }
 	ImmersedForcing* immersed_forcing() const { return forcing_.get(); }
 
+	// Rotating solid voxels: runs before SurfaceIBM and collision once attached.
+	bool has_moving_solid_voxels() const { return features_.moving_solid_voxels; }
+	void attach_rotating_voxels(std::unique_ptr<RotatingVoxelRuntime> runtime);
+	void detach_rotating_voxels();
+	bool has_rotating_voxels() const { return rotating_voxels_!=nullptr; }
+	RotatingVoxelRuntime* rotating_voxels() const { return rotating_voxels_.get(); }
+
+	// Sub-cell curved-wall boundary engine (Bouzidi 2nd-order / Reichardt WM):
+	// runs as a sparse stage right before stream_collide once attached.
+	bool has_curved_wall_support() const { return features_.curved_walls; }
+	void attach_curved_walls(std::unique_ptr<CurvedWallRuntime> runtime);
+	void detach_curved_walls();
+	bool has_curved_walls() const { return curved_walls_!=nullptr; }
+	CurvedWallRuntime* curved_walls() const { return curved_walls_.get(); }
+
 	// Body forces compiled into every launch: the Coriolis rotation and the
 	// Boussinesq gravity, both in lattice units.
 	void set_rotation(float omega_x, float omega_y, float omega_z);
@@ -64,6 +81,9 @@ public:
 	// face) and when a subdomain has fewer than two cells along the normal.
 	bool set_temperature_outlet_face(int face);
 	bool set_temperature_outlet_face(const Temperature_Outlet_Face face) { return set_temperature_outlet_face((int)face); }
+	// 6-bit mask of outer faces using zero-gradient velocity pressure boundaries
+	// (bit 0:-x, 1:+x, 2:-y, 3:+y, 4:-z, 5:+z).
+	void set_pressure_face_mask(uint face_mask);
 
 	// Lifecycle. initialize() uploads the host fields and builds the
 	// equilibrium DDFs; reset() makes the next run initialize again.
@@ -135,6 +155,8 @@ private:
 	HaloExchanger halos_;
 	StepPipeline pipeline_;
 	std::unique_ptr<ImmersedForcing> forcing_;
+	std::unique_ptr<RotatingVoxelRuntime> rotating_voxels_;
+	std::unique_ptr<CurvedWallRuntime> curved_walls_;
 	bool initialized_ = false;
 	bool ever_initialized_ = false;
 	ulong probe_total_count_ = 0u;

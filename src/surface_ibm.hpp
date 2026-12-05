@@ -3,6 +3,7 @@
 #include "surface_ibm_config.hpp"
 #include "surface_ibm_geometry.hpp"
 #include "solver/immersed_forcing.hpp"
+#include "solver/rotating_body.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -56,7 +57,8 @@ struct Statistics {
 class Runtime final : public coollbm::solver::ImmersedForcing {
 public:
     Runtime(coollbm::solver::Solver& solver, const std::vector<Marker>& markers,
-            const Config& config);
+            const Config& config,
+            const std::vector<coollbm::solver::RotatingBodyKinematics>& rotating_bodies = {});
     ~Runtime() override;
 
     Runtime(const Runtime&) = delete;
@@ -64,6 +66,7 @@ public:
 
     void prepare_step() override;
     void flush_async() override;
+    void on_checkpoint_restore(const unsigned long long restored_step) override;
     Statistics statistics() const;
 
 private:
@@ -73,8 +76,10 @@ private:
 
 // Attaches a runtime with `markers` to `solver` (once, after the host flags
 // are prepared and before the first run); the solver owns it. Collective in
-// distributed mode.
-void attach(coollbm::solver::Solver& solver, const std::vector<Marker>& markers);
+// distributed mode. When `rotating_bodies` is non-empty, markers with
+// `body_id = 1..rotating_bodies.size()` rotate dynamically each step.
+void attach(coollbm::solver::Solver& solver, const std::vector<Marker>& markers,
+            const std::vector<coollbm::solver::RotatingBodyKinematics>& rotating_bodies = {});
 // Statistics of the runtime attached to `solver`; invalid without one.
 Statistics statistics(const coollbm::solver::Solver& solver);
 

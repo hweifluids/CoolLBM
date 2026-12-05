@@ -138,6 +138,7 @@ bool assign_value(const std::unordered_map<std::string, std::string>& deck,
 const char* delta_kernel_name(DeltaKernel kernel) {
     switch (kernel) {
         case DeltaKernel::Roma3Point: return "roma3_point";
+        case DeltaKernel::Linear2Point: return "linear2_point";
     }
     return "unknown";
 }
@@ -158,7 +159,8 @@ bool validate_config(const Config& config, std::string& error) {
         error = "surface-IBM native slab bounds are invalid";
         return false;
     }
-    if (config.delta_kernel != DeltaKernel::Roma3Point) {
+    if (config.delta_kernel != DeltaKernel::Roma3Point &&
+        config.delta_kernel != DeltaKernel::Linear2Point) {
         error = "unsupported surface-IBM delta kernel";
         return false;
     }
@@ -248,6 +250,9 @@ bool parse_config(const RawDeck& raw, Config& config, std::string& error) {
         if (token == "roma3" || token == "roma_3" || token == "roma3point" ||
             token == "roma3_point" || token == "roma_3_point") {
             parsed.delta_kernel = DeltaKernel::Roma3Point;
+        } else if (token == "linear2" || token == "linear_2" || token == "linear2point" ||
+                   token == "linear2_point" || token == "linear_2_point") {
+            parsed.delta_kernel = DeltaKernel::Linear2Point;
         } else {
             error = "unsupported culbm_surface_ibm_delta_kernel: " + delta_it->second;
             return false;

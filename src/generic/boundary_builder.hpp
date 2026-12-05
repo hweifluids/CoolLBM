@@ -17,6 +17,7 @@ struct BoundarySetupSummary {
     // bit 0: -x (west), bit 1: +x (east), bit 2: -y (south), bit 3: +y (north),
     // bit 4: -z (bottom), bit 5: +z (top).
     std::uint32_t free_slip_face_mask = 0u;
+    std::uint32_t pressure_face_mask = 0u;
     int temperature_outlet_face = 0; // 0=none, 1=west, 2=east, 3=south, 4=north
     std::string downstream_bc_token; // "-x", "+x", "-y", "+y", or ""
     bool has_prescribed_temperature_bc = false;

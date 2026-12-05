@@ -11,6 +11,8 @@
 #include "nested_grid_plan.hpp"
 #include "nested_runtime.hpp"
 
+#include <array>
+
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -62,10 +64,14 @@ struct NestedLbmPhysics {
     float coarse_nu = 0.0f;
     float coarse_alpha = 0.0f;
     float beta = 0.0f;
+    float coarse_body_fx = 0.0f;
+    float coarse_body_fy = 0.0f;
+    float coarse_body_fz = 0.0f;
     float coarse_buoyancy_gx = 0.0f;
     float coarse_buoyancy_gy = 0.0f;
     float coarse_buoyancy_gz = 0.0f;
     int temperature_outlet_face = 0; // 0=off, 1=west, 2=east, 3=south, 4=north
+    std::uint32_t pressure_face_mask = 0u; // 6-bit mask of zero-gradient outer pressure faces
     float coarse_omega_x = 0.0f;
     float coarse_omega_y = 0.0f;
     float coarse_omega_z = 0.0f;
@@ -165,6 +171,21 @@ std::uint64_t nested_full_height_raster_vram_required_mb_per_device(
     std::uint32_t domains_y,
     std::uint32_t domains_z) noexcept;
 
+struct NestedRotatingBodySpec {
+    const Mesh* mesh_coarse_lu = nullptr;
+    std::uint32_t body_id = 1u;
+    std::array<float, 3> pivot_coarse_lu = {0.0f, 0.0f, 0.0f};
+    std::array<float, 3> axis = {0.0f, 0.0f, 1.0f};
+    float omega_rad_per_coarse_step = 0.0f;
+    float initial_angle_rad = 0.0f;
+    std::uint64_t ramp_coarse_steps = 0u;
+    std::array<float, 3> linear_velocity_lu = {0.0f, 0.0f, 0.0f};
+    bool has_temperature = false;
+    float temperature_lbm = 1.0f;
+    bool use_surface_ibm = false;
+    bool use_moving_voxels = false;
+};
+
 // Builds the common-finest ray-traced geometry mask, direct majority masks
 // for every level, and the LBM instances themselves. `transformed_mesh` must
 // already be in the ordinary coarse-LBM mesh coordinate system used by
@@ -184,7 +205,8 @@ bool build_nested_vertical_lbm(const VerticalNestingPlan& plan,
                                std::string& error,
                                const NestedCommonFinestTerrain* terrain = nullptr,
                                float compact_base_top_coarse_lbm =
-                                   std::numeric_limits<float>::quiet_NaN());
+                                   std::numeric_limits<float>::quiet_NaN(),
+                               const std::vector<NestedRotatingBodySpec>* rotating_bodies = nullptr);
 
 bool stitch_nested_physical_fields(NestedVerticalLbm& nested,
                                    NestedStitchedFields& out,

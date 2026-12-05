@@ -262,7 +262,9 @@ bool parse_geometry_entry(const TomlValue& tbl, const std::size_t idx,
     static const std::set<std::string> allowed = {
         "type", "name", "min", "max", "center", "size", "radius", "height",
         "axis", "tessellation", "file", "translate", "rotate", "rotate_deg", "scale",
-        "velocity", "angular_velocity", "surface_ibm", "flag", "temperature"
+        "velocity", "angular_velocity",
+        "rotation_center", "rotation_axis", "rpm", "initial_angle_deg", "ramp_duration", "ramp_steps",
+        "surface_ibm", "curved_wall", "moving_voxels", "flag", "temperature"
     };
     if (!validate_allowed_keys(tbl, sec, allowed, error)) return false;
 
@@ -322,7 +324,41 @@ bool parse_geometry_entry(const TomlValue& tbl, const std::size_t idx,
     if (!read_double(tbl, "scale", g.scale, error)) return false;
     if (!read_vec3_double(tbl, "velocity", g.velocity, error)) return false;
     if (!read_vec3_double(tbl, "angular_velocity", g.angular_velocity, error)) return false;
+    if (!read_vec3_double(tbl, "rotation_center", g.rotation_center, g.has_rotation_center, error)) return false;
+    if (!read_vec3_double(tbl, "rotation_axis", g.rotation_axis, g.has_rotation_axis, error)) return false;
+    if (!read_double(tbl, "rpm", g.rpm, error)) return false;
+    if (!read_double(tbl, "initial_angle_deg", g.initial_angle_deg, error)) return false;
+    if (!read_double(tbl, "ramp_duration", g.ramp_duration, error)) return false;
+    if (!read_u64(tbl, "ramp_steps", g.ramp_steps, error)) return false;
     if (!read_bool(tbl, "surface_ibm", g.surface_ibm, error)) return false;
+    if (tbl.find("curved_wall") != nullptr) {
+        bool cw_val = false;
+        if (!read_bool(tbl, "curved_wall", cw_val, error)) return false;
+        g.curved_wall = cw_val;
+    }
+    if (!read_bool(tbl, "moving_voxels", g.moving_voxels, error)) return false;
+
+    const bool has_ang_vel =
+        (g.angular_velocity[0] != 0.0 || g.angular_velocity[1] != 0.0 || g.angular_velocity[2] != 0.0);
+    if (g.rpm != 0.0 && has_ang_vel) {
+        error = "[" + sec + "]: specify either 'rpm' (with 'rotation_axis') or 'angular_velocity', not both";
+        return false;
+    }
+    if (g.has_rotation_axis || g.rpm != 0.0) {
+        const double ax_len = std::sqrt(
+            g.rotation_axis[0] * g.rotation_axis[0] +
+            g.rotation_axis[1] * g.rotation_axis[1] +
+            g.rotation_axis[2] * g.rotation_axis[2]);
+        if (!(ax_len > 1.0e-12) || !std::isfinite(ax_len)) {
+            error = "[" + sec + "]: rotation_axis must be a non-zero finite vector";
+            return false;
+        }
+    }
+    if (!std::isfinite(g.rpm) || !std::isfinite(g.initial_angle_deg) ||
+        !std::isfinite(g.ramp_duration) || g.ramp_duration < 0.0) {
+        error = "[" + sec + "]: rotation parameters must be finite and ramp_duration >= 0";
+        return false;
+    }
 
     std::string flag_str;
     if (!read_string(tbl, "flag", flag_str, error)) return false;
@@ -595,24 +631,51 @@ bool resolve_and_validate(CoolLBMDeck& deck, std::string& error) {
         return false;
     }
 
-    // 3. Validate nesting interfaces
+    // 3. Validate nesting interfaces (vertical z_interfaces OR 3D [[nesting.boxes]])
     if (deck.nesting_enabled) {
-        if (deck.nesting_z_interfaces.empty() || deck.nesting_z_interfaces.size() > 2u) {
-            error = "[nesting]: 'z_interfaces' must contain 1 (2x/1x) or 2 (4x/2x/1x) positive heights";
+        const bool has_z = !deck.nesting_z_interfaces.empty();
+        const bool has_boxes = !deck.nesting_boxes.empty();
+        if (has_z && has_boxes) {
+            error = "[nesting]: specify either 'z_interfaces' (vertical nesting) or '[[nesting.boxes]]' (3D box nesting), not both";
             return false;
         }
-        if (deck.gpu_split[2] != 1u) {
-            error = "[nesting]: vertical nesting requires gpu_split[2] == 1";
+        if (!has_z && !has_boxes) {
+            error = "[nesting]: enabled = true requires either 'z_interfaces' or at least one '[[nesting.boxes]]' entry";
             return false;
         }
-        for (std::size_t i = 0u; i < deck.nesting_z_interfaces.size(); ++i) {
-            if (!(deck.nesting_z_interfaces[i] > 0.0)) {
-                error = "[nesting]: all 'z_interfaces' heights must be positive";
+        if (has_z) {
+            if (deck.nesting_z_interfaces.size() > 2u) {
+                error = "[nesting]: 'z_interfaces' must contain 1 (2x/1x) or 2 (4x/2x/1x) positive heights";
                 return false;
             }
-            if (i > 0u && !(deck.nesting_z_interfaces[i] > deck.nesting_z_interfaces[i - 1u])) {
-                error = "[nesting]: 'z_interfaces' must be strictly increasing";
+            if (deck.gpu_split[2] != 1u) {
+                error = "[nesting]: vertical nesting requires gpu_split[2] == 1";
                 return false;
+            }
+            for (std::size_t i = 0u; i < deck.nesting_z_interfaces.size(); ++i) {
+                if (!(deck.nesting_z_interfaces[i] > 0.0)) {
+                    error = "[nesting]: all 'z_interfaces' heights must be positive";
+                    return false;
+                }
+                if (i > 0u && !(deck.nesting_z_interfaces[i] > deck.nesting_z_interfaces[i - 1u])) {
+                    error = "[nesting]: 'z_interfaces' must be strictly increasing";
+                    return false;
+                }
+            }
+        } else {
+            if (deck.nesting_boxes.size() > 4u) {
+                error = "[nesting]: at most 4 nested 3D refinement boxes (up to 16x refinement) are supported";
+                return false;
+            }
+            for (std::size_t i = 0u; i < deck.nesting_boxes.size(); ++i) {
+                const auto& bx = deck.nesting_boxes[i];
+                for (int a = 0; a < 3; ++a) {
+                    if (!std::isfinite(bx.min_corner[a]) || !std::isfinite(bx.max_corner[a]) ||
+                        !(bx.max_corner[a] > bx.min_corner[a])) {
+                        error = "[nesting.boxes] #" + std::to_string(i) + ": 'max' must be strictly greater than 'min' on all 3 axes";
+                        return false;
+                    }
+                }
             }
         }
     }
@@ -663,6 +726,17 @@ bool resolve_and_validate(CoolLBMDeck& deck, std::string& error) {
         if (!coollbm::surface_ibm::validate_config(deck.surface_ibm, error)) {
             error = "[physics.surface_ibm]: " + error;
             return false;
+        }
+        if (deck.nesting_enabled && !deck.nesting_boxes.empty()) {
+            error = "[physics.surface_ibm]: SurfaceIBM cannot be combined with 3D [[nesting.boxes]]; use [physics.curved_wall] for curved surfaces inside 3D box nesting, or vertical z_interfaces for SurfaceIBM";
+            return false;
+        }
+        for (std::size_t gi = 0u; gi < deck.geometries.size(); ++gi) {
+            if (deck.geometries[gi].curved_wall.has_value() && *deck.geometries[gi].curved_wall) {
+                error = "[[geometry]] #" + std::to_string(gi) +
+                        ": curved_wall = true cannot be combined with [physics.surface_ibm] enabled = true";
+                return false;
+            }
         }
     }
 
@@ -839,7 +913,7 @@ bool parse_coollbm_deck_text(const std::string& text,
         if (!validate_allowed_keys(*t, "physics", {
                 "kinematic_viscosity", "thermal_diffusivity", "body_force",
                 "rotation", "gravity", "buoyancy", "thermal_expansion",
-                "sgs", "wall_model", "surface_ibm"}, error)) return false;
+                "sgs", "wall_model", "surface_ibm", "curved_wall"}, error)) return false;
         if (!read_double(*t, "kinematic_viscosity", deck.kinematic_viscosity, error)) return false;
         if (!read_double(*t, "thermal_diffusivity", deck.thermal_diffusivity, error)) return false;
         if (!read_vec3_double(*t, "body_force", deck.body_force, error)) return false;
@@ -850,9 +924,24 @@ bool parse_coollbm_deck_text(const std::string& text,
 
         if (const TomlValue* s = t->find("sgs")) {
             if (!validate_allowed_keys(*s, "physics.sgs", {
-                    "enabled", "cs", "cs_squared", "scalar_coupling",
+                    "enabled", "model", "cs", "cs_squared", "cw", "cv", "scalar_coupling",
                     "turbulent_prandtl", "fixed_eddy_viscosity", "diagnostics_interval"}, error)) return false;
             if (!read_bool(*s, "enabled", deck.sgs.enabled, error)) return false;
+            std::string sgs_model;
+            if (!read_string(*s, "model", sgs_model, error)) return false;
+            if (!sgs_model.empty()) {
+                const std::string m = to_lower(sgs_model);
+                if (m == "smagorinsky" || m == "smagorinsky_lilly") {
+                    deck.sgs.model = Subgrid_Model::Smagorinsky;
+                } else if (m == "wale") {
+                    deck.sgs.model = Subgrid_Model::WALE;
+                } else if (m == "vreman") {
+                    deck.sgs.model = Subgrid_Model::Vreman;
+                } else {
+                    error = "[physics.sgs]: unknown model '" + sgs_model + "' (expected smagorinsky, wale, or vreman)";
+                    return false;
+                }
+            }
             double cs = 0.0, cs2 = 0.0;
             bool has_cs = false, has_cs2 = false;
             if (!read_double(*s, "cs", cs, has_cs, error)) return false;
@@ -867,6 +956,20 @@ bool parse_coollbm_deck_text(const std::string& text,
             } else if (has_cs2) {
                 if (cs2 < 0.0) { error = "[physics.sgs]: cs_squared must be non-negative"; return false; }
                 deck.sgs.smagorinsky_constant = static_cast<float>(std::sqrt(cs2));
+            }
+            double cw = deck.sgs.wale_constant;
+            bool has_cw = false;
+            if (!read_double(*s, "cw", cw, has_cw, error)) return false;
+            if (has_cw) {
+                if (!std::isfinite(cw) || cw < 0.0) { error = "[physics.sgs]: cw must be finite and non-negative"; return false; }
+                deck.sgs.wale_constant = static_cast<float>(cw);
+            }
+            double cv = deck.sgs.vreman_constant;
+            bool has_cv = false;
+            if (!read_double(*s, "cv", cv, has_cv, error)) return false;
+            if (has_cv) {
+                if (!std::isfinite(cv) || cv < 0.0) { error = "[physics.sgs]: cv must be finite and non-negative"; return false; }
+                deck.sgs.vreman_constant = static_cast<float>(cv);
             }
             if (!read_bool(*s, "scalar_coupling", deck.sgs.scalar_coupling, error)) return false;
             double prt = deck.sgs.turbulent_prandtl;
@@ -920,8 +1023,11 @@ bool parse_coollbm_deck_text(const std::string& text,
             std::string kernel_str, policy_str;
             if (!read_string(*ibm, "delta_kernel", kernel_str, error)) return false;
             if (!kernel_str.empty()) {
-                if (to_lower(kernel_str) == "roma3_point") {
+                const std::string k = to_lower(kernel_str);
+                if (k == "roma3_point" || k == "roma3") {
                     deck.surface_ibm.delta_kernel = coollbm::surface_ibm::DeltaKernel::Roma3Point;
+                } else if (k == "linear2_point" || k == "linear2") {
+                    deck.surface_ibm.delta_kernel = coollbm::surface_ibm::DeltaKernel::Linear2Point;
                 } else {
                     error = "[physics.surface_ibm]: unsupported delta_kernel '" + kernel_str + "'";
                     return false;
@@ -965,6 +1071,45 @@ bool parse_coollbm_deck_text(const std::string& text,
             deck.surface_ibm.max_markers = static_cast<std::uint32_t>(maxm);
             deck.surface_ibm.diagnostics_interval = static_cast<std::uint32_t>(diag);
             if (!read_bool(*ibm, "strict_geometry", deck.surface_ibm.strict_geometry, error)) return false;
+        }
+
+        if (const TomlValue* cw = t->find("curved_wall")) {
+            if (!validate_allowed_keys(*cw, "physics.curved_wall", {
+                    "enabled", "mode", "wall_model", "exchange_distance_lu",
+                    "kappa", "smooth_wall_b", "z0_m"}, error)) return false;
+            if (!read_bool(*cw, "enabled", deck.curved_wall.enabled, error)) return false;
+            std::string mode_str;
+            if (!read_string(*cw, "mode", mode_str, error)) return false;
+            if (mode_str.empty()) {
+                if (!read_string(*cw, "wall_model", mode_str, error)) return false;
+            }
+            if (!mode_str.empty()) {
+                const std::string m = to_lower(mode_str);
+                if (m == "auto") deck.curved_wall.mode = coollbm::solver::Curved_Wall_Mode::Auto;
+                else if (m == "bouzidi" || m == "off" || m == "no_slip" || m == "noslip")
+                    deck.curved_wall.mode = coollbm::solver::Curved_Wall_Mode::Bouzidi;
+                else if (m == "wall_model" || m == "reichardt" || m == "on")
+                    deck.curved_wall.mode = coollbm::solver::Curved_Wall_Mode::WallModel;
+                else {
+                    error = "[physics.curved_wall]: unknown mode '" + mode_str + "' (expected auto, bouzidi, or wall_model)";
+                    return false;
+                }
+            }
+            double ex_d = deck.curved_wall.exchange_distance_lu;
+            double kap = deck.curved_wall.kappa;
+            double b = deck.curved_wall.smooth_wall_B;
+            double z0 = deck.curved_wall.z0_m;
+            if (!read_double(*cw, "exchange_distance_lu", ex_d, error)) return false;
+            if (!read_double(*cw, "kappa", kap, error)) return false;
+            if (!read_double(*cw, "smooth_wall_b", b, error)) return false;
+            if (!read_double(*cw, "z0_m", z0, error)) return false;
+            if (!(ex_d >= 0.5 && ex_d <= 3.0)) { error = "[physics.curved_wall]: exchange_distance_lu must be in [0.5, 3.0]"; return false; }
+            if (!(kap > 0.0 && kap <= 1.0)) { error = "[physics.curved_wall]: kappa must be in (0, 1]"; return false; }
+            if (z0 < 0.0) { error = "[physics.curved_wall]: z0_m must be >= 0"; return false; }
+            deck.curved_wall.exchange_distance_lu = static_cast<float>(ex_d);
+            deck.curved_wall.kappa = static_cast<float>(kap);
+            deck.curved_wall.smooth_wall_B = static_cast<float>(b);
+            deck.curved_wall.z0_m = static_cast<float>(z0);
         }
     }
 
@@ -1089,10 +1234,35 @@ bool parse_coollbm_deck_text(const std::string& text,
 
     // [nesting]
     if (const TomlValue* n = root.find("nesting")) {
-        if (!validate_allowed_keys(*n, "nesting", {"enabled", "z_interfaces"}, error)) return false;
+        if (!validate_allowed_keys(*n, "nesting", {"enabled", "z_interfaces", "boxes"}, error)) return false;
         if (!read_bool(*n, "enabled", deck.nesting_enabled, error)) return false;
         bool has_z = false;
         if (!read_double_list(*n, "z_interfaces", deck.nesting_z_interfaces, has_z, error)) return false;
+        if (const TomlValue* b = n->find("boxes")) {
+            if (!b->is_array()) {
+                error = "line " + std::to_string(b->line) + ": nesting.boxes must be an array of tables ([[nesting.boxes]])";
+                return false;
+            }
+            deck.nesting_boxes.reserve(b->array_val.size());
+            for (std::size_t i = 0u; i < b->array_val.size(); ++i) {
+                const TomlValue& entry = b->array_val[i];
+                if (!entry.is_table()) {
+                    error = "[[nesting.boxes]] #" + std::to_string(i) + " must be a table";
+                    return false;
+                }
+                if (!validate_allowed_keys(entry, "nesting.boxes", {"name", "min", "max"}, error)) return false;
+                BoxRefinementSpec spec;
+                if (!read_string(entry, "name", spec.name, error)) return false;
+                bool has_min = false, has_max = false;
+                if (!read_vec3_double(entry, "min", spec.min_corner, has_min, error)) return false;
+                if (!read_vec3_double(entry, "max", spec.max_corner, has_max, error)) return false;
+                if (!has_min || !has_max) {
+                    error = "[[nesting.boxes]] #" + std::to_string(i) + " requires both 'min = [x,y,z]' and 'max = [x,y,z]'";
+                    return false;
+                }
+                deck.nesting_boxes.push_back(std::move(spec));
+            }
+        }
     }
 
     // [particles]
@@ -1423,7 +1593,15 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
 
     out << "[physics.sgs]\n";
     out << "enabled = " << (deck.sgs.enabled ? "true" : "false") << "\n";
+    out << "model = " << toml_quote(
+        deck.sgs.model == Subgrid_Model::WALE ? "wale"
+        : (deck.sgs.model == Subgrid_Model::Vreman ? "vreman" : "smagorinsky")) << "\n";
     out << "cs = " << toml_num(deck.sgs.smagorinsky_constant) << "\n";
+    if (deck.sgs.model == Subgrid_Model::WALE) {
+        out << "cw = " << toml_num(deck.sgs.wale_constant) << "\n";
+    } else if (deck.sgs.model == Subgrid_Model::Vreman) {
+        out << "cv = " << toml_num(deck.sgs.vreman_constant) << "\n";
+    }
     out << "scalar_coupling = " << (deck.sgs.scalar_coupling ? "true" : "false") << "\n";
     out << "turbulent_prandtl = " << toml_num(deck.sgs.turbulent_prandtl) << "\n";
     if (deck.sgs.fixed_eddy_viscosity >= 0.0f) {
@@ -1443,7 +1621,8 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
 
     out << "[physics.surface_ibm]\n";
     out << "enabled = " << (deck.surface_ibm.enabled ? "true" : "false") << "\n";
-    out << "delta_kernel = \"roma3_point\"\n";
+    out << "delta_kernel = " << toml_quote(
+        coollbm::surface_ibm::delta_kernel_name(deck.surface_ibm.delta_kernel)) << "\n";
     out << "geometry_policy = " << toml_quote(
         deck.surface_ibm.geometry_policy == coollbm::surface_ibm::GeometryPolicy::AllTriangles
             ? "all_triangles" : "exterior_union") << "\n";
@@ -1456,6 +1635,26 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
     out << "max_markers = " << deck.surface_ibm.max_markers << "\n";
     out << "strict_geometry = " << (deck.surface_ibm.strict_geometry ? "true" : "false") << "\n";
     out << "diagnostics_interval = " << deck.surface_ibm.diagnostics_interval << "\n\n";
+
+    const bool cw_non_default =
+        deck.curved_wall.enabled ||
+        deck.curved_wall.mode != coollbm::solver::Curved_Wall_Mode::Auto ||
+        deck.curved_wall.exchange_distance_lu != 1.5f ||
+        deck.curved_wall.kappa != 0.41f ||
+        deck.curved_wall.smooth_wall_B != 5.2f ||
+        deck.curved_wall.z0_m > 0.0f;
+    if (cw_non_default) {
+        out << "[physics.curved_wall]\n";
+        out << "enabled = " << (deck.curved_wall.enabled ? "true" : "false") << "\n";
+        const char* cwm = deck.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::Bouzidi ? "bouzidi"
+            : (deck.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::WallModel ? "wall_model" : "auto");
+        out << "mode = " << toml_quote(cwm) << "\n";
+        out << "exchange_distance_lu = " << toml_num(deck.curved_wall.exchange_distance_lu) << "\n";
+        out << "kappa = " << toml_num(deck.curved_wall.kappa) << "\n";
+        out << "smooth_wall_b = " << toml_num(deck.curved_wall.smooth_wall_B) << "\n";
+        if (deck.curved_wall.z0_m > 0.0f) out << "z0_m = " << toml_num(deck.curved_wall.z0_m) << "\n";
+        out << "\n";
+    }
 
     out << "[initial]\n";
     out << "velocity = " << toml_vec3(deck.initial_velocity) << "\n";
@@ -1571,7 +1770,31 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
         if (g.angular_velocity[0] != 0.0 || g.angular_velocity[1] != 0.0 || g.angular_velocity[2] != 0.0) {
             out << "angular_velocity = " << toml_vec3(g.angular_velocity) << "\n";
         }
+        if (g.rpm != 0.0) {
+            out << "rpm = " << toml_num(g.rpm) << "\n";
+        }
+        if (g.has_rotation_axis || g.rpm != 0.0) {
+            out << "rotation_axis = " << toml_vec3(g.rotation_axis) << "\n";
+        }
+        if (g.has_rotation_center) {
+            out << "rotation_center = " << toml_vec3(g.rotation_center) << "\n";
+        }
+        if (g.initial_angle_deg != 0.0) {
+            out << "initial_angle_deg = " << toml_num(g.initial_angle_deg) << "\n";
+        }
+        if (g.ramp_duration > 0.0) {
+            out << "ramp_duration = " << toml_num(g.ramp_duration) << "\n";
+        }
+        if (g.ramp_steps > 0u) {
+            out << "ramp_steps = " << g.ramp_steps << "\n";
+        }
         out << "surface_ibm = " << (g.surface_ibm ? "true" : "false") << "\n";
+        if (g.curved_wall.has_value()) {
+            out << "curved_wall = " << (*g.curved_wall ? "true" : "false") << "\n";
+        }
+        if (!g.moving_voxels) {
+            out << "moving_voxels = false\n";
+        }
         out << "flag = " << toml_quote(g.flag == GeometryFlag::Equilibrium ? "equilibrium" : "solid") << "\n";
         if (g.temperature.has_value()) {
             out << "temperature = " << toml_num(*g.temperature) << "\n";
@@ -1579,15 +1802,25 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
         out << "\n";
     }
 
-    if (deck.nesting_enabled || !deck.nesting_z_interfaces.empty()) {
+    if (deck.nesting_enabled || !deck.nesting_z_interfaces.empty() || !deck.nesting_boxes.empty()) {
         out << "[nesting]\n";
         out << "enabled = " << (deck.nesting_enabled ? "true" : "false") << "\n";
-        out << "z_interfaces = [";
-        for (std::size_t i = 0u; i < deck.nesting_z_interfaces.size(); ++i) {
-            if (i > 0u) out << ", ";
-            out << toml_num(deck.nesting_z_interfaces[i]);
+        if (!deck.nesting_z_interfaces.empty()) {
+            out << "z_interfaces = [";
+            for (std::size_t i = 0u; i < deck.nesting_z_interfaces.size(); ++i) {
+                if (i > 0u) out << ", ";
+                out << toml_num(deck.nesting_z_interfaces[i]);
+            }
+            out << "]\n\n";
+        } else {
+            out << "\n";
+            for (const auto& bx : deck.nesting_boxes) {
+                out << "[[nesting.boxes]]\n";
+                if (!bx.name.empty()) out << "name = " << toml_quote(bx.name) << "\n";
+                out << "min = " << toml_vec3(bx.min_corner) << "\n";
+                out << "max = " << toml_vec3(bx.max_corner) << "\n\n";
+            }
         }
-        out << "]\n\n";
     }
 
     if (deck.particles.enabled) {
@@ -1746,8 +1979,11 @@ std::string format_coollbm_deck_dump(const CoolLBMDeck& deck) {
     out << "nu_lbm = " << deck.resolved_nu_lbm << "\n";
     out << "alpha_lbm = " << deck.resolved_alpha_lbm << "\n";
     out << "sgs_enabled = " << (deck.sgs.enabled ? "true" : "false") << "\n";
+    out << "sgs_model = " << (deck.sgs.model == Subgrid_Model::WALE ? "wale"
+        : (deck.sgs.model == Subgrid_Model::Vreman ? "vreman" : "smagorinsky")) << "\n";
     out << "wall_model_enabled = " << (deck.wall_model.enabled ? "true" : "false") << "\n";
-    out << "surface_ibm_enabled = " << (deck.surface_ibm.enabled ? "true" : "false") << "\n\n";
+    out << "surface_ibm_enabled = " << (deck.surface_ibm.enabled ? "true" : "false") << "\n";
+    out << "curved_wall_enabled = " << (deck.curved_wall.enabled ? "true" : "false") << "\n\n";
 
     out << "[boundaries]\n";
     for (int i = 0; i < 6; ++i) {

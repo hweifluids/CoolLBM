@@ -724,17 +724,24 @@ void populate_level_from_seed(const NestedSeedState& seed,
 
     if (is_finest_ground_level) {
         // The compact base has exactly one sealed solid boundary row at every
-        // resolution. It is intentionally outside the SI physical slab.
+        // resolution. Preserve CELL_AUX_X when the seed bottom face is FreeSlip.
+        const uint32_t ratio = level_plan.ratio_to_coarse;
         for (uint32_t y = 0u; y < ny; ++y) {
+            const uint32_t cy = std::min(y / ratio, seed.ny - 1u);
             for (uint32_t x = 0u; x < nx; ++x) {
+                const uint32_t cx = std::min(x / ratio, seed.nx - 1u);
+                const unsigned char seed_bot = seed.flags[index_3d(cx, cy, 0u, seed.nx, seed.ny)];
+                const bool bot_free_slip = (seed_bot & (CELL_BOUNDARY_MASK | CELL_AUX_X)) == (CELL_SOLID | CELL_AUX_X);
                 const uint64_t n = index_3d(x, y, level_plan.lower_ghost_z(), nx, ny);
                 if (single) {
                     set_solid_flag(s_flags[n]);
+                    if (bot_free_slip) s_flags[n] = static_cast<unsigned char>(s_flags[n] | CELL_AUX_X);
                     s_ux[n] = 0.0f;
                     s_uy[n] = 0.0f;
                     s_uz[n] = 0.0f;
                 } else {
                     set_solid_flag(target.flags()[n]);
+                    if (bot_free_slip) target.flags()[n] = static_cast<unsigned char>(target.flags()[n] | CELL_AUX_X);
                     target.velocity().x[n] = 0.0f;
                     target.velocity().y[n] = 0.0f;
                     target.velocity().z[n] = 0.0f;
@@ -916,7 +923,8 @@ bool build_nested_vertical_lbm(const VerticalNestingPlan& plan,
                                NestedVerticalLbm& out,
                                std::string& error,
                                const NestedCommonFinestTerrain* terrain,
-                               const float compact_base_top_coarse_lbm) {
+                               const float compact_base_top_coarse_lbm,
+                               const std::vector<NestedRotatingBodySpec>* rotating_bodies) {
     out = NestedVerticalLbm{};
     error.clear();
     if (!plan.enabled || !plan.valid || plan.levels.size() < 2u ||
@@ -1067,6 +1075,47 @@ bool build_nested_vertical_lbm(const VerticalNestingPlan& plan,
         const bool is_coarsest_sky_level = plan_index + 1u == plan.levels.size();
         top_sponge_active = saved_top_sponge_active && is_coarsest_sky_level;
         std::vector<surface_ibm::Marker> markers;
+        std::vector<coollbm::solver::RotatingBodyKinematics> level_ibm_rot_kin;
+        std::vector<std::unique_ptr<Mesh>> level_rot_meshes;
+        std::vector<coollbm::solver::RotatingVoxelBodyInput> level_voxel_inputs;
+        const auto transform_to_level = [&](const float3& point) {
+            return float3((point.x + 0.5f) * ratio - 0.5f,
+                          (point.y + 0.5f) * ratio - 0.5f,
+                          (point.z - 0.5f) * ratio + (float)level_plan.physical_first_z() - 0.5f -
+                              (float)(level_plan.z_begin_agl_si / level_plan.dx_si));
+        };
+        auto transform_mesh_to_level = [&](const Mesh& src) -> std::unique_ptr<Mesh> {
+            auto m = std::make_unique<Mesh>(src.triangle_number, transform_to_level(src.center));
+            for (uint32_t ti = 0u; ti < src.triangle_number; ++ti) {
+                m->p0[ti] = transform_to_level(src.p0[ti]);
+                m->p1[ti] = transform_to_level(src.p1[ti]);
+                m->p2[ti] = transform_to_level(src.p2[ti]);
+            }
+            m->find_bounds();
+            return m;
+        };
+        auto level_overlaps_rotated_z = [&](const Mesh& m_lvl, const coollbm::solver::RotatingBodyKinematics& kin) {
+            const float alen = length(kin.axis);
+            const float3 a = alen > 1.0e-12f ? (kin.axis / alen) : float3(0.0f, 0.0f, 1.0f);
+            float max_r2 = 0.0f, min_p = std::numeric_limits<float>::infinity(), max_p = -std::numeric_limits<float>::infinity();
+            auto visit = [&](const float3& pt) {
+                const float3 d = pt - kin.pivot_lu;
+                const float p = dot(d, a);
+                min_p = std::min(min_p, p);
+                max_p = std::max(max_p, p);
+                const float3 rad = d - p * a;
+                max_r2 = std::max(max_r2, dot(rad, rad));
+            };
+            for (uint32_t ti = 0u; ti < m_lvl.triangle_number; ++ti) {
+                visit(m_lvl.p0[ti]); visit(m_lvl.p1[ti]); visit(m_lvl.p2[ti]);
+            }
+            const float r_proj = std::sqrt(std::max(0.0f, max_r2)) * std::sqrt(std::max(0.0f, 1.0f - a.z * a.z));
+            const float z_lo = std::min(kin.pivot_lu.z + min_p * a.z, kin.pivot_lu.z + max_p * a.z) - r_proj - 2.0f;
+            const float z_hi = std::max(kin.pivot_lu.z + min_p * a.z, kin.pivot_lu.z + max_p * a.z) + r_proj + 2.0f;
+            return z_hi >= (float)level_plan.physical_first_z() - 0.5f &&
+                   z_lo <= (float)level_plan.physical_end_z() - 0.5f;
+        };
+
         auto level_ibm = original_ibm;
         if(level_ibm.enabled) {
             level_ibm.support_z_min = (int)level_plan.physical_first_z();
@@ -1077,6 +1126,48 @@ bool build_nested_vertical_lbm(const VerticalNestingPlan& plan,
                 out = NestedVerticalLbm{};
                 return false;
             }
+        }
+
+        if (rotating_bodies != nullptr && !rotating_bodies->empty()) {
+            for (const NestedRotatingBodySpec& rb : *rotating_bodies) {
+                if (!rb.mesh_coarse_lu || rb.mesh_coarse_lu->triangle_number == 0u) continue;
+                auto m_lvl = transform_mesh_to_level(*rb.mesh_coarse_lu);
+                coollbm::solver::RotatingBodyKinematics kin;
+                kin.body_id = rb.body_id;
+                kin.pivot_lu = transform_to_level(float3(rb.pivot_coarse_lu[0], rb.pivot_coarse_lu[1], rb.pivot_coarse_lu[2]));
+                kin.axis = float3(rb.axis[0], rb.axis[1], rb.axis[2]);
+                kin.omega_rad_per_step = rb.omega_rad_per_coarse_step / ratio;
+                kin.initial_angle_rad = rb.initial_angle_rad;
+                kin.ramp_steps = rb.ramp_coarse_steps * (std::uint64_t)level_plan.ratio_to_coarse;
+                kin.linear_velocity_lu = float3(rb.linear_velocity_lu[0], rb.linear_velocity_lu[1], rb.linear_velocity_lu[2]);
+                kin.has_temperature = rb.has_temperature;
+                kin.temperature_lbm = rb.temperature_lbm;
+                if (!level_overlaps_rotated_z(*m_lvl, kin)) continue;
+                if (rb.use_moving_voxels) {
+                    level_voxel_inputs.push_back(coollbm::solver::RotatingVoxelBodyInput{kin, m_lvl.get()});
+                }
+                if (original_ibm.enabled && rb.use_surface_ibm) {
+                    std::vector<surface_ibm::Marker> rot_markers;
+                    if (!make_nested_surface_markers(*rb.mesh_coarse_lu, level_plan, level_ibm,
+                                                     rot_markers, error, compact_base_top_coarse_lbm)) {
+                        out = NestedVerticalLbm{};
+                        return false;
+                    }
+                    if (!rot_markers.empty()) {
+                        const std::uint32_t bid = static_cast<std::uint32_t>(level_ibm_rot_kin.size() + 1u);
+                        for (auto& mk : rot_markers) mk.body_id = bid;
+                        markers.insert(markers.end(), rot_markers.begin(), rot_markers.end());
+                        level_ibm_rot_kin.push_back(kin);
+                    }
+                }
+                level_rot_meshes.push_back(std::move(m_lvl));
+            }
+            for (std::size_t mi = 0u; mi < markers.size(); ++mi) {
+                markers[mi].global_id = static_cast<std::uint64_t>(mi);
+            }
+        }
+
+        if(level_ibm.enabled) {
             // A sky layer without immersed surfaces keeps the ordinary LBM
             // allocation and kernels, with no empty IBM runtime to update.
             level_ibm.enabled = !markers.empty();
@@ -1088,6 +1179,7 @@ bool build_nested_vertical_lbm(const VerticalNestingPlan& plan,
             total_markers += markers.size();
         }
         const surface_ibm::ScopedConfig level_scope(level_ibm);
+        const Moving_Solid_Voxels_Scope moving_vox_scope(!level_voxel_inputs.empty());
         const bool is_finest_ground_level = plan_index == 0u;
         // Wall-model drag coefficients depend on this level's SI cell size, and
         // only the finest ground slab owns a physical bottom wall for near-wall SGS.
@@ -1097,6 +1189,9 @@ bool build_nested_vertical_lbm(const VerticalNestingPlan& plan,
             domains_x, domains_y, domains_z,
             coollbm::solver::CaseCoefficients()
                 .viscosity(physics.coarse_nu * ratio)
+                .volume_force(physics.coarse_body_fx / ratio,
+                              physics.coarse_body_fy / ratio,
+                              physics.coarse_body_fz / ratio)
                 .thermal(physics.coarse_alpha * ratio, physics.beta));
 #ifdef TEMPERATURE
         level_solver->set_gravity(
@@ -1109,6 +1204,12 @@ bool build_nested_vertical_lbm(const VerticalNestingPlan& plan,
         level_solver->set_rotation(physics.coarse_omega_x / ratio,
                                 physics.coarse_omega_y / ratio,
                                 physics.coarse_omega_z / ratio);
+        if (physics.pressure_face_mask != 0u) {
+            std::uint32_t level_pmask = physics.pressure_face_mask;
+            if (!is_finest_ground_level) level_pmask &= ~16u;
+            if (!is_coarsest_sky_level) level_pmask &= ~32u;
+            if (level_pmask != 0u) level_solver->set_pressure_face_mask(level_pmask);
+        }
 
         populate_level_from_seed(seed, plan, level_plan,
                                  physical_masks[plan_index],
@@ -1117,9 +1218,20 @@ bool build_nested_vertical_lbm(const VerticalNestingPlan& plan,
                                  is_finest_ground_level,
                                  is_coarsest_sky_level,
                                  *level_solver);
+        if(!level_voxel_inputs.empty()) {
+            try {
+                auto rv = std::make_unique<coollbm::solver::RotatingVoxelRuntime>(*level_solver, level_voxel_inputs);
+                rv->apply_state_at_step(0ull, /*update_host_flags=*/true);
+                level_solver->attach_rotating_voxels(std::move(rv));
+            } catch(const std::exception& exception) {
+                error = "nested " + level_plan.label + " rotating voxels: " + exception.what();
+                out = NestedVerticalLbm{};
+                return false;
+            }
+        }
         if(level_ibm.enabled) {
             try {
-                coollbm::surface_ibm::attach(*level_solver, markers);
+                coollbm::surface_ibm::attach(*level_solver, markers, level_ibm_rot_kin);
             } catch(const std::exception& exception) {
                 error = "nested " + level_plan.label + " SurfaceIBM: " + exception.what();
                 out = NestedVerticalLbm{};

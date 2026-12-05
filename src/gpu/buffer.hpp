@@ -355,4 +355,22 @@ void copy_halo(Buffer<T>& target, MirroredBuffer<T>& source, const std::uint64_t
 		(std::size_t)(n*sizeof(T)));
 }
 
+// Queue a peer copy of `elements` from `source[src_first..)` into `target[dst_first..)`.
+template<typename T>
+void copy_halo_slice(Buffer<T>& target, const std::uint64_t dst_first,
+	MirroredBuffer<T>& source, const std::uint64_t src_first,
+	const std::uint64_t elements) {
+	if(elements==0u) return;
+	if(!target.allocated() || !source.buffer().allocated())
+		fatal_error("CUDA peer slice copies need device buffers on both sides.");
+	if(!source.has_host())
+		fatal_error("CUDA peer slice copies need a host mirror on the source buffer for staging.");
+	if(dst_first + elements > target.size() || src_first + elements > source.size())
+		fatal_error("CUDA peer slice copy out of bounds.");
+	detail::peer_copy(target.owner(), target.address_of(dst_first),
+		source.buffer().owner(), source.buffer().address_of(src_first),
+		source.host().data()+src_first, source.host().pinned(), source.host().staging_event(),
+		(std::size_t)(elements*sizeof(T)));
+}
+
 } // namespace coollbm::gpu

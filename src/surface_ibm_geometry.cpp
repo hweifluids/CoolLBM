@@ -1379,18 +1379,154 @@ bool build_surface_ibm_geometry_impl(const Mesh& mesh,
         report.marker_area_lu2 += wr.report_delta.marker_area_lu2;
         report.retained_area_lu2 += wr.report_delta.retained_area_lu2;
     }
-    if (total_markers > config.max_markers) {
-        error = "surface-IBM marker count exceeds culbm_surface_ibm_max_markers";
-        markers.clear();
-        report.markers = 0;
-        return false;
-    }
-    markers.reserve(total_markers);
-    std::uint64_t next_id = 0u;
-    for (WorkerResult& wr : worker_results) {
-        for (Marker& m : wr.markers) {
-            m.global_id = next_id++;
-            markers.push_back(m);
+
+    // Fine CAD STLs (e.g. 400k+ micro-triangles on a rotor blade) can produce
+    // hundreds of tiny sub-cell markers per lattice cell, causing severe GPU
+    // atomic contention without improving Eulerian resolution. Coalesce
+    // heavily oversampled clusters conservatively by (spatial bin, normal bin,
+    // body_id) while preserving exact total surface area and never merging
+    // opposing airfoil faces.
+    const double spacing_lu = std::max(0.1, static_cast<double>(config.marker_spacing_lu));
+    const double ideal_markers = report.marker_area_lu2 / (spacing_lu * spacing_lu);
+    const bool should_coalesce =
+        total_markers > 4096u &&
+        static_cast<double>(total_markers) > 3.0 * std::max(1.0, ideal_markers);
+
+    if (should_coalesce) {
+        struct ClusterKey {
+            std::int32_t ix = 0, iy = 0, iz = 0;
+            std::int32_t nkey = 0;
+            std::uint32_t body_id = 0u;
+            bool operator==(const ClusterKey& o) const noexcept {
+                return ix == o.ix && iy == o.iy && iz == o.iz && nkey == o.nkey && body_id == o.body_id;
+            }
+            bool operator<(const ClusterKey& o) const noexcept {
+                if (body_id != o.body_id) return body_id < o.body_id;
+                if (iz != o.iz) return iz < o.iz;
+                if (iy != o.iy) return iy < o.iy;
+                if (ix != o.ix) return ix < o.ix;
+                return nkey < o.nkey;
+            }
+        };
+        struct ClusterKeyHash {
+            std::size_t operator()(const ClusterKey& k) const noexcept {
+                std::size_t h = static_cast<std::size_t>(static_cast<std::uint32_t>(k.ix)) * 73856093ull;
+                h ^= static_cast<std::size_t>(static_cast<std::uint32_t>(k.iy)) * 19349663ull;
+                h ^= static_cast<std::size_t>(static_cast<std::uint32_t>(k.iz)) * 83492791ull;
+                h ^= static_cast<std::size_t>(static_cast<std::uint32_t>(k.nkey)) * 2654435761ull;
+                h ^= static_cast<std::size_t>(k.body_id) * 97531ull;
+                return h;
+            }
+        };
+        struct ClusterAccum {
+            double area = 0.0;
+            double px = 0.0, py = 0.0, pz = 0.0;
+            double nx = 0.0, ny = 0.0, nz = 0.0;
+            double vx = 0.0, vy = 0.0, vz = 0.0;
+            float3 fallback_normal{};
+        };
+
+        const double bin_h = std::max(0.25, 0.75 * spacing_lu);
+        const double inv_bin = 1.0 / bin_h;
+        std::unordered_map<ClusterKey, ClusterAccum, ClusterKeyHash> clusters;
+        clusters.reserve(std::min<std::size_t>(total_markers, static_cast<std::size_t>(std::max(1024.0, ideal_markers * 3.0))));
+
+        for (const WorkerResult& wr : worker_results) {
+            for (const Marker& m : wr.markers) {
+                const double a = static_cast<double>(m.area_lu2);
+                if (!(a > 0.0)) continue;
+                const std::int32_t ix = static_cast<std::int32_t>(std::floor(static_cast<double>(m.position_lu.x) * inv_bin));
+                const std::int32_t iy = static_cast<std::int32_t>(std::floor(static_cast<double>(m.position_lu.y) * inv_bin));
+                const std::int32_t iz = static_cast<std::int32_t>(std::floor(static_cast<double>(m.position_lu.z) * inv_bin));
+                const std::int32_t qnx = static_cast<std::int32_t>(std::llround(2.0 * static_cast<double>(m.normal.x))) + 2;
+                const std::int32_t qny = static_cast<std::int32_t>(std::llround(2.0 * static_cast<double>(m.normal.y))) + 2;
+                const std::int32_t qnz = static_cast<std::int32_t>(std::llround(2.0 * static_cast<double>(m.normal.z))) + 2;
+                const std::int32_t nkey = (qnx * 5 + qny) * 5 + qnz;
+                const ClusterKey key{ix, iy, iz, nkey, m.body_id};
+                auto it = clusters.find(key);
+                if (it == clusters.end()) {
+                    ClusterAccum acc;
+                    acc.area = a;
+                    acc.px = a * static_cast<double>(m.position_lu.x);
+                    acc.py = a * static_cast<double>(m.position_lu.y);
+                    acc.pz = a * static_cast<double>(m.position_lu.z);
+                    acc.nx = a * static_cast<double>(m.normal.x);
+                    acc.ny = a * static_cast<double>(m.normal.y);
+                    acc.nz = a * static_cast<double>(m.normal.z);
+                    acc.vx = a * static_cast<double>(m.wall_velocity_lu.x);
+                    acc.vy = a * static_cast<double>(m.wall_velocity_lu.y);
+                    acc.vz = a * static_cast<double>(m.wall_velocity_lu.z);
+                    acc.fallback_normal = m.normal;
+                    clusters.emplace(key, acc);
+                } else {
+                    ClusterAccum& acc = it->second;
+                    acc.area += a;
+                    acc.px += a * static_cast<double>(m.position_lu.x);
+                    acc.py += a * static_cast<double>(m.position_lu.y);
+                    acc.pz += a * static_cast<double>(m.position_lu.z);
+                    acc.nx += a * static_cast<double>(m.normal.x);
+                    acc.ny += a * static_cast<double>(m.normal.y);
+                    acc.nz += a * static_cast<double>(m.normal.z);
+                    acc.vx += a * static_cast<double>(m.wall_velocity_lu.x);
+                    acc.vy += a * static_cast<double>(m.wall_velocity_lu.y);
+                    acc.vz += a * static_cast<double>(m.wall_velocity_lu.z);
+                }
+            }
+        }
+
+        if (clusters.size() > config.max_markers) {
+            error = "surface-IBM marker count exceeds culbm_surface_ibm_max_markers";
+            markers.clear();
+            report.markers = 0;
+            return false;
+        }
+
+        std::vector<std::pair<ClusterKey, ClusterAccum>> ordered;
+        ordered.reserve(clusters.size());
+        for (const auto& kv : clusters) ordered.emplace_back(kv.first, kv.second);
+        std::sort(ordered.begin(), ordered.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        markers.reserve(ordered.size());
+        std::uint64_t next_id = 0u;
+        for (const auto& kv : ordered) {
+            const ClusterAccum& acc = kv.second;
+            const double inv_a = 1.0 / acc.area;
+            const double nlen = std::sqrt(acc.nx * acc.nx + acc.ny * acc.ny + acc.nz * acc.nz);
+            const float3 nrm = (nlen > 1.0e-12)
+                ? float3(static_cast<float>(acc.nx / nlen),
+                         static_cast<float>(acc.ny / nlen),
+                         static_cast<float>(acc.nz / nlen))
+                : acc.fallback_normal;
+            Marker out_m;
+            out_m.global_id = next_id++;
+            out_m.position_lu = float3(
+                static_cast<float>(acc.px * inv_a),
+                static_cast<float>(acc.py * inv_a),
+                static_cast<float>(acc.pz * inv_a));
+            out_m.normal = nrm;
+            out_m.area_lu2 = static_cast<float>(acc.area);
+            out_m.wall_velocity_lu = float3(
+                static_cast<float>(acc.vx * inv_a),
+                static_cast<float>(acc.vy * inv_a),
+                static_cast<float>(acc.vz * inv_a));
+            out_m.body_id = kv.first.body_id;
+            markers.push_back(out_m);
+        }
+    } else {
+        if (total_markers > config.max_markers) {
+            error = "surface-IBM marker count exceeds culbm_surface_ibm_max_markers";
+            markers.clear();
+            report.markers = 0;
+            return false;
+        }
+        markers.reserve(total_markers);
+        std::uint64_t next_id = 0u;
+        for (WorkerResult& wr : worker_results) {
+            for (Marker& m : wr.markers) {
+                m.global_id = next_id++;
+                markers.push_back(m);
+            }
         }
     }
 

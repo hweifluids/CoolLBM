@@ -19,16 +19,30 @@ struct BuiltGeometryItem {
     float3 center_lu{};
     float3 velocity_lu{};
     float3 angular_velocity_lu{};
+    bool is_rotating = false;
+    float3 rotation_center_lu{};
+    float3 rotation_axis{0.0f, 0.0f, 1.0f};
+    float omega_lu = 0.0f; // signed rad/coarse-step along rotation_axis
+    double initial_angle_rad = 0.0;
+    std::uint64_t ramp_steps = 0u;
     uchar cell_flag = CELL_SOLID;
     bool use_surface_ibm = false;
+    bool use_curved_wall = false;
+    bool needs_moving_voxels = false;
 };
 
 struct BuiltGeometrySet {
     std::vector<BuiltGeometryItem> items;
-    // Combined solid mesh in coarse lattice coordinates (used by vertical nesting
-    // common-finest rasterization and SurfaceIBM marker generation).
+    // Combined solid mesh in coarse lattice coordinates (all solid items; used for
+    // aerodynamic reference area and diagnostics).
     std::unique_ptr<Mesh> combined_solid_mesh_lu;
     std::unique_ptr<Mesh> combined_ibm_mesh_lu;
+    // Static-only subsets (excluding rotating items) for static rasterization / static IBM.
+    std::unique_ptr<Mesh> combined_static_solid_mesh_lu;
+    std::unique_ptr<Mesh> combined_static_ibm_mesh_lu;
+    bool has_rotating_geometries = false;
+    bool needs_moving_solid_voxels = false;
+    bool has_curved_wall_geometries = false;
 };
 
 // Converts physical/deck coordinates into coarse lattice coordinates where

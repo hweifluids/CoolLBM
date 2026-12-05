@@ -922,8 +922,13 @@ struct NestedVolumetricFace {
                     pair.from_upper, pair.from_lower);
             }
 
-            pair.prepare = gpu::Launch(c.device(), "coollbm_nested_vol_prepare", c_inner_count).push(
-                c.fields().flags, f.fields().flags,
+            pair.prepare = gpu::Launch(c.device(), "coollbm_nested_vol_prepare", c_inner_count);
+            pair.prepare.push(c.fields().flags, f.fields().flags);
+            if (c.fields().sgs_vel_a.size() > 0u) {
+                pair.prepare.push(c.fields().sgs_vel_a, c.fields().sgs_vel_b,
+                                  f.fields().sgs_vel_a, f.fields().sgs_vel_b);
+            }
+            pair.prepare.push(
                 upper_donor[i].nx, upper_donor[i].ny,
                 upper_donor[i].hx, upper_donor[i].hy, c.extent(0u), cp,
                 lower_donor[i].hx, lower_donor[i].hy, f.extent(0u), fp,

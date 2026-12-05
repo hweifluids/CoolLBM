@@ -209,6 +209,9 @@ bool build_geometries(const CoolLBMDeck& deck,
 
     std::vector<const Mesh*> solid_meshes;
     std::vector<const Mesh*> ibm_meshes;
+    std::vector<const Mesh*> static_solid_meshes;
+    std::vector<const Mesh*> static_ibm_meshes;
+    const bool wm_ibm = deck.surface_ibm.enabled && deck.wall_model.enabled && deck.wall_model.surface_ibm;
 
     for (std::size_t i = 0u; i < deck.geometries.size(); ++i) {
         const GeometrySpec& spec = deck.geometries[i];
@@ -225,6 +228,47 @@ bool build_geometries(const CoolLBMDeck& deck,
             static_cast<float>(spec.angular_velocity[0] * deck.resolved_dt),
             static_cast<float>(spec.angular_velocity[1] * deck.resolved_dt),
             static_cast<float>(spec.angular_velocity[2] * deck.resolved_dt));
+        item.is_rotating = spec.is_rotating();
+        item.initial_angle_rad = spec.initial_angle_deg * (kPi / 180.0);
+        if (spec.ramp_steps > 0u) {
+            item.ramp_steps = spec.ramp_steps;
+        } else if (spec.ramp_duration > 0.0) {
+            const double dt = (deck.unit_mode == UnitMode::SI) ? deck.resolved_dt : 1.0;
+            item.ramp_steps = static_cast<std::uint64_t>(std::llround(spec.ramp_duration / std::max(dt, 1.0e-12)));
+        }
+        if (item.is_rotating) {
+            const double dt = (deck.unit_mode == UnitMode::SI) ? deck.resolved_dt : 1.0;
+            if (std::fabs(spec.rpm) > 1.0e-12) {
+                const double ax_len = std::sqrt(
+                    spec.rotation_axis[0] * spec.rotation_axis[0] +
+                    spec.rotation_axis[1] * spec.rotation_axis[1] +
+                    spec.rotation_axis[2] * spec.rotation_axis[2]);
+                item.rotation_axis = ax_len > 1.0e-12
+                    ? float3(static_cast<float>(spec.rotation_axis[0] / ax_len),
+                             static_cast<float>(spec.rotation_axis[1] / ax_len),
+                             static_cast<float>(spec.rotation_axis[2] / ax_len))
+                    : float3(0.0f, 0.0f, 1.0f);
+                const double omega_phys = spec.rpm * (2.0 * kPi / 60.0);
+                item.omega_lu = static_cast<float>(omega_phys * dt);
+            } else {
+                const double mag = std::sqrt(
+                    spec.angular_velocity[0] * spec.angular_velocity[0] +
+                    spec.angular_velocity[1] * spec.angular_velocity[1] +
+                    spec.angular_velocity[2] * spec.angular_velocity[2]);
+                item.rotation_axis = mag > 1.0e-12
+                    ? float3(static_cast<float>(spec.angular_velocity[0] / mag),
+                             static_cast<float>(spec.angular_velocity[1] / mag),
+                             static_cast<float>(spec.angular_velocity[2] / mag))
+                    : float3(0.0f, 0.0f, 1.0f);
+                item.omega_lu = static_cast<float>(mag * dt);
+            }
+            item.needs_moving_voxels = spec.moving_voxels && (item.cell_flag == CELL_SOLID) && (!item.use_surface_ibm || wm_ibm);
+            if (!spec.moving_voxels && item.cell_flag == CELL_SOLID) {
+                item.use_curved_wall = spec.curved_wall.value_or(true);
+            }
+        } else if (item.cell_flag == CELL_SOLID) {
+            item.use_curved_wall = spec.curved_wall.value_or(deck.curved_wall.enabled && !item.use_surface_ibm);
+        }
 
         const bool do_rot = has_nonzero_rotation(spec.rotate_deg);
         const float3x3 rot_mat = do_rot ? make_euler_zyx(spec.rotate_deg) : float3x3(1.0f);
@@ -287,19 +331,33 @@ bool build_geometries(const CoolLBMDeck& deck,
             error = "geometry[" + std::to_string(i) + "]: produced an empty triangle mesh";
             return false;
         }
+        item.rotation_center_lu = spec.has_rotation_center
+            ? phys_to_lattice(spec.rotation_center, deck.origin, deck.resolved_dx)
+            : item.center_lu;
+        if (item.is_rotating) {
+            out.has_rotating_geometries = true;
+            if (item.needs_moving_voxels) out.needs_moving_solid_voxels = true;
+        }
+        if (item.use_curved_wall) {
+            out.has_curved_wall_geometries = true;
+        }
         out.items.push_back(std::move(item));
     }
 
     for (const BuiltGeometryItem& item : out.items) {
         if (item.cell_flag == CELL_SOLID) {
             solid_meshes.push_back(item.mesh_lu.get());
+            if (!item.is_rotating) static_solid_meshes.push_back(item.mesh_lu.get());
         }
         if (item.use_surface_ibm) {
             ibm_meshes.push_back(item.mesh_lu.get());
+            if (!item.is_rotating) static_ibm_meshes.push_back(item.mesh_lu.get());
         }
     }
     out.combined_solid_mesh_lu = merge_meshes(solid_meshes);
     out.combined_ibm_mesh_lu = merge_meshes(ibm_meshes);
+    out.combined_static_solid_mesh_lu = merge_meshes(static_solid_meshes);
+    out.combined_static_ibm_mesh_lu = merge_meshes(static_ibm_meshes);
     return true;
 }
 
@@ -308,28 +366,44 @@ void voxelize_geometries(coollbm::solver::Solver& solver,
                          const BuiltGeometrySet& geometries) {
     for (const BuiltGeometryItem& item : geometries.items) {
         if (!item.mesh_lu) continue;
-        // Snapshot flags before voxelizing if this geometry sets a fixed temperature
-        std::vector<uchar> prior_flags;
+        // Dynamic rotating-voxel bodies are handled by RotatingVoxelRuntime / rotating
+        // SurfaceIBM; rotating bodies with moving_voxels=false keep their static CAD
+        // solid voxelized and enforce tangential surface velocity via CurvedWallRuntime.
+        if (item.is_rotating && (item.needs_moving_voxels || item.use_surface_ibm)) continue;
+        if (item.use_surface_ibm && !deck.wall_model.enabled && !item.use_curved_wall) continue;
+        // Snapshot local subdomain flags before voxelizing if this geometry sets a fixed temperature (O(N_local), zero MPI replica).
+        std::vector<std::vector<uchar>> prior_local_flags;
         const bool apply_temp = deck.thermal_enabled && item.spec && item.spec->temperature.has_value();
         if (apply_temp) {
-            const ulong n = solver.grid().cells();
-            prior_flags.resize(static_cast<std::size_t>(n));
-            for (ulong k = 0u; k < n; ++k) prior_flags[static_cast<std::size_t>(k)] = solver.flags()[k];
+            prior_local_flags.resize(solver.local_count());
+            for (uint d = 0u; d < solver.local_count(); ++d) {
+                const auto& fl_buf = solver.local(d).fields().flags;
+                const uchar* const src = fl_buf.data();
+                const std::size_t cnt = static_cast<std::size_t>(fl_buf.count());
+                prior_local_flags[d].assign(src, src + cnt);
+            }
         }
 
-        solver.voxelize(*item.mesh_lu, item.cell_flag, item.center_lu,
-                        item.velocity_lu, item.angular_velocity_lu);
+        const float3 vox_vel = item.use_curved_wall ? float3(0.0f) : item.velocity_lu;
+        const float3 vox_ang = item.use_curved_wall ? float3(0.0f) : item.angular_velocity_lu;
+        solver.voxelize(*item.mesh_lu, item.cell_flag, item.center_lu, vox_vel, vox_ang);
 
         if (apply_temp) {
             const float t_lbm = (deck.unit_mode == UnitMode::SI)
                 ? units.T(static_cast<float>(*item.spec->temperature))
                 : static_cast<float>(*item.spec->temperature);
-            const ulong n = solver.grid().cells();
-            for (ulong k = 0u; k < n; ++k) {
-                const uchar f = solver.flags()[k];
-                if ((f & item.cell_flag) != 0u && (prior_flags[static_cast<std::size_t>(k)] & item.cell_flag) == 0u) {
-                    solver.flags()[k] = static_cast<uchar>(f | CELL_THERMAL);
-                    solver.temperature()[k] = t_lbm;
+            for (uint d = 0u; d < solver.local_count(); ++d) {
+                auto& sub = solver.local(d);
+                uchar* const fl = sub.fields().flags.data();
+                float* const temp = sub.fields().temperature.data();
+                const std::size_t cnt = static_cast<std::size_t>(sub.fields().flags.count());
+                const auto& prior = prior_local_flags[d];
+                for (std::size_t k = 0u; k < cnt; ++k) {
+                    const uchar f = fl[k];
+                    if ((f & item.cell_flag) != 0u && (prior[k] & item.cell_flag) == 0u) {
+                        fl[k] = static_cast<uchar>(f | CELL_THERMAL);
+                        temp[k] = t_lbm;
+                    }
                 }
             }
         }

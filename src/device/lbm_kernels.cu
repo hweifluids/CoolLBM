@@ -328,9 +328,20 @@ __device__ __forceinline__ void pull_outgoing_populations(const cell_idx_t cell,
   }
 }
 
-// Replace halfway bounce-back at axis-aligned outer ghost walls by specular
-// reflection. For every population travelling into a wall, bounce-back has
-// already returned it in the opposite direction; remap to the specular link.
+// True iff `xyz` is in the 1-cell fluid layer directly adjacent to a global outer boundary face.
+// Uses global coordinates (xyz + origin) so multi-GPU/MPI subdomains with halo=1..2 on split
+// axes never miss outer free-slip walls and never invoke the slow path on interior halo seams.
+__device__ __forceinline__ bool is_near_outer_boundary(const uint3 xyz) {
+  const int xg = (int)xyz.x + kcfg::origin_x;
+  const int yg = (int)xyz.y + kcfg::origin_y;
+  const int zg = (int)xyz.z + kcfg::origin_z;
+  return xg == 1 || xg == (int)kcfg::global_nx - 2 ||
+         yg == 1 || yg == (int)kcfg::global_ny - 2 ||
+         zg == 1 || zg == (int)kcfg::global_nz - 2;
+}
+
+// Replace halfway bounce-back at axis-aligned outer ghost walls by exact
+// bijective specular reflection on both flat faces and 2D/3D outer edges.
 __device__ __forceinline__ void apply_outer_free_slip(const uint3 xyz, const AxisOffsets &o, float *populations,
                                                       const float *outgoing, const uchar *flags,
                                                       const uint direction_count, const bool adiabatic_scalar) {
@@ -340,41 +351,69 @@ __device__ __forceinline__ void apply_outer_free_slip(const uint3 xyz, const Axi
   const uchar wall_tag = (uchar)(CELL_SOLID | CELL_AUX_X);
   const uchar wall_mask = (uchar)(CELL_BOUNDARY_MASK | CELL_AUX_X);
 
-  for (uint q = 1u; q < direction_count; ++q) {
-    const uchar wall_flag = flags[neighbor_cell(o, q)];
-    if ((wall_flag & wall_mask) != wall_tag)
+  const bool has_x = (xg == 1 && (flags[neighbor_cell(o, 2u)] & wall_mask) == wall_tag) ||
+                     (xg == (int)kcfg::global_nx - 2 && (flags[neighbor_cell(o, 1u)] & wall_mask) == wall_tag);
+  const bool has_y = (yg == 1 && (flags[neighbor_cell(o, 4u)] & wall_mask) == wall_tag) ||
+                     (yg == (int)kcfg::global_ny - 2 && (flags[neighbor_cell(o, 3u)] & wall_mask) == wall_tag);
+  const bool has_z = (zg == 1 && (flags[neighbor_cell(o, 6u)] & wall_mask) == wall_tag) ||
+                     (zg == (int)kcfg::global_nz - 2 && (flags[neighbor_cell(o, 5u)] & wall_mask) == wall_tag);
+  if (!(has_x || has_y || has_z))
+    return;
+
+  for (uint r = 1u; r < direction_count; ++r) {
+    const uint opp_r = (r & 1u) ? (r + 1u) : (r - 1u);
+    const uchar src_flag = flags[neighbor_cell(o, opp_r)];
+    if ((src_flag & wall_mask) != wall_tag)
       continue;
-    if (adiabatic_scalar && (wall_flag & CELL_THERMAL))
+    if (adiabatic_scalar && (src_flag & CELL_THERMAL))
       continue;
 
-    const int cx = vel_cx(q);
-    const int cy = vel_cy(q);
-    const int cz = vel_cz(q);
-    const bool flip_x = (cx < 0 && xg == 1 && (flags[neighbor_cell(o, 2u)] & wall_mask) == wall_tag) ||
-                        (cx > 0 && xg == (int)kcfg::global_nx - 2 &&
-                         (flags[neighbor_cell(o, 1u)] & wall_mask) == wall_tag);
-    const bool flip_y = (cy < 0 && yg == 1 && (flags[neighbor_cell(o, 4u)] & wall_mask) == wall_tag) ||
-                        (cy > 0 && yg == (int)kcfg::global_ny - 2 &&
-                         (flags[neighbor_cell(o, 3u)] & wall_mask) == wall_tag);
-    const bool flip_z = (cz < 0 && zg == 1 && (flags[neighbor_cell(o, 6u)] & wall_mask) == wall_tag) ||
-                        (cz > 0 && zg == (int)kcfg::global_nz - 2 &&
-                         (flags[neighbor_cell(o, 5u)] & wall_mask) == wall_tag);
-    if (!(flip_x || flip_y || flip_z))
-      continue;
-
-    const int rx = flip_x ? -cx : cx;
-    const int ry = flip_y ? -cy : cy;
-    const int rz = flip_z ? -cz : cz;
-    uint reflected = 0u;
+    const int rx = vel_cx(r);
+    const int ry = vel_cy(r);
+    const int rz = vel_cz(r);
+    const int qx = has_x ? -rx : rx;
+    const int qy = has_y ? -ry : ry;
+    const int qz = has_z ? -rz : rz;
+    uint src_q = 0u;
     for (uint k = 1u; k < direction_count; ++k) {
-      if (vel_cx(k) == rx && vel_cy(k) == ry && vel_cz(k) == rz) {
-        reflected = k;
+      if (vel_cx(k) == qx && vel_cy(k) == qy && vel_cz(k) == qz) {
+        src_q = k;
         break;
       }
     }
-    if (reflected != 0u)
-      populations[reflected] = outgoing[q];
+    if (src_q != 0u)
+      populations[r] = outgoing[src_q];
   }
+}
+
+struct FreeSlipState {
+  float f[kcfg::q_mom];
+};
+
+// Out-of-line by-value wrapper keeps bulk fluid threads in stream_collide
+// 100% free of outgoing[27] local-memory register spills.
+__device__ __noinline__ FreeSlipState apply_outer_free_slip_mom_slow(const cell_idx_t n, const uint3 xyz,
+                                                                     const AxisOffsets o, const ddf_elem_t *fi,
+                                                                     const uchar *flags, const bool odd_step,
+                                                                     FreeSlipState st) {
+  float outgoing[kcfg::q_mom];
+  outgoing[0] = st.f[0];
+  pull_outgoing_populations(n, o, fi, kcfg::q_mom, odd_step, outgoing);
+  apply_outer_free_slip(xyz, o, st.f, outgoing, flags, kcfg::q_mom, false);
+  return st;
+}
+
+__device__ __forceinline__ void apply_outer_free_slip_mom(const cell_idx_t n, const uint3 xyz, const AxisOffsets &o,
+                                                          const ddf_elem_t *fi, const uchar *flags,
+                                                          const bool odd_step, float *fhn) {
+  FreeSlipState st;
+#pragma unroll
+  for (uint q = 0u; q < kcfg::q_mom; ++q)
+    st.f[q] = fhn[q];
+  st = apply_outer_free_slip_mom_slow(n, xyz, o, fi, flags, odd_step, st);
+#pragma unroll
+  for (uint q = 0u; q < kcfg::q_mom; ++q)
+    fhn[q] = st.f[q];
 }
 #endif
 
@@ -503,6 +542,269 @@ extern "C" __global__ void update_temperature_outlet(const ddf_elem_t *gi, float
 }
 #endif
 
+#ifdef EQUILIBRIUM_BOUNDARIES
+// Zero-gradient velocity update for outer pressure boundaries (CELL_EQUILIBRIUM | CELL_AUX_X).
+// Reconstructs velocity from the 1-cell inward interior neighbor's streamed populations
+// and updates u[n] while preserving the prescribed static density rho[n].
+extern "C" __global__ void update_pressure_boundaries(const ddf_elem_t *fi, float *u, const uchar *flags,
+                                                      const ulong t, const uint face_mask, const uint face_id) {
+  const ulong flat = (ulong)cuda_global_thread_id(0);
+  const uint axis = face_id >> 1u;
+  const ulong area = (axis == 0u) ? (ulong)kcfg::area_x
+                   : (axis == 1u) ? (ulong)kcfg::area_y
+                                  : (ulong)kcfg::area_z;
+  if (flat >= area)
+    return;
+  const int plane_i = face_id == 0u ? kcfg::west_x
+                    : face_id == 1u ? kcfg::east_x
+                    : face_id == 2u ? kcfg::south_y
+                    : face_id == 3u ? kcfg::north_y
+                    : face_id == 4u ? (-kcfg::origin_z)
+                                    : kcfg::top_z;
+  const uint limit = (axis == 0u) ? kcfg::nx : ((axis == 1u) ? kcfg::ny : kcfg::nz);
+  if (plane_i < 0 || plane_i >= (int)limit)
+    return;
+
+  uint3 xyz;
+  if (axis == 0u) {
+    xyz = make_uint3((uint)plane_i, (uint)(flat % (ulong)kcfg::ny), (uint)(flat / (ulong)kcfg::ny));
+  } else if (axis == 1u) {
+    xyz = make_uint3((uint)(flat % (ulong)kcfg::nx), (uint)plane_i, (uint)(flat / (ulong)kcfg::nx));
+  } else {
+    xyz = make_uint3((uint)(flat % (ulong)kcfg::nx), (uint)(flat / (ulong)kcfg::nx), (uint)plane_i);
+  }
+  if (is_halo_coord(xyz))
+    return;
+  const cell_idx_t n = cell_linear(xyz);
+  const uchar flagsn = flags[n];
+  if ((flagsn & (CELL_BOUNDARY_MASK | CELL_AUX_X)) != (CELL_EQUILIBRIUM | CELL_AUX_X))
+    return;
+
+  const int xg = (int)xyz.x + kcfg::origin_x;
+  const int yg = (int)xyz.y + kcfg::origin_y;
+  const int zg = (int)xyz.z + kcfg::origin_z;
+  const bool west   = (face_mask & 1u)  != 0u && xg == 0;
+  const bool east   = (face_mask & 2u)  != 0u && xg == (int)kcfg::global_nx - 1;
+  const bool south  = (face_mask & 4u)  != 0u && yg == 0;
+  const bool north  = (face_mask & 8u)  != 0u && yg == (int)kcfg::global_ny - 1;
+  const bool bottom = (face_mask & 16u) != 0u && zg == 0;
+  const bool top    = (face_mask & 32u) != 0u && zg == (int)kcfg::global_nz - 1;
+  const int face_hits = (int)west + (int)east + (int)south + (int)north + (int)bottom + (int)top;
+  // Keep edge/corner intersections pinned at ambient rest to prevent perpendicular face-jet collisions.
+  if (face_hits != 1)
+    return;
+
+  const int ix = (int)xyz.x + (west ? 1 : 0) - (east ? 1 : 0);
+  const int iy = (int)xyz.y + (south ? 1 : 0) - (north ? 1 : 0);
+  const int iz = (int)xyz.z + (bottom ? 1 : 0) - (top ? 1 : 0);
+  if (ix < 0 || ix >= (int)kcfg::nx || iy < 0 || iy >= (int)kcfg::ny || iz < 0 || iz >= (int)kcfg::nz)
+    return;
+  const uint3 inner_xyz = make_uint3((uint)ix, (uint)iy, (uint)iz);
+  if (is_halo_coord(inner_xyz))
+    return;
+  const cell_idx_t inner = cell_linear(inner_xyz);
+  const uchar flags_inner = flags[inner];
+  const uchar inner_bo = flags_inner & CELL_BOUNDARY_MASK;
+  if (inner_bo == CELL_SOLID || inner_bo == CELL_EQUILIBRIUM || (flags_inner & CELL_GAS) != 0u)
+    return;
+
+  const AxisOffsets inner_o = make_axis_offsets(inner_xyz);
+  const bool odd_step = (t & 1ull) != 0ull;
+  float fhn[kcfg::q_mom];
+  pull_populations(inner, inner_o, fi, kcfg::q_mom, odd_step, fhn);
+#ifdef FREE_SLIP_BOUNDARIES
+  if (is_near_outer_boundary(inner_xyz)) {
+    apply_outer_free_slip_mom(inner, inner_xyz, inner_o, fi, flags, odd_step, fhn);
+  }
+#endif
+  float rho_in, ux_in, uy_in, uz_in;
+  reconstruct_moments(fhn, &rho_in, &ux_in, &uy_in, &uz_in);
+
+  // Normal-only zero-gradient velocity: eliminates tangential shear-pumping at outer faces
+  // while permitting zero-back-pressure outflow and normal ambient entrainment.
+  const float nx_out = (east ? 1.0f : 0.0f) - (west ? 1.0f : 0.0f);
+  const float ny_out = (north ? 1.0f : 0.0f) - (south ? 1.0f : 0.0f);
+  const float nz_out = (top ? 1.0f : 0.0f) - (bottom ? 1.0f : 0.0f);
+  const float u_out = ux_in * nx_out + uy_in * ny_out + uz_in * nz_out;
+  const float ux_tgt = u_out * nx_out;
+  const float uy_tgt = u_out * ny_out;
+  const float uz_tgt = u_out * nz_out;
+
+  const float u_cap = 0.25f;
+  const float ux_old = u[n];
+  const float uy_old = u[kcfg::cells + (ulong)n];
+  const float uz_old = u[2ull * kcfg::cells + (ulong)n];
+  u[n] = cuda_clamp(0.5f * (ux_old + ux_tgt), -u_cap, u_cap);
+  u[kcfg::cells + (ulong)n] = cuda_clamp(0.5f * (uy_old + uy_tgt), -u_cap, u_cap);
+  u[2ull * kcfg::cells + (ulong)n] = cuda_clamp(0.5f * (uz_old + uz_tgt), -u_cap, u_cap);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Rotating rigid-body descriptors & moving solid bounce-back (MOVING_SOLID_VOXELS)
+// ---------------------------------------------------------------------------
+
+struct RotatingBodyDeviceState {
+  float pivot_x, pivot_y, pivot_z;
+  float omega_x, omega_y, omega_z;
+  float lin_vx, lin_vy, lin_vz;
+  float r00, r01, r02, r10, r11, r12, r20, r21, r22;
+  float rt00, rt01, rt02, rt10, rt11, rt12, rt20, rt21, rt22;
+  float sdf_origin_x, sdf_origin_y, sdf_origin_z;
+  float sdf_inv_step;
+  uint sdf_nx, sdf_ny, sdf_nz;
+  uint flags;
+  float temperature_lbm;
+  ulong sdf_offset;
+  int swept_x0, swept_y0, swept_z0;
+  int swept_x1, swept_y1, swept_z1;
+};
+
+#ifdef MOVING_SOLID_VOXELS
+__device__ __forceinline__ bool is_moving_solid(const uchar flag) {
+  return (flag & (CELL_BOUNDARY_MASK | CELL_SOLID_MOVING)) == (CELL_SOLID | CELL_SOLID_MOVING);
+}
+
+__device__ __forceinline__ uint moving_solid_body_index(const uchar nb_flag, const float px, const float py,
+                                                        const float pz, const RotatingBodyDeviceState *bodies,
+                                                        const uint body_count) {
+  const uint slot = ((uint)(nb_flag & CELL_SOLID_BODY_MASK)) >> CELL_SOLID_BODY_SHIFT;
+  if (slot < 3u && slot < body_count)
+    return slot;
+  for (uint b = 3u; b < body_count; ++b) {
+    const RotatingBodyDeviceState &st = bodies[b];
+    if (px >= (float)st.swept_x0 - 1.5f && px <= (float)st.swept_x1 + 1.5f &&
+        py >= (float)st.swept_y0 - 1.5f && py <= (float)st.swept_y1 + 1.5f &&
+        pz >= (float)st.swept_z0 - 1.5f && pz <= (float)st.swept_z1 + 1.5f)
+      return b;
+  }
+  return body_count > 0u ? (body_count - 1u) : 0u;
+}
+
+__device__ __forceinline__ float3 eval_body_velocity_at(const RotatingBodyDeviceState &st, const float px,
+                                                        const float py, const float pz) {
+  const float rx = px - st.pivot_x;
+  const float ry = py - st.pivot_y;
+  const float rz = pz - st.pivot_z;
+  const float vx = st.lin_vx + fmaf(st.omega_y, rz, -st.omega_z * ry);
+  const float vy = st.lin_vy + fmaf(st.omega_z, rx, -st.omega_x * rz);
+  const float vz = st.lin_vz + fmaf(st.omega_x, ry, -st.omega_y * rx);
+  const float ulim = 0.5f * kcfg::cs;
+  return make_float3(cuda_clamp(vx, -ulim, ulim), cuda_clamp(vy, -ulim, ulim), cuda_clamp(vz, -ulim, ulim));
+}
+
+__device__ __forceinline__ float3 eval_moving_solid_velocity(const uchar nb_flag, const float px, const float py,
+                                                             const float pz, const RotatingBodyDeviceState *bodies,
+                                                             const uint body_count) {
+  if (bodies == nullptr || body_count == 0u)
+    return make_float3(0.0f, 0.0f, 0.0f);
+  const uint b = moving_solid_body_index(nb_flag, px, py, pz, bodies, body_count);
+  return eval_body_velocity_at(bodies[b], px, py, pz);
+}
+
+struct MovingBBState {
+  float f[kcfg::q_mom];
+};
+
+// Exact 1-step Ladd moving halfway bounce-back on links touching a moving solid
+// neighbor. Passed by value inside the rare CELL_RT_MOVING_ADJ branch so bulk
+// fluid threads keep fhn[] 100% in registers with zero local-memory spills.
+__device__ __noinline__ MovingBBState apply_moving_solid_bb_slow(const cell_idx_t cell, const uint3 xyz,
+                                                                 const AxisOffsets o, const ddf_elem_t *fi,
+                                                                 const uchar *flags, const bool odd_step,
+                                                                 const RotatingBodyDeviceState *bodies,
+                                                                 const uint body_count, float *mem_reaction,
+                                                                 MovingBBState state) {
+  const float gx = (float)((int)xyz.x + kcfg::origin_x);
+  const float gy = (float)((int)xyz.y + kcfg::origin_y);
+  const float gz = (float)((int)xyz.z + kcfg::origin_z);
+  float rfx = 0.0f, rfy = 0.0f, rfz = 0.0f;
+  float rtx = 0.0f, rty = 0.0f, rtz = 0.0f;
+
+#pragma unroll
+  for (uint q = 1u; q < kcfg::q_mom; q += 2u) {
+    const cell_idx_t jp = neighbor_cell(o, q);
+    const cell_idx_t jm = neighbor_cell(o, q + 1u);
+    const uchar fp = flags[jp];
+    const uchar fm = flags[jm];
+    const float cx = (float)vel_cx(q);
+    const float cy = (float)vel_cy(q);
+    const float cz = (float)vel_cz(q);
+    const float wq6 = 6.0f * mom_weight(q);
+
+    if (is_moving_solid(fp)) {
+      const uint slot_out_p = odd_step ? q : (q + 1u);
+      const float f_out = ddf_load(fi, ddf_slot(jp, slot_out_p));
+      const float mx = gx + 0.5f * cx;
+      const float my = gy + 0.5f * cy;
+      const float mz = gz + 0.5f * cz;
+      const float3 uw = eval_moving_solid_velocity(fp, mx, my, mz, bodies, body_count);
+      const float c_dot_u = fmaf(cx, uw.x, fmaf(cy, uw.y, cz * uw.z));
+      const float shift = wq6 * c_dot_u;
+      state.f[q + 1u] = f_out - shift;
+      if (mem_reaction != nullptr) {
+        const float mag = 2.0f * f_out - shift;
+        const float dfx = mag * cx;
+        const float dfy = mag * cy;
+        const float dfz = mag * cz;
+        rfx += dfx;
+        rfy += dfy;
+        rfz += dfz;
+        rtx += fmaf(my, dfz, -mz * dfy);
+        rty += fmaf(mz, dfx, -mx * dfz);
+        rtz += fmaf(mx, dfy, -my * dfx);
+      }
+    }
+    if (is_moving_solid(fm)) {
+      const uint slot_out_m = odd_step ? (q + 1u) : q;
+      const float f_out = ddf_load(fi, ddf_slot(cell, slot_out_m));
+      const float mx = gx - 0.5f * cx;
+      const float my = gy - 0.5f * cy;
+      const float mz = gz - 0.5f * cz;
+      const float3 uw = eval_moving_solid_velocity(fm, mx, my, mz, bodies, body_count);
+      const float c_dot_u = fmaf(cx, uw.x, fmaf(cy, uw.y, cz * uw.z));
+      const float shift = wq6 * c_dot_u;
+      state.f[q] = f_out + shift;
+      if (mem_reaction != nullptr) {
+        const float mag = 2.0f * f_out + shift;
+        const float dfx = -mag * cx;
+        const float dfy = -mag * cy;
+        const float dfz = -mag * cz;
+        rfx += dfx;
+        rfy += dfy;
+        rfz += dfz;
+        rtx += fmaf(my, dfz, -mz * dfy);
+        rty += fmaf(mz, dfx, -mx * dfz);
+        rtz += fmaf(mx, dfy, -my * dfx);
+      }
+    }
+  }
+  if (mem_reaction != nullptr && (rfx != 0.0f || rfy != 0.0f || rfz != 0.0f)) {
+    atomicAdd(&mem_reaction[0], rfx);
+    atomicAdd(&mem_reaction[1], rfy);
+    atomicAdd(&mem_reaction[2], rfz);
+    atomicAdd(&mem_reaction[3], rtx);
+    atomicAdd(&mem_reaction[4], rty);
+    atomicAdd(&mem_reaction[5], rtz);
+  }
+  return state;
+}
+
+__device__ __forceinline__ void apply_moving_solid_bb(const cell_idx_t cell, const uint3 xyz, const AxisOffsets &o,
+                                                      const ddf_elem_t *fi, const uchar *flags, const bool odd_step,
+                                                      const RotatingBodyDeviceState *bodies, const uint body_count,
+                                                      float *mem_reaction, float *fhn) {
+  MovingBBState st;
+#pragma unroll
+  for (uint q = 0u; q < kcfg::q_mom; ++q)
+    st.f[q] = fhn[q];
+  st = apply_moving_solid_bb_slow(cell, xyz, o, fi, flags, odd_step, bodies, body_count, mem_reaction, st);
+#pragma unroll
+  for (uint q = 0u; q < kcfg::q_mom; ++q)
+    fhn[q] = st.f[q];
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Equilibrium wall-stress models (link-wise bounce-back and SurfaceIBM core)
 // ---------------------------------------------------------------------------
@@ -530,7 +832,12 @@ __device__ __forceinline__ constexpr uint wall_model_reverse(const uint q) { ret
 
 #if defined(D3Q27)
 __device__ __forceinline__ void wall_model_corner_swap(const uint faces, float *fhn, const AxisOffsets &o,
-                                                       const uchar *flags, float *dp) {
+                                                       const uchar *flags, float *dp
+#ifdef MOVING_SOLID_VOXELS
+                                                       , const float3 face_uw[6], const uint moving_faces,
+                                                       float dp_mov[6][3]
+#endif
+) {
   const uint corner_face[12] = {0u, 0u, 1u, 1u, 2u, 2u, 3u, 3u, 4u, 4u, 5u, 5u};
   const uint corner_P[12] = {25u, 24u, 19u, 21u, 23u, 26u, 19u, 21u, 21u, 26u, 19u, 23u};
   const uint corner_M[12] = {20u, 22u, 26u, 23u, 20u, 22u, 24u, 25u, 20u, 24u, 22u, 25u};
@@ -552,12 +859,36 @@ __device__ __forceinline__ void wall_model_corner_swap(const uint faces, float *
     const uint P = corner_P[q], M = corner_M[q];
     if (((candidate >> q) & 1u) == 0u || (shared & ((1u << (P - 19u)) | (1u << (M - 19u)))) != 0u)
       continue;
-    const float a = fhn[M], b = fhn[P];
+    const float dx = (float)(vel_cx(P) - vel_cx(M));
+    const float dy = (float)(vel_cy(P) - vel_cy(M));
+    const float dz = (float)(vel_cz(P) - vel_cz(M));
+    const float a_old = fhn[M], b_old = fhn[P];
+#ifdef MOVING_SOLID_VOXELS
+    const uint cf = corner_face[q];
+    const float3 uw = face_uw[cf];
+    const float du_tang = ((moving_faces >> cf) & 1u) != 0u
+                              ? (3.0f * kcfg::wc * fmaf(dx, uw.x, fmaf(dy, uw.y, dz * uw.z)))
+                              : 0.0f;
+    const float a = a_old + du_tang;
+    const float b = b_old - du_tang;
     fhn[P] = a;
     fhn[M] = b;
-    dp[0] += (a - b) * (float)(vel_cx(P) - vel_cx(M));
-    dp[1] += (a - b) * (float)(vel_cy(P) - vel_cy(M));
-    dp[2] += (a - b) * (float)(vel_cz(P) - vel_cz(M));
+    const float diff = a - b_old;
+    dp[0] += diff * dx;
+    dp[1] += diff * dy;
+    dp[2] += diff * dz;
+    if (((moving_faces >> cf) & 1u) != 0u) {
+      dp_mov[cf][0] += diff * dx;
+      dp_mov[cf][1] += diff * dy;
+      dp_mov[cf][2] += diff * dz;
+    }
+#else
+    fhn[P] = a_old;
+    fhn[M] = b_old;
+    dp[0] += (a_old - b_old) * dx;
+    dp[1] += (a_old - b_old) * dy;
+    dp[2] += (a_old - b_old) * dz;
+#endif
   }
 }
 #endif
@@ -569,7 +900,12 @@ struct WallModelState {
 
 __device__ __noinline__ WallModelState apply_wall_model_slow(const uint faces, WallModelState state,
                                                              const AxisOffsets o, const uchar *flags,
-                                                             const uint ibm_face_mask, const float rhon) {
+                                                             const uint ibm_face_mask, const float rhon
+#ifdef MOVING_SOLID_VOXELS
+                                                             , const uint3 xyz, const RotatingBodyDeviceState *bodies,
+                                                             const uint body_count, float *mem_reaction
+#endif
+) {
   float *fhn = state.f;
   const uint ibm_faces = faces & ibm_face_mask;
   const uint pair_face[12] = {0u, 0u, 1u, 1u, 2u, 2u, 3u, 3u, 4u, 4u, 5u, 5u};
@@ -596,16 +932,62 @@ __device__ __noinline__ WallModelState apply_wall_model_slow(const uint faces, W
   if (active == 0u)
     return state;
 
+#ifdef MOVING_SOLID_VOXELS
+  const float gx = (float)((int)xyz.x + kcfg::origin_x);
+  const float gy = (float)((int)xyz.y + kcfg::origin_y);
+  const float gz = (float)((int)xyz.z + kcfg::origin_z);
+  const cell_idx_t face_nb[6] = {
+      o.xp + o.y0 + o.z0, o.xm + o.y0 + o.z0,
+      o.x0 + o.yp + o.z0, o.x0 + o.ym + o.z0,
+      o.x0 + o.y0 + o.zp, o.x0 + o.y0 + o.zm};
+  const float face_dx[6] = {0.5f, -0.5f, 0.0f, 0.0f, 0.0f, 0.0f};
+  const float face_dy[6] = {0.0f, 0.0f, 0.5f, -0.5f, 0.0f, 0.0f};
+  const float face_dz[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.5f, -0.5f};
+  float3 face_uw[6];
+  float dp_mov[6][3];
+  uint moving_faces = 0u;
+#pragma unroll
+  for (uint f = 0u; f < 6u; ++f) {
+    dp_mov[f][0] = 0.0f;
+    dp_mov[f][1] = 0.0f;
+    dp_mov[f][2] = 0.0f;
+    const uchar nf = flags[face_nb[f]];
+    if (((faces >> f) & 1u) != 0u && is_moving_solid(nf)) {
+      moving_faces |= (1u << f);
+      face_uw[f] = eval_moving_solid_velocity(nf, gx + face_dx[f], gy + face_dy[f], gz + face_dz[f], bodies, body_count);
+    } else {
+      face_uw[f] = make_float3(0.0f, 0.0f, 0.0f);
+    }
+  }
+#endif
+
   float dp[3] = {0.0f, 0.0f, 0.0f};
 #pragma unroll
   for (uint q = 0u; q < 12u; ++q) {
     if (((active >> q) & 1u) == 0u)
       continue;
     const uint P = pair_P[q], M = pair_M[q];
-    const float a = fhn[M], b = fhn[P];
+    const float a_old = fhn[M], b_old = fhn[P];
+#ifdef MOVING_SOLID_VOXELS
+    const uint f = pair_face[q];
+    const uint b_axis = pair_b[q];
+    const float uwb = ((moving_faces >> f) & 1u) != 0u
+                          ? (b_axis == 0u ? face_uw[f].x : (b_axis == 1u ? face_uw[f].y : face_uw[f].z))
+                          : 0.0f;
+    const float tang_shift = 6.0f * kcfg::we * uwb;
+    const float a = a_old + tang_shift;
+    const float b = b_old - tang_shift;
     fhn[P] = a;
     fhn[M] = b;
-    dp[pair_b[q]] += 2.0f * (a - b);
+    const float dpb = 2.0f * (a - b_old);
+    dp[b_axis] += dpb;
+    if (((moving_faces >> f) & 1u) != 0u)
+      dp_mov[f][b_axis] += dpb;
+#else
+    fhn[P] = a_old;
+    fhn[M] = b_old;
+    dp[pair_b[q]] += 2.0f * (a_old - b_old);
+#endif
   }
 #if defined(D3Q27)
   {
@@ -613,7 +995,11 @@ __device__ __noinline__ WallModelState apply_wall_model_slow(const uint faces, W
 #pragma unroll
     for (uint f = 0u; f < 6u; ++f)
       edge_faces |= (uint)((active & (3u << (2u * f))) != 0u) << f;
+#ifdef MOVING_SOLID_VOXELS
+    wall_model_corner_swap(edge_faces, fhn, o, flags, dp, face_uw, moving_faces, dp_mov);
+#else
     wall_model_corner_swap(edge_faces, fhn, o, flags, dp);
+#endif
   }
 #endif
   const float rho_inv = 1.0f / rhon;
@@ -625,9 +1011,18 @@ __device__ __noinline__ WallModelState apply_wall_model_slow(const uint faces, W
     if ((active & (3u << (2u * f))) == 0u || ((ibm_faces >> f) & 1u) != 0u)
       continue;
     const uint a = f >> 1;
-    const float ut = a == 0u ? sqrtf(usy * usy + usz * usz)
-                   : a == 1u ? sqrtf(usx * usx + usz * usz)
-                             : sqrtf(usx * usx + usy * usy);
+#ifdef MOVING_SOLID_VOXELS
+    const float rx = usx - face_uw[f].x;
+    const float ry = usy - face_uw[f].y;
+    const float rz = usz - face_uw[f].z;
+#else
+    const float rx = usx;
+    const float ry = usy;
+    const float rz = usz;
+#endif
+    const float ut = a == 0u ? sqrtf(ry * ry + rz * rz)
+                   : a == 1u ? sqrtf(rx * rx + rz * rz)
+                             : sqrtf(rx * rx + ry * ry);
     const float k = rhon * (f == 5u ? wall_model_stress_factor(ut, kcfg::wm_smooth_h, kcfg::wm_cd_h)
                                     : wall_model_stress_factor(ut, kcfg::wm_smooth_v, kcfg::wm_cd_v));
 #pragma unroll
@@ -635,12 +1030,47 @@ __device__ __noinline__ WallModelState apply_wall_model_slow(const uint faces, W
       if (((active >> q) & 1u) == 0u)
         continue;
       const uint b = pair_b[q];
-      const float T = k * (b == 0u ? usx : b == 1u ? usy : usz);
+      const float T = k * (b == 0u ? rx : b == 1u ? ry : rz);
       fhn[pair_P[q]] -= 0.5f * T;
       fhn[pair_M[q]] += 0.5f * T;
       dp[b] -= T;
+#ifdef MOVING_SOLID_VOXELS
+      if (((moving_faces >> f) & 1u) != 0u)
+        dp_mov[f][b] -= T;
+#endif
     }
   }
+#ifdef MOVING_SOLID_VOXELS
+  if (mem_reaction != nullptr && moving_faces != 0u) {
+    float rfx = 0.0f, rfy = 0.0f, rfz = 0.0f;
+    float rtx = 0.0f, rty = 0.0f, rtz = 0.0f;
+#pragma unroll
+    for (uint f = 0u; f < 6u; ++f) {
+      if (((moving_faces >> f) & 1u) == 0u)
+        continue;
+      const float dfx = -dp_mov[f][0];
+      const float dfy = -dp_mov[f][1];
+      const float dfz = -dp_mov[f][2];
+      const float mx = gx + face_dx[f];
+      const float my = gy + face_dy[f];
+      const float mz = gz + face_dz[f];
+      rfx += dfx;
+      rfy += dfy;
+      rfz += dfz;
+      rtx += fmaf(my, dfz, -mz * dfy);
+      rty += fmaf(mz, dfx, -mx * dfz);
+      rtz += fmaf(mx, dfy, -my * dfx);
+    }
+    if (rfx != 0.0f || rfy != 0.0f || rfz != 0.0f) {
+      atomicAdd(&mem_reaction[0], rfx);
+      atomicAdd(&mem_reaction[1], rfy);
+      atomicAdd(&mem_reaction[2], rfz);
+      atomicAdd(&mem_reaction[3], rtx);
+      atomicAdd(&mem_reaction[4], rty);
+      atomicAdd(&mem_reaction[5], rtz);
+    }
+  }
+#endif
   state.ux = fmaf(dp[0], rho_inv, state.ux);
   state.uy = fmaf(dp[1], rho_inv, state.uy);
   state.uz = fmaf(dp[2], rho_inv, state.uz);
@@ -649,7 +1079,12 @@ __device__ __noinline__ WallModelState apply_wall_model_slow(const uint faces, W
 
 __device__ __forceinline__ void apply_wall_model_core(float *fhn, const AxisOffsets &o, const uchar *flags,
                                                       const uint ibm_face_mask, const float rhon, float *uxn,
-                                                      float *uyn, float *uzn) {
+                                                      float *uyn, float *uzn
+#ifdef MOVING_SOLID_VOXELS
+                                                      , const uint3 xyz, const RotatingBodyDeviceState *bodies,
+                                                      const uint body_count, float *mem_reaction
+#endif
+) {
   const uint faces = (uint)wall_model_solid(flags[o.xp + o.y0 + o.z0]) |
                      ((uint)wall_model_solid(flags[o.xm + o.y0 + o.z0]) << 1) |
                      ((uint)wall_model_solid(flags[o.x0 + o.yp + o.z0]) << 2) |
@@ -665,7 +1100,11 @@ __device__ __forceinline__ void apply_wall_model_core(float *fhn, const AxisOffs
   state.ux = *uxn;
   state.uy = *uyn;
   state.uz = *uzn;
+#ifdef MOVING_SOLID_VOXELS
+  state = apply_wall_model_slow(faces, state, o, flags, ibm_face_mask, rhon, xyz, bodies, body_count, mem_reaction);
+#else
   state = apply_wall_model_slow(faces, state, o, flags, ibm_face_mask, rhon);
+#endif
 #pragma unroll
   for (uint q = 0u; q < kcfg::q_mom; ++q)
     fhn[q] = state.f[q];
@@ -679,32 +1118,11 @@ __device__ __forceinline__ void apply_wall_model_core(float *fhn, const AxisOffs
 // Smagorinsky-Lilly subgrid model (with optional near-wall mixing length)
 // ---------------------------------------------------------------------------
 
-#ifdef SUBGRID
-#ifdef WALL_MODEL_SGS
-__device__ __forceinline__ float subgrid_prefactor_at(const uint3 xyz, const ushort *wall_model_surface) {
-  const uint zs = (uint)wall_model_surface[xyz.x + xyz.y * kcfg::nx];
-  const float zw = (float)((int)xyz.z + kcfg::origin_z - (int)zs) + 0.5f;
-  if (zs == 0xFFFFu || zw <= 0.0f || zw >= kcfg::wm_sgs_layers)
-    return kcfg::sgs_prefactor;
-  return fmaxf(kcfg::sgs_prefactor, 25.4558441f * square_f(kcfg::wm_kappa * zw));
-}
-#endif
-
-__device__ __forceinline__ float compute_subgrid_tau_eff(const float *f, const float rho, const float ux,
-                                                         const float uy, const float uz, const float fx,
-                                                         const float fy, const float fz, const float prefactor) {
-#ifdef SUBGRID_FIXED_EDDY_VISCOSITY
-  (void)f;
-  (void)rho;
-  (void)ux;
-  (void)uy;
-  (void)uz;
-  (void)fx;
-  (void)fy;
-  (void)fz;
-  (void)prefactor;
-  return kcfg::tau + 3.0f * kcfg::sgs_fixed_nu_t;
-#else
+// Local non-equilibrium stress (Smagorinsky-Lilly Q-norm) relaxation time.
+// Shared by Smagorinsky bulk SGS and Mode-B curved-wall boundary regularization.
+__device__ __forceinline__ float compute_neq_stress_tau(const float *f, const float rho, const float ux,
+                                                        const float uy, const float uz, const float fx,
+                                                        const float fy, const float fz, const float prefactor) {
   const float shifted_p = (rho - 1.0f) * 0.3333333333333333f;
   float Hxx = f[1] + f[2] + f[7] + f[8] + f[9] + f[10] + f[13] + f[14] + f[15] + f[16] -
               fmaf(rho, ux * ux, shifted_p);
@@ -732,12 +1150,223 @@ __device__ __forceinline__ float compute_subgrid_tau_eff(const float *f, const f
   Hxy = fmaf(0.5f, fmaf(ux, fy, uy * fx), Hxy);
   Hxz = fmaf(0.5f, fmaf(ux, fz, uz * fx), Hxz);
   Hyz = fmaf(0.5f, fmaf(uy, fz, uz * fy), Hyz);
+#else
+  (void)fx;
+  (void)fy;
+  (void)fz;
 #endif
   const float Q = square_f(Hxx) + square_f(Hyy) + square_f(Hzz) +
                   2.0f * (square_f(Hxy) + square_f(Hxz) + square_f(Hyz));
   return 0.5f * (kcfg::tau + sqrtf(square_f(kcfg::tau) + prefactor * sqrtf(Q) / rho));
+}
+
+#ifdef SUBGRID
+#ifdef WALL_MODEL_SGS
+__device__ __forceinline__ float subgrid_prefactor_at(const uint3 xyz, const ushort *wall_model_surface) {
+  const uint zs = (uint)wall_model_surface[xyz.x + xyz.y * kcfg::nx];
+  const float zw = (float)((int)xyz.z + kcfg::origin_z - (int)zs) + 0.5f;
+  if (zs == 0xFFFFu || zw <= 0.0f || zw >= kcfg::wm_sgs_layers)
+    return kcfg::sgs_prefactor;
+  return fmaxf(kcfg::sgs_prefactor, 25.4558441f * square_f(kcfg::wm_kappa * zw));
+}
+#endif
+
+__device__ __forceinline__ float compute_subgrid_tau_eff(const float *f, const float rho, const float ux,
+                                                         const float uy, const float uz, const float fx,
+                                                         const float fy, const float fz, const float prefactor) {
+#ifdef SUBGRID_FIXED_EDDY_VISCOSITY
+  (void)f;
+  (void)rho;
+  (void)ux;
+  (void)uy;
+  (void)uz;
+  (void)fx;
+  (void)fy;
+  (void)fz;
+  (void)prefactor;
+  return kcfg::tau + 3.0f * kcfg::sgs_fixed_nu_t;
+#else
+  return compute_neq_stress_tau(f, rho, ux, uy, uz, fx, fy, fz, prefactor);
 #endif
 }
+
+#ifdef SUBGRID_VEL_GRAD
+__device__ __forceinline__ bool sgs_vel_fluid(const uchar fl) {
+  return ((fl & CELL_BOUNDARY_MASK) != CELL_SOLID) && ((fl & CELL_GAS) == 0u);
+}
+
+__device__ __forceinline__ ushort4 sgs_pack_vel4(const float ux, const float uy, const float uz, const bool valid) {
+  return make_ushort4(encode_fp16c(ux), encode_fp16c(uy), encode_fp16c(uz), valid ? (ushort)1u : (ushort)0u);
+}
+
+__device__ __forceinline__ float3 sgs_unpack_vel4(const ushort4 v) {
+  return make_float3(decode_fp16c(v.x), decode_fp16c(v.y), decode_fp16c(v.z));
+}
+
+__device__ __forceinline__ void sgs_store_vel(ushort4 *__restrict__ u_buf, const cell_idx_t idx,
+                                              const float ux, const float uy, const float uz, const bool valid) {
+  u_buf[(ulong)idx] = sgs_pack_vel4(ux, uy, uz, valid);
+}
+
+__device__ __forceinline__ float compute_vel_grad_sgs_tau_eff(const cell_idx_t n, const AxisOffsets &o,
+                                                              const ushort4 *__restrict__ u_read,
+                                                              const uchar *__restrict__ flags) {
+  const cell_idx_t cxp = o.xp + o.y0 + o.z0;
+  const cell_idx_t cxm = o.xm + o.y0 + o.z0;
+  const cell_idx_t cyp = o.x0 + o.yp + o.z0;
+  const cell_idx_t cym = o.x0 + o.ym + o.z0;
+  const cell_idx_t czp = o.x0 + o.y0 + o.zp;
+  const cell_idx_t czm = o.x0 + o.y0 + o.zm;
+
+  // Single 64-bit read-only cache load per cardinal neighbor (carries valid bit in .w).
+  const ushort4 vxp = __ldg(&u_read[(ulong)cxp]);
+  const ushort4 vxm = __ldg(&u_read[(ulong)cxm]);
+  const ushort4 vyp = __ldg(&u_read[(ulong)cyp]);
+  const ushort4 vym = __ldg(&u_read[(ulong)cym]);
+  const ushort4 vzp = __ldg(&u_read[(ulong)czp]);
+  const ushort4 vzm = __ldg(&u_read[(ulong)czm]);
+
+#ifdef MOVING_SOLID_VOXELS
+  const bool xp_ok = (vxp.w != 0u) && sgs_vel_fluid(__ldg(&flags[cxp]));
+  const bool xm_ok = (vxm.w != 0u) && sgs_vel_fluid(__ldg(&flags[cxm]));
+  const bool yp_ok = (vyp.w != 0u) && sgs_vel_fluid(__ldg(&flags[cyp]));
+  const bool ym_ok = (vym.w != 0u) && sgs_vel_fluid(__ldg(&flags[cym]));
+  const bool zp_ok = (vzp.w != 0u) && sgs_vel_fluid(__ldg(&flags[czp]));
+  const bool zm_ok = (vzm.w != 0u) && sgs_vel_fluid(__ldg(&flags[czm]));
+#else
+  (void)flags;
+  const bool xp_ok = (vxp.w != 0u);
+  const bool xm_ok = (vxm.w != 0u);
+  const bool yp_ok = (vyp.w != 0u);
+  const bool ym_ok = (vym.w != 0u);
+  const bool zp_ok = (vzp.w != 0u);
+  const bool zm_ok = (vzm.w != 0u);
+#endif
+
+  float3 u0 = make_float3(0.0f, 0.0f, 0.0f);
+  if (!(xp_ok && xm_ok && yp_ok && ym_ok && zp_ok && zm_ok)) {
+    u0 = sgs_unpack_vel4(__ldg(&u_read[(ulong)n]));
+  }
+
+  float g00 = 0.0f, g10 = 0.0f, g20 = 0.0f;
+  if (xp_ok && xm_ok) {
+    const float3 up = sgs_unpack_vel4(vxp);
+    const float3 um = sgs_unpack_vel4(vxm);
+    g00 = 0.5f * (up.x - um.x);
+    g10 = 0.5f * (up.y - um.y);
+    g20 = 0.5f * (up.z - um.z);
+  } else if (xp_ok) {
+    const float3 up = sgs_unpack_vel4(vxp);
+    g00 = up.x - u0.x;
+    g10 = up.y - u0.y;
+    g20 = up.z - u0.z;
+  } else if (xm_ok) {
+    const float3 um = sgs_unpack_vel4(vxm);
+    g00 = u0.x - um.x;
+    g10 = u0.y - um.y;
+    g20 = u0.z - um.z;
+  }
+
+  float g01 = 0.0f, g11 = 0.0f, g21 = 0.0f;
+  if (yp_ok && ym_ok) {
+    const float3 up = sgs_unpack_vel4(vyp);
+    const float3 um = sgs_unpack_vel4(vym);
+    g01 = 0.5f * (up.x - um.x);
+    g11 = 0.5f * (up.y - um.y);
+    g21 = 0.5f * (up.z - um.z);
+  } else if (yp_ok) {
+    const float3 up = sgs_unpack_vel4(vyp);
+    g01 = up.x - u0.x;
+    g11 = up.y - u0.y;
+    g21 = up.z - u0.z;
+  } else if (ym_ok) {
+    const float3 um = sgs_unpack_vel4(vym);
+    g01 = u0.x - um.x;
+    g11 = u0.y - um.y;
+    g21 = u0.z - um.z;
+  }
+
+  float g02 = 0.0f, g12 = 0.0f, g22 = 0.0f;
+  if (zp_ok && zm_ok) {
+    const float3 up = sgs_unpack_vel4(vzp);
+    const float3 um = sgs_unpack_vel4(vzm);
+    g02 = 0.5f * (up.x - um.x);
+    g12 = 0.5f * (up.y - um.y);
+    g22 = 0.5f * (up.z - um.z);
+  } else if (zp_ok) {
+    const float3 up = sgs_unpack_vel4(vzp);
+    g02 = up.x - u0.x;
+    g12 = up.y - u0.y;
+    g22 = up.z - u0.z;
+  } else if (zm_ok) {
+    const float3 um = sgs_unpack_vel4(vzm);
+    g02 = u0.x - um.x;
+    g12 = u0.y - um.y;
+    g22 = u0.z - um.z;
+  }
+
+  float nu_t = 0.0f;
+#if defined(SUBGRID_WALE)
+  // Nicoud & Ducros (1999) WALE model (Delta = 1 in lattice units).
+  const float s01 = 0.5f * (g01 + g10);
+  const float s02 = 0.5f * (g02 + g20);
+  const float s12 = 0.5f * (g12 + g21);
+  const float s2 = g00 * g00 + g11 * g11 + g22 * g22 + 2.0f * (s01 * s01 + s02 * s02 + s12 * s12);
+
+  const float g2_00 = g00 * g00 + g01 * g10 + g02 * g20;
+  const float g2_11 = g10 * g01 + g11 * g11 + g12 * g21;
+  const float g2_22 = g20 * g02 + g21 * g12 + g22 * g22;
+  const float g2_01_sym = 0.5f * (g00 * g01 + g01 * g11 + g02 * g21 + g10 * g00 + g11 * g10 + g12 * g20);
+  const float g2_02_sym = 0.5f * (g00 * g02 + g01 * g12 + g02 * g22 + g20 * g00 + g21 * g10 + g22 * g20);
+  const float g2_12_sym = 0.5f * (g10 * g02 + g11 * g12 + g12 * g22 + g20 * g01 + g21 * g11 + g22 * g21);
+
+  const float tr_third = (g2_00 + g2_11 + g2_22) * 0.3333333333333333f;
+  const float sd00 = g2_00 - tr_third;
+  const float sd11 = g2_11 - tr_third;
+  const float sd22 = g2_22 - tr_third;
+  const float sd2 = sd00 * sd00 + sd11 * sd11 + sd22 * sd22 +
+                    2.0f * (g2_01_sym * g2_01_sym + g2_02_sym * g2_02_sym + g2_12_sym * g2_12_sym);
+
+  if (sd2 > 1.0e-30f) {
+    const float sd_sqrt = sqrtf(sd2);
+    const float op1 = sd2 * sd_sqrt;
+    const float op2 = s2 * s2 * sqrtf(s2) + sd2 * sqrtf(sd_sqrt);
+    if (op2 > 1.0e-30f) {
+      nu_t = kcfg::sgs_wale_c2 * (op1 / op2);
+    }
+  }
+#elif defined(SUBGRID_VREMAN)
+  // Vreman (2004) algebraic eddy-viscosity model (isotropic Delta = 1).
+  const float b00 = g00 * g00 + g01 * g01 + g02 * g02;
+  const float b11 = g10 * g10 + g11 * g11 + g12 * g12;
+  const float b22 = g20 * g20 + g21 * g21 + g22 * g22;
+  const float b01 = g00 * g10 + g01 * g11 + g02 * g12;
+  const float b02 = g00 * g20 + g01 * g21 + g02 * g22;
+  const float b12 = g10 * g20 + g11 * g21 + g12 * g22;
+  const float a2 = b00 + b11 + b22;
+  const float B_beta = fmaf(b00, b11, -b01 * b01) + fmaf(b00, b22, -b02 * b02) + fmaf(b11, b22, -b12 * b12);
+  if (a2 > 1.0e-24f && B_beta > 0.0f) {
+    nu_t = kcfg::sgs_vreman_c * sqrtf(B_beta / a2);
+  }
+#endif
+  return kcfg::tau + 3.0f * fminf(nu_t, 0.5f);
+}
+
+extern "C" __global__ void coollbm_sync_sgs_velocity(const float *__restrict__ u,
+                                                     const uchar *__restrict__ flags,
+                                                     ushort4 *__restrict__ sgs_u_a,
+                                                     ushort4 *__restrict__ sgs_u_b) {
+  const cell_idx_t n = (cell_idx_t)cuda_global_thread_id(0);
+  if (n >= (cell_idx_t)kcfg::cells)
+    return;
+  const ulong c = (ulong)kcfg::cells;
+  const ulong i = (ulong)n;
+  const bool valid = sgs_vel_fluid(flags[n]);
+  const ushort4 packed = valid ? sgs_pack_vel4(u[i], u[c + i], u[2ull * c + i], true) : make_ushort4(0u, 0u, 0u, 0u);
+  sgs_u_a[i] = packed;
+  sgs_u_b[i] = packed;
+}
+#endif
 #endif
 
 // ---------------------------------------------------------------------------
@@ -820,6 +1449,10 @@ extern "C" __global__ void initialize(ddf_elem_t *fi, const float *rho, float *u
                                       ,
                                       ddf_elem_t *gi, const float *T
 #endif
+#ifdef SUBGRID_VEL_GRAD
+                                      ,
+                                      ushort4 *sgs_u_a, ushort4 *sgs_u_b
+#endif
 ) {
   const cell_idx_t n = (cell_idx_t)cuda_global_thread_id(0);
   if (n >= (cell_idx_t)kcfg::cells)
@@ -830,7 +1463,11 @@ extern "C" __global__ void initialize(ddf_elem_t *fi, const float *rho, float *u
   const AxisOffsets o = make_axis_offsets(xyz);
   const uchar flagsn = flags[n];
   const uchar flagsn_bo = flagsn & CELL_BOUNDARY_MASK;
-  if (flagsn_bo == CELL_SOLID) {
+  if (flagsn_bo == CELL_SOLID
+#ifdef MOVING_SOLID_VOXELS
+      && (flagsn & CELL_SOLID_MOVING) == 0u
+#endif
+  ) {
     u[n] = 0.0f;
     u[kcfg::cells + (ulong)n] = 0.0f;
     u[2ull * kcfg::cells + (ulong)n] = 0.0f;
@@ -840,6 +1477,13 @@ extern "C" __global__ void initialize(ddf_elem_t *fi, const float *rho, float *u
   const float uxn = u[n];
   const float uyn = u[kcfg::cells + (ulong)n];
   const float uzn = u[2ull * kcfg::cells + (ulong)n];
+#ifdef SUBGRID_VEL_GRAD
+  {
+    const bool sgs_valid = sgs_vel_fluid(flagsn);
+    sgs_store_vel(sgs_u_a, n, uxn, uyn, uzn, sgs_valid);
+    sgs_store_vel(sgs_u_b, n, uxn, uyn, uzn, sgs_valid);
+  }
+#endif
   float feq[kcfg::q_mom];
   eval_equilibrium_full(rhon, uxn, uyn, uzn, feq);
 
@@ -921,6 +1565,15 @@ extern "C" __global__ void stream_collide(
                                           ,
                                           const ushort *wall_model_surface
 #endif
+#ifdef MOVING_SOLID_VOXELS
+                                          ,
+                                          const RotatingBodyDeviceState *rot_bodies, const uint rot_body_count,
+                                          float *mem_reaction
+#endif
+#ifdef SUBGRID_VEL_GRAD
+                                          ,
+                                          ushort4 *sgs_u_a, ushort4 *sgs_u_b
+#endif
 ) {
   const cell_idx_t n = (cell_idx_t)cuda_global_thread_id(0);
   if (n >= (cell_idx_t)kcfg::cells)
@@ -935,15 +1588,25 @@ extern "C" __global__ void stream_collide(
 
   const AxisOffsets o = make_axis_offsets(xyz);
   const bool odd_step = (t & 1ull) != 0ull;
+#ifdef SUBGRID_VEL_GRAD
+  // Evaluate velocity-gradient SGS BEFORE pulling fhn[q_mom] so all gradient
+  // temporaries die into a single scalar tau_eff with zero register pressure.
+  const float tau_eff = (flagsn_bo == CELL_EQUILIBRIUM)
+                            ? kcfg::tau
+                            : compute_vel_grad_sgs_tau_eff(n, o, odd_step ? sgs_u_b : sgs_u_a, flags);
+#endif
   float fhn[kcfg::q_mom];
   pull_populations(n, o, fi, kcfg::q_mom, odd_step, fhn);
 
+#ifdef MOVING_SOLID_VOXELS
+  if (flagsn_bo == 0u && (flagsn & CELL_RT_MOVING_ADJ) != 0u) {
+    apply_moving_solid_bb(n, xyz, o, fi, flags, odd_step, rot_bodies, rot_body_count, mem_reaction, fhn);
+  }
+#endif
+
 #ifdef FREE_SLIP_BOUNDARIES
-  {
-    float outgoing[kcfg::q_mom];
-    outgoing[0] = fhn[0];
-    pull_outgoing_populations(n, o, fi, kcfg::q_mom, odd_step, outgoing);
-    apply_outer_free_slip(xyz, o, fhn, outgoing, flags, kcfg::q_mom, false);
+  if (is_near_outer_boundary(xyz)) {
+    apply_outer_free_slip_mom(n, xyz, o, fi, flags, odd_step, fhn);
   }
 #endif
 
@@ -955,6 +1618,18 @@ extern "C" __global__ void stream_collide(
     uxn = u[n];
     uyn = u[kcfg::cells + (ulong)n];
     uzn = u[2ull * kcfg::cells + (ulong)n];
+    if ((flagsn & CELL_AUX_X) != 0u) {
+      const int xg = (int)xyz.x + kcfg::origin_x;
+      const int yg = (int)xyz.y + kcfg::origin_y;
+      const int zg = (int)xyz.z + kcfg::origin_z;
+      const float nx_o = (xg == (int)kcfg::global_nx - 1 ? 1.0f : 0.0f) - (xg == 0 ? 1.0f : 0.0f);
+      const float ny_o = (yg == (int)kcfg::global_ny - 1 ? 1.0f : 0.0f) - (yg == 0 ? 1.0f : 0.0f);
+      const float nz_o = (zg == (int)kcfg::global_nz - 1 ? 1.0f : 0.0f) - (zg == 0 ? 1.0f : 0.0f);
+      if (uxn * nx_o + uyn * ny_o + uzn * nz_o < 0.0f) {
+        const float u2 = uxn * uxn + uyn * uyn + uzn * uzn;
+        rhon *= fmaxf(0.85f, 1.0f - 1.5f * u2);
+      }
+    }
   } else
 #else
   constexpr bool is_eq = false;
@@ -968,7 +1643,12 @@ extern "C" __global__ void stream_collide(
 #else
       const uint ibm_face_mask = 0u;
 #endif
+#ifdef MOVING_SOLID_VOXELS
+      apply_wall_model_core(fhn, o, flags, ibm_face_mask, rhon, &uxn, &uyn, &uzn, xyz, rot_bodies, rot_body_count,
+                            mem_reaction);
+#else
       apply_wall_model_core(fhn, o, flags, ibm_face_mask, rhon, &uxn, &uyn, &uzn);
+#endif
     }
 #endif
   }
@@ -1024,7 +1704,7 @@ extern "C" __global__ void stream_collide(
     pull_populations(n, o, gi, kcfg::q_temp, odd_step, ghn);
     apply_thermal_solid_bc(ghn, n, o, flags, T, gi, odd_step);
 #ifdef FREE_SLIP_BOUNDARIES
-    {
+    if (is_near_outer_boundary(xyz)) {
       float thermal_outgoing[kcfg::q_temp];
       thermal_outgoing[0] = ghn[0];
       pull_outgoing_populations(n, o, gi, kcfg::q_temp, odd_step, thermal_outgoing);
@@ -1069,6 +1749,9 @@ extern "C" __global__ void stream_collide(
 #endif
 
 #ifdef SUBGRID
+#ifdef SUBGRID_VEL_GRAD
+  sgs_store_vel(odd_step ? sgs_u_a : sgs_u_b, n, uxn, uyn, uzn, true);
+#else
 #ifdef WALL_MODEL_SGS
   const float sgs_pref =
       (flagsn & CELL_RT_WALL_SGS) != 0u ? subgrid_prefactor_at(xyz, wall_model_surface) : kcfg::sgs_prefactor;
@@ -1076,6 +1759,7 @@ extern "C" __global__ void stream_collide(
   const float sgs_pref = kcfg::sgs_prefactor;
 #endif
   const float tau_eff = compute_subgrid_tau_eff(fhn, rhon, uxn, uyn, uzn, fxn, fyn, fzn, sgs_pref);
+#endif
 #endif
 
   // Thermal collision and in-place Esoteric-Pull store (streamed on the fly so
@@ -1132,9 +1816,31 @@ extern "C" __global__ void stream_collide(
   const float uF = 0.0f;
 #endif
 #ifdef SUBGRID
-  const float w = 1.0f / tau_eff;
+  float w = 1.0f / tau_eff;
 #else
-  const float w = kcfg::omega;
+  float w = kcfg::omega;
+#endif
+#ifdef CURVED_WALLS
+#if !defined(WALL_MODEL)
+  if ((flagsn & CELL_RT_WALL_ADJ) != 0u) {
+    // Local non-equilibrium stress regularization (Smagorinsky-Lilly Q-norm,
+    // Cs = 0.16 -> 18*sqrt(2)*Cs^2 = 0.65167) on ONLY the ~0.2% Mode-B wall
+    // cells: zero added viscosity on smooth/quiescent flow (Q -> 0), while
+    // damping boundary-injected s_nu->2 Pi^(1) Nyquist modes automatically.
+    const float tau_wm_reg = compute_neq_stress_tau(fhn, rhon, uxn, uyn, uzn, fxn, fyn, fzn, 0.651670f);
+    w = fminf(w, 1.0f / tau_wm_reg);
+  }
+#elif !defined(WALL_MODEL_SGS)
+  if ((flagsn & CELL_RT_WALL_SGS) != 0u) {
+    const float tau_wm_reg = compute_neq_stress_tau(fhn, rhon, uxn, uyn, uzn, fxn, fyn, fzn, 0.651670f);
+    w = fminf(w, 1.0f / tau_wm_reg);
+  }
+#else
+  if ((flagsn & (CELL_RT_WALL_SGS | CELL_RT_WALL_ADJ)) == CELL_RT_WALL_SGS) {
+    const float tau_wm_reg = compute_neq_stress_tau(fhn, rhon, uxn, uyn, uzn, fxn, fyn, fzn, 0.651670f);
+    w = fminf(w, 1.0f / tau_wm_reg);
+  }
+#endif
 #endif
 
 #if defined(SRT)
@@ -1896,14 +2602,28 @@ extern "C" __global__ void update_fields(const ddf_elem_t *fi, float *rho, float
                                          ,
                                          const uchar *wall_model_ibm_mask
 #endif
+#ifdef MOVING_SOLID_VOXELS
+                                         ,
+                                         const RotatingBodyDeviceState *rot_bodies, const uint rot_body_count
+#endif
+#ifdef SUBGRID_VEL_GRAD
+                                         ,
+                                         const ushort4 *sgs_u_a, const ushort4 *sgs_u_b
+#endif
 ) {
   const cell_idx_t work_item = (cell_idx_t)cuda_global_thread_id(0);
 #ifdef SURFACE_IBM
-  const cell_idx_t n = surface_ibm_indexed_mode != 0u
-                           ? (work_item < (cell_idx_t)surface_ibm_active_count
-                                  ? (cell_idx_t)surface_ibm_active_cells[work_item]
-                                  : (cell_idx_t)kcfg::cells)
-                           : work_item;
+  const ulong active_limit =
+      (surface_ibm_indexed_mode == 2u)
+          ? (surface_ibm_active_cells[0] < surface_ibm_active_count ? surface_ibm_active_cells[0]
+                                                                    : surface_ibm_active_count)
+          : surface_ibm_active_count;
+  const cell_idx_t n =
+      surface_ibm_indexed_mode != 0u
+          ? ((ulong)work_item < active_limit
+                 ? (cell_idx_t)surface_ibm_active_cells[(ulong)work_item + (surface_ibm_indexed_mode == 2u ? 1ull : 0ull)]
+                 : (cell_idx_t)kcfg::cells)
+          : work_item;
 #else
   const cell_idx_t n = work_item;
 #endif
@@ -1933,12 +2653,14 @@ extern "C" __global__ void update_fields(const ddf_elem_t *fi, float *rho, float
         const bool odd_step = (t & 1ull) != 0ull;
         float fhn[kcfg::q_mom];
         pull_populations(n, o, fi, kcfg::q_mom, odd_step, fhn);
+#ifdef MOVING_SOLID_VOXELS
+        if ((flagsn & CELL_RT_MOVING_ADJ) != 0u) {
+          apply_moving_solid_bb(n, xyz, o, fi, flags, odd_step, rot_bodies, rot_body_count, nullptr, fhn);
+        }
+#endif
 #ifdef FREE_SLIP_BOUNDARIES
-        {
-          float outgoing[kcfg::q_mom];
-          outgoing[0] = fhn[0];
-          pull_outgoing_populations(n, o, fi, kcfg::q_mom, odd_step, outgoing);
-          apply_outer_free_slip(xyz, o, fhn, outgoing, flags, kcfg::q_mom, false);
+        if (is_near_outer_boundary(xyz)) {
+          apply_outer_free_slip_mom(n, xyz, o, fi, flags, odd_step, fhn);
         }
 #endif
         float rhon, uxn, uyn, uzn;
@@ -1962,7 +2684,12 @@ extern "C" __global__ void update_fields(const ddf_elem_t *fi, float *rho, float
 #else
             const uint ibm_face_mask = 0u;
 #endif
+#ifdef MOVING_SOLID_VOXELS
+            apply_wall_model_core(fhn, o, flags, ibm_face_mask, rhon, &uxn, &uyn, &uzn, xyz, rot_bodies, rot_body_count,
+                                  nullptr);
+#else
             apply_wall_model_core(fhn, o, flags, ibm_face_mask, rhon, &uxn, &uyn, &uzn);
+#endif
           }
 #endif
         }
@@ -2017,7 +2744,7 @@ extern "C" __global__ void update_fields(const ddf_elem_t *fi, float *rho, float
           pull_populations(n, o, gi, kcfg::q_temp, odd_step, ghn);
           apply_thermal_solid_bc(ghn, n, o, flags, T, gi, odd_step);
 #ifdef FREE_SLIP_BOUNDARIES
-          {
+          if (is_near_outer_boundary(xyz)) {
             float thermal_outgoing[kcfg::q_temp];
             thermal_outgoing[0] = ghn[0];
             pull_outgoing_populations(n, o, gi, kcfg::q_temp, odd_step, thermal_outgoing);
@@ -2073,6 +2800,10 @@ extern "C" __global__ void update_fields(const ddf_elem_t *fi, float *rho, float
 
 #ifdef SUBGRID
         if (collect_subgrid_statistics != 0u && !is_eq) {
+#ifdef SUBGRID_VEL_GRAD
+          const ushort4 *const sgs_u_read = odd_step ? sgs_u_b : sgs_u_a;
+          const float tau_eff = compute_vel_grad_sgs_tau_eff(n, o, sgs_u_read, flags);
+#else
 #ifdef WALL_MODEL_SGS
           const float sgs_pref =
               (flagsn & CELL_RT_WALL_SGS) != 0u ? subgrid_prefactor_at(xyz, wall_model_surface) : kcfg::sgs_prefactor;
@@ -2080,6 +2811,7 @@ extern "C" __global__ void update_fields(const ddf_elem_t *fi, float *rho, float
           const float sgs_pref = kcfg::sgs_prefactor;
 #endif
           const float tau_eff = compute_subgrid_tau_eff(fhn, rhon, uxn, uyn, uzn, fxn, fyn, fzn, sgs_pref);
+#endif
           sampled_nu_t = (tau_eff - kcfg::tau) * 0.3333333333333333f;
           sampled_rho_nu_t = rhon * sampled_nu_t;
           sampled_count = 1ull;
@@ -2355,6 +3087,119 @@ extern "C" __global__ void coollbm_halo_unpack_u(const uint axis, const ulong t,
   u[2ull * kcfg::cells + (ulong)cm] = buf_m[2u * area + flat];
 }
 
+#ifdef SUBGRID_VEL_GRAD
+extern "C" __global__ void coollbm_halo_pack_sgs_u(const uint axis, const ulong t, ushort4 *buf_p, ushort4 *buf_m,
+                                                   const ushort4 *sgs_u_a, const ushort4 *sgs_u_b) {
+  const uint flat = (uint)cuda_global_thread_id(0);
+  const uint area = face_area_of(axis);
+  if (flat >= area)
+    return;
+  const ushort4 *src = ((t & 1ull) != 0ull) ? sgs_u_a : sgs_u_b;
+  const uint hi = (axis == 0u ? kcfg::nx : (axis == 1u ? kcfg::ny : kcfg::nz)) - 2u;
+  const cell_idx_t cp = cell_linear(face_coord(flat, axis, hi));
+  const cell_idx_t cm = cell_linear(face_coord(flat, axis, 1u));
+  buf_p[flat] = src[(ulong)cp];
+  buf_m[flat] = src[(ulong)cm];
+}
+
+extern "C" __global__ void coollbm_halo_unpack_sgs_u(const uint axis, const ulong t, const ushort4 *buf_p,
+                                                     const ushort4 *buf_m, ushort4 *sgs_u_a, ushort4 *sgs_u_b) {
+  const uint flat = (uint)cuda_global_thread_id(0);
+  const uint area = face_area_of(axis);
+  if (flat >= area)
+    return;
+  ushort4 *dst = ((t & 1ull) != 0ull) ? sgs_u_a : sgs_u_b;
+  const uint hi = (axis == 0u ? kcfg::nx : (axis == 1u ? kcfg::ny : kcfg::nz)) - 1u;
+  const cell_idx_t cp = cell_linear(face_coord(flat, axis, hi));
+  const cell_idx_t cm = cell_linear(face_coord(flat, axis, 0u));
+  dst[(ulong)cp] = buf_p[flat];
+  dst[(ulong)cm] = buf_m[flat];
+}
+
+// Fused momentum-DDF + WALE/Vreman velocity-gradient halo pack/unpack: places
+// 8-byte ushort4 sgs_u at offset 0 (guaranteed 8-byte aligned) followed by fi
+// at byte offset 8 * area, halving multi-GPU/MPI halo round-trips per step.
+extern "C" __global__ void coollbm_halo_pack_fi_sgs(const uint axis, const ulong t, char *buf_p, char *buf_m,
+                                                    const ddf_raw_t *fi, const ushort4 *sgs_u_a,
+                                                    const ushort4 *sgs_u_b) {
+  const uint flat = (uint)cuda_global_thread_id(0);
+  const uint area = face_area_of(axis);
+  if (flat >= area)
+    return;
+  const bool odd_step = (t & 1ull) != 0ull;
+  const ushort4 *sgs_src = odd_step ? sgs_u_a : sgs_u_b;
+  ushort4 *sp = (ushort4 *)buf_p;
+  ushort4 *sm = (ushort4 *)buf_m;
+  ddf_raw_t *fp = (ddf_raw_t *)(buf_p + 8ull * (ulong)area);
+  ddf_raw_t *fm = (ddf_raw_t *)(buf_m + 8ull * (ulong)area);
+  if (axis == 0u) {
+    const uint y = flat % kcfg::ny, z = flat / kcfg::ny;
+    const uint3 cp = make_uint3(kcfg::nx - 2u, y, z);
+    const uint3 cm = make_uint3(1u, y, z);
+    sp[flat] = sgs_src[(ulong)cell_linear(cp)];
+    sm[flat] = sgs_src[(ulong)cell_linear(cm)];
+    pack_mom_side<0u>(flat, area, cp, odd_step, fp, fi);
+    pack_mom_side<1u>(flat, area, cm, odd_step, fm, fi);
+  } else if (axis == 1u) {
+    const uint x = flat % kcfg::nx, z = flat / kcfg::nx;
+    const uint3 cp = make_uint3(x, kcfg::ny - 2u, z);
+    const uint3 cm = make_uint3(x, 1u, z);
+    sp[flat] = sgs_src[(ulong)cell_linear(cp)];
+    sm[flat] = sgs_src[(ulong)cell_linear(cm)];
+    pack_mom_side<2u>(flat, area, cp, odd_step, fp, fi);
+    pack_mom_side<3u>(flat, area, cm, odd_step, fm, fi);
+  } else {
+    const uint x = flat % kcfg::nx, y = flat / kcfg::nx;
+    const uint3 cp = make_uint3(x, y, kcfg::nz - 2u);
+    const uint3 cm = make_uint3(x, y, 1u);
+    sp[flat] = sgs_src[(ulong)cell_linear(cp)];
+    sm[flat] = sgs_src[(ulong)cell_linear(cm)];
+    pack_mom_side<4u>(flat, area, cp, odd_step, fp, fi);
+    pack_mom_side<5u>(flat, area, cm, odd_step, fm, fi);
+  }
+}
+
+extern "C" __global__ void coollbm_halo_unpack_fi_sgs(const uint axis, const ulong t, const char *buf_p,
+                                                      const char *buf_m, ddf_raw_t *fi, ushort4 *sgs_u_a,
+                                                      ushort4 *sgs_u_b) {
+  const uint flat = (uint)cuda_global_thread_id(0);
+  const uint area = face_area_of(axis);
+  if (flat >= area)
+    return;
+  const bool odd_step = (t & 1ull) != 0ull;
+  ushort4 *sgs_dst = odd_step ? sgs_u_a : sgs_u_b;
+  const ushort4 *sp = (const ushort4 *)buf_p;
+  const ushort4 *sm = (const ushort4 *)buf_m;
+  const ddf_raw_t *fp = (const ddf_raw_t *)(buf_p + 8ull * (ulong)area);
+  const ddf_raw_t *fm = (const ddf_raw_t *)(buf_m + 8ull * (ulong)area);
+  if (axis == 0u) {
+    const uint y = flat % kcfg::ny, z = flat / kcfg::ny;
+    const uint3 cp = make_uint3(kcfg::nx - 1u, y, z);
+    const uint3 cm = make_uint3(0u, y, z);
+    sgs_dst[(ulong)cell_linear(cp)] = sp[flat];
+    sgs_dst[(ulong)cell_linear(cm)] = sm[flat];
+    unpack_mom_side<0u>(flat, area, cp, odd_step, fp, fi);
+    unpack_mom_side<1u>(flat, area, cm, odd_step, fm, fi);
+  } else if (axis == 1u) {
+    const uint x = flat % kcfg::nx, z = flat / kcfg::nx;
+    const uint3 cp = make_uint3(x, kcfg::ny - 1u, z);
+    const uint3 cm = make_uint3(x, 0u, z);
+    sgs_dst[(ulong)cell_linear(cp)] = sp[flat];
+    sgs_dst[(ulong)cell_linear(cm)] = sm[flat];
+    unpack_mom_side<2u>(flat, area, cp, odd_step, fp, fi);
+    unpack_mom_side<3u>(flat, area, cm, odd_step, fm, fi);
+  } else {
+    const uint x = flat % kcfg::nx, y = flat / kcfg::nx;
+    const uint3 cp = make_uint3(x, y, kcfg::nz - 1u);
+    const uint3 cm = make_uint3(x, y, 0u);
+    sgs_dst[(ulong)cell_linear(cp)] = sp[flat];
+    sgs_dst[(ulong)cell_linear(cm)] = sm[flat];
+    unpack_mom_side<4u>(flat, area, cp, odd_step, fp, fi);
+    unpack_mom_side<5u>(flat, area, cm, odd_step, fm, fi);
+  }
+}
+#endif
+
 #ifdef TEMPERATURE
 __device__ __forceinline__ constexpr uint temp_face_dir(const uint slot) {
 #ifdef TEMPERATURE_D3Q19
@@ -2508,6 +3353,102 @@ extern "C" __global__ void coollbm_halo_unpack_fi_gi(const uint axis, const ulon
   }
 }
 
+#ifdef SUBGRID_VEL_GRAD
+extern "C" __global__ void coollbm_halo_pack_fi_gi_sgs(const uint axis, const ulong t, char *buf_p, char *buf_m,
+                                                       const ddf_raw_t *fi, const ddf_raw_t *gi,
+                                                       const ushort4 *sgs_u_a, const ushort4 *sgs_u_b) {
+  const uint flat = (uint)cuda_global_thread_id(0);
+  const uint area = face_area_of(axis);
+  if (flat >= area)
+    return;
+  const bool odd_step = (t & 1ull) != 0ull;
+  const ushort4 *sgs_src = odd_step ? sgs_u_a : sgs_u_b;
+  ushort4 *sp = (ushort4 *)buf_p;
+  ushort4 *sm = (ushort4 *)buf_m;
+  ddf_raw_t *fp = (ddf_raw_t *)(buf_p + 8ull * (ulong)area);
+  ddf_raw_t *fm = (ddf_raw_t *)(buf_m + 8ull * (ulong)area);
+  const ulong temp_off = (ulong)kcfg::q_mom_face * (ulong)area;
+  if (axis == 0u) {
+    const uint y = flat % kcfg::ny, z = flat / kcfg::ny;
+    const uint3 cp = make_uint3(kcfg::nx - 2u, y, z);
+    const uint3 cm = make_uint3(1u, y, z);
+    sp[flat] = sgs_src[(ulong)cell_linear(cp)];
+    sm[flat] = sgs_src[(ulong)cell_linear(cm)];
+    pack_mom_side<0u>(flat, area, cp, odd_step, fp, fi);
+    pack_temp_side<0u>(flat, area, cp, odd_step, fp + temp_off, gi);
+    pack_mom_side<1u>(flat, area, cm, odd_step, fm, fi);
+    pack_temp_side<1u>(flat, area, cm, odd_step, fm + temp_off, gi);
+  } else if (axis == 1u) {
+    const uint x = flat % kcfg::nx, z = flat / kcfg::nx;
+    const uint3 cp = make_uint3(x, kcfg::ny - 2u, z);
+    const uint3 cm = make_uint3(x, 1u, z);
+    sp[flat] = sgs_src[(ulong)cell_linear(cp)];
+    sm[flat] = sgs_src[(ulong)cell_linear(cm)];
+    pack_mom_side<2u>(flat, area, cp, odd_step, fp, fi);
+    pack_temp_side<2u>(flat, area, cp, odd_step, fp + temp_off, gi);
+    pack_mom_side<3u>(flat, area, cm, odd_step, fm, fi);
+    pack_temp_side<3u>(flat, area, cm, odd_step, fm + temp_off, gi);
+  } else {
+    const uint x = flat % kcfg::nx, y = flat / kcfg::nx;
+    const uint3 cp = make_uint3(x, y, kcfg::nz - 2u);
+    const uint3 cm = make_uint3(x, y, 1u);
+    sp[flat] = sgs_src[(ulong)cell_linear(cp)];
+    sm[flat] = sgs_src[(ulong)cell_linear(cm)];
+    pack_mom_side<4u>(flat, area, cp, odd_step, fp, fi);
+    pack_temp_side<4u>(flat, area, cp, odd_step, fp + temp_off, gi);
+    pack_mom_side<5u>(flat, area, cm, odd_step, fm, fi);
+    pack_temp_side<5u>(flat, area, cm, odd_step, fm + temp_off, gi);
+  }
+}
+
+extern "C" __global__ void coollbm_halo_unpack_fi_gi_sgs(const uint axis, const ulong t, const char *buf_p,
+                                                         const char *buf_m, ddf_raw_t *fi, ddf_raw_t *gi,
+                                                         ushort4 *sgs_u_a, ushort4 *sgs_u_b) {
+  const uint flat = (uint)cuda_global_thread_id(0);
+  const uint area = face_area_of(axis);
+  if (flat >= area)
+    return;
+  const bool odd_step = (t & 1ull) != 0ull;
+  ushort4 *sgs_dst = odd_step ? sgs_u_a : sgs_u_b;
+  const ushort4 *sp = (const ushort4 *)buf_p;
+  const ushort4 *sm = (const ushort4 *)buf_m;
+  const ddf_raw_t *fp = (const ddf_raw_t *)(buf_p + 8ull * (ulong)area);
+  const ddf_raw_t *fm = (const ddf_raw_t *)(buf_m + 8ull * (ulong)area);
+  const ulong temp_off = (ulong)kcfg::q_mom_face * (ulong)area;
+  if (axis == 0u) {
+    const uint y = flat % kcfg::ny, z = flat / kcfg::ny;
+    const uint3 cp = make_uint3(kcfg::nx - 1u, y, z);
+    const uint3 cm = make_uint3(0u, y, z);
+    sgs_dst[(ulong)cell_linear(cp)] = sp[flat];
+    sgs_dst[(ulong)cell_linear(cm)] = sm[flat];
+    unpack_mom_side<0u>(flat, area, cp, odd_step, fp, fi);
+    unpack_temp_side<0u>(flat, area, cp, odd_step, fp + temp_off, gi);
+    unpack_mom_side<1u>(flat, area, cm, odd_step, fm, fi);
+    unpack_temp_side<1u>(flat, area, cm, odd_step, fm + temp_off, gi);
+  } else if (axis == 1u) {
+    const uint x = flat % kcfg::nx, z = flat / kcfg::nx;
+    const uint3 cp = make_uint3(x, kcfg::ny - 1u, z);
+    const uint3 cm = make_uint3(x, 0u, z);
+    sgs_dst[(ulong)cell_linear(cp)] = sp[flat];
+    sgs_dst[(ulong)cell_linear(cm)] = sm[flat];
+    unpack_mom_side<2u>(flat, area, cp, odd_step, fp, fi);
+    unpack_temp_side<2u>(flat, area, cp, odd_step, fp + temp_off, gi);
+    unpack_mom_side<3u>(flat, area, cm, odd_step, fm, fi);
+    unpack_temp_side<3u>(flat, area, cm, odd_step, fm + temp_off, gi);
+  } else {
+    const uint x = flat % kcfg::nx, y = flat / kcfg::nx;
+    const uint3 cp = make_uint3(x, y, kcfg::nz - 1u);
+    const uint3 cm = make_uint3(x, y, 0u);
+    sgs_dst[(ulong)cell_linear(cp)] = sp[flat];
+    sgs_dst[(ulong)cell_linear(cm)] = sm[flat];
+    unpack_mom_side<4u>(flat, area, cp, odd_step, fp, fi);
+    unpack_temp_side<4u>(flat, area, cp, odd_step, fp + temp_off, gi);
+    unpack_mom_side<5u>(flat, area, cm, odd_step, fm, fi);
+    unpack_temp_side<5u>(flat, area, cm, odd_step, fm + temp_off, gi);
+  }
+}
+#endif
+
 extern "C" __global__ void coollbm_halo_pack_T(const uint axis, const ulong t, float *buf_p, float *buf_m,
                                              const float *T) {
   (void)t;
@@ -2537,29 +3478,83 @@ extern "C" __global__ void coollbm_halo_unpack_T(const uint axis, const ulong t,
 // Mesh voxelization kernels (unbinned fallback + 2D tile-binned fast path)
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ void voxelize_test_triangle(const uint i, const float *p0, const float *p1, const float *p2,
-                                                       const float3 r_origin, const float3 r_dir, uint &hit_pos,
-                                                       uint &hit_neg, float *distances) {
+__device__ __forceinline__ double voxelize_edge_det_2d(const double pu, const double pv,
+                                                       const double qu, const double qv) {
+  const bool swap_pq = (pv > qv) || (pv == qv && pu > qu);
+  const double lu = swap_pq ? qu : pu;
+  const double lv = swap_pq ? qv : pv;
+  const double hu = swap_pq ? pu : qu;
+  const double hv = swap_pq ? pv : qv;
+  const double det = lu * hv - lv * hu;
+  return swap_pq ? -det : det;
+}
+
+__device__ __forceinline__ bool voxelize_edge_in_ccw(const double pu, const double pv,
+                                                     const double qu, const double qv,
+                                                     double &e_out) {
+  const double e = voxelize_edge_det_2d(pu, pv, qu, qv);
+  e_out = e;
+  if (e > 0.0)
+    return true;
+  if (e < 0.0)
+    return false;
+  // Watertight top-left tie-breaking rule on shared edges and vertices.
+  return (qv > pv) || (qv == pv && qu < pu);
+}
+
+__device__ __forceinline__ void voxelize_test_triangle(const uint direction, const uint i, const float *p0,
+                                                       const float *p1, const float *p2, const float3 r_origin,
+                                                       uint &hit_pos, uint &hit_neg, float *distances) {
   const uint tx = 3u * i;
-  const float3 a = make_float3(p0[tx], p0[tx + 1u], p0[tx + 2u]);
-  const float3 b = make_float3(p1[tx], p1[tx + 1u], p1[tx + 2u]);
-  const float3 c = make_float3(p2[tx], p2[tx + 1u], p2[tx + 2u]);
-  const float3 e1 = b - a, e2 = c - a, rv = r_origin - a;
-  const float3 hv = cross(r_dir, e2);
-  const float3 qv = cross(rv, e1);
-  const float det = dot(e1, hv);
-  const float inv_det = 1.0f / det;
-  const float bary_u = inv_det * dot(rv, hv);
-  const float bary_v = inv_det * dot(r_dir, qv);
-  const float dist = inv_det * dot(e2, qv);
-  if (det != 0.0f && bary_u >= 0.0f && bary_u < 1.0f && bary_v >= 0.0f && bary_u + bary_v < 1.0f) {
-    if (dist > 0.0f) {
-      if (hit_pos < 64u && dist < 65536.0f)
-        distances[hit_pos] = dist;
-      ++hit_pos;
-    } else {
-      ++hit_neg;
-    }
+  const float ax = p0[tx], ay = p0[tx + 1u], az = p0[tx + 2u];
+  const float bx = p1[tx], by = p1[tx + 1u], bz = p1[tx + 2u];
+  const float cx = p2[tx], cy = p2[tx + 1u], cz = p2[tx + 2u];
+
+  double au, av, aw, bu, bv, bw, cu, cv, cw;
+  if (direction == 0u) {
+    au = (double)ay - (double)r_origin.y; av = (double)az - (double)r_origin.z; aw = (double)ax - (double)r_origin.x;
+    bu = (double)by - (double)r_origin.y; bv = (double)bz - (double)r_origin.z; bw = (double)bx - (double)r_origin.x;
+    cu = (double)cy - (double)r_origin.y; cv = (double)cz - (double)r_origin.z; cw = (double)cx - (double)r_origin.x;
+  } else if (direction == 1u) {
+    au = (double)az - (double)r_origin.z; av = (double)ax - (double)r_origin.x; aw = (double)ay - (double)r_origin.y;
+    bu = (double)bz - (double)r_origin.z; bv = (double)bx - (double)r_origin.x; bw = (double)by - (double)r_origin.y;
+    cu = (double)cz - (double)r_origin.z; cv = (double)cx - (double)r_origin.x; cw = (double)cy - (double)r_origin.y;
+  } else {
+    au = (double)ax - (double)r_origin.x; av = (double)ay - (double)r_origin.y; aw = (double)az - (double)r_origin.z;
+    bu = (double)bx - (double)r_origin.x; bv = (double)by - (double)r_origin.y; bw = (double)bz - (double)r_origin.z;
+    cu = (double)cx - (double)r_origin.x; cv = (double)cy - (double)r_origin.y; cw = (double)cz - (double)r_origin.z;
+  }
+
+  // Fast 2D bounding-box reject before double-precision edge determinants.
+  if ((au > 0.0 && bu > 0.0 && cu > 0.0) || (au < 0.0 && bu < 0.0 && cu < 0.0) ||
+      (av > 0.0 && bv > 0.0 && cv > 0.0) || (av < 0.0 && bv < 0.0 && cv < 0.0))
+    return;
+
+  const double area = (bu - au) * (cv - av) - (bv - av) * (cu - au);
+  if (area == 0.0)
+    return;
+  if (area < 0.0) {
+    const double tu = bu, tv = bv, tw = bw;
+    bu = cu; bv = cv; bw = cw;
+    cu = tu; cv = tv; cw = tw;
+  }
+
+  double e0, e1, e2;
+  if (!voxelize_edge_in_ccw(bu, bv, cu, cv, e0) ||
+      !voxelize_edge_in_ccw(cu, cv, au, av, e1) ||
+      !voxelize_edge_in_ccw(au, av, bu, bv, e2))
+    return;
+
+  const double denom = e0 + e1 + e2;
+  if (!(denom > 0.0))
+    return;
+  const float dist = (float)((e0 * aw + e1 * bw + e2 * cw) / denom);
+  if (dist > 0.0f) {
+    if (hit_pos < 64u && dist < 65536.0f)
+      distances[hit_pos] = dist;
+    ++hit_pos;
+  } else {
+    ++hit_neg;
   }
 }
 
@@ -2614,7 +3609,7 @@ __device__ __forceinline__ void voxelize_apply_ray(const uint direction, const u
         u[kcfg::cells + (ulong)cell] = u_set.y;
         u[2ull * kcfg::cells + (ulong)cell] = u_set.z;
       }
-    } else if ((fl & CELL_BOUNDARY_MASK) == CELL_SOLID) {
+    } else if (t > 1ull && (fl & CELL_BOUNDARY_MASK) == CELL_SOLID) {
       const float3 un = make_float3(u[cell], u[kcfg::cells + (ulong)cell], u[2ull * kcfg::cells + (ulong)cell]);
       float3 u_set = make_float3(0.0f, 0.0f, 0.0f);
       if (set_u) {
@@ -2661,7 +3656,6 @@ extern "C" __global__ void voxelize_mesh(const uint direction, ddf_elem_t *fi, f
                   0.5f * (float)((int)kcfg::ny + 2 * kcfg::origin_y) - 0.5f,
                   0.5f * (float)((int)kcfg::nz + 2 * kcfg::origin_z) - 0.5f);
   const float3 r_origin = cell_center_pos(xyz) + domain_offset;
-  const float3 r_dir = make_float3((float)(direction == 0u), (float)(direction == 1u), (float)(direction == 2u));
 
   const bool outside = direction == 0u   ? (r_origin.y < y0 || r_origin.z < z0 || r_origin.y >= y1 || r_origin.z >= z1)
                        : direction == 1u ? (r_origin.x < x0 || r_origin.z < z0 || r_origin.x >= x1 || r_origin.z >= z1)
@@ -2672,7 +3666,7 @@ extern "C" __global__ void voxelize_mesh(const uint direction, ddf_elem_t *fi, f
   uint hit_pos = 0u, hit_neg = 0u;
   float distances[64];
   for (uint i = 0u; i < tri_count; ++i)
-    voxelize_test_triangle(i, p0, p1, p2, r_origin, r_dir, hit_pos, hit_neg, distances);
+    voxelize_test_triangle(direction, i, p0, p1, p2, r_origin, hit_pos, hit_neg, distances);
   voxelize_apply_ray(direction, xyz, domain_offset, bbu, hit_pos, hit_neg, distances, fi, u, flags, t, flag);
 }
 
@@ -2700,7 +3694,6 @@ extern "C" __global__ void voxelize_mesh_binned(const uint direction, ddf_elem_t
                   0.5f * (float)((int)kcfg::ny + 2 * kcfg::origin_y) - 0.5f,
                   0.5f * (float)((int)kcfg::nz + 2 * kcfg::origin_z) - 0.5f);
   const float3 r_origin = cell_center_pos(xyz) + domain_offset;
-  const float3 r_dir = make_float3((float)(direction == 0u), (float)(direction == 1u), (float)(direction == 2u));
 
   const bool outside = direction == 0u   ? (r_origin.y < y0 || r_origin.z < z0 || r_origin.y >= y1 || r_origin.z >= z1)
                        : direction == 1u ? (r_origin.x < x0 || r_origin.z < z0 || r_origin.x >= x1 || r_origin.z >= z1)
@@ -2717,7 +3710,7 @@ extern "C" __global__ void voxelize_mesh_binned(const uint direction, ddf_elem_t
   uint hit_pos = 0u, hit_neg = 0u;
   float distances[64];
   for (uint k = k_begin; k < k_end; ++k)
-    voxelize_test_triangle(bin_tris[k], p0, p1, p2, r_origin, r_dir, hit_pos, hit_neg, distances);
+    voxelize_test_triangle(direction, bin_tris[k], p0, p1, p2, r_origin, hit_pos, hit_neg, distances);
   voxelize_apply_ray(direction, xyz, domain_offset, bbu, hit_pos, hit_neg, distances, fi, u, flags, t, flag);
 }
 

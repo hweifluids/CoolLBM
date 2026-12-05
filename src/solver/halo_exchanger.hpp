@@ -24,16 +24,17 @@ enum class HaloField : unsigned {
 	flags = 2u,       // flags only
 	velocity = 3u,    // u only (12 B/cell, e.g. particle advection)
 	temperature = 5u, // T
-	populations = 6u  // momentum and thermal DDFs
+	populations = 6u, // momentum and thermal DDFs
+	sgs_velocity = 7u // ping-pong FP16C velocity for WALE/Vreman SGS (6 B/cell)
 };
-constexpr unsigned halo_field_count = 5u;
+constexpr unsigned halo_field_count = 6u;
 
 class HaloPort {
 public:
 	HaloPort() = default;
 	// `face_capacity` cells of up to `cell_bytes` bytes per face buffer.
 	HaloPort(const gpu::Device& device, FieldSet& fields, index_t face_capacity, uint cell_bytes, ulong t,
-		bool temperature_enabled);
+		bool temperature_enabled, bool sgs_velocity_enabled = false);
 	HaloPort(HaloPort&&) = default;
 	HaloPort& operator=(HaloPort&&) = default;
 

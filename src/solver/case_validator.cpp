@@ -1,5 +1,7 @@
 #include "case_validator.hpp"
 #include "field_set.hpp"
+#include "subdomain.hpp"
+#include "../coollbm_mpi.hpp"
 
 #include <cmath>
 #include <thread>
@@ -99,10 +101,73 @@ void CaseValidator::check_cell_types(FieldView<uchar>& flags, FieldView<float>& 
 		all.moving = all.moving || f.moving;
 		all.equilibrium = all.equilibrium || f.equilibrium;
 	}
-	if(all.moving)
+	if(all.moving && !get_moving_solid_voxels_enabled())
 		log_warning("Some solid cells carry a wall velocity, but moving boundaries are not supported; they act as resting walls.");
 	if(!all.equilibrium)
 		log_warning("No equilibrium boundary cells (CELL_EQUILIBRIUM) are set; the lattice has no inflow or outflow.");
+	if(all.types&(CELL_FLUID|CELL_INTERFACE|CELL_GAS))
+		fatal_error("Some cells carry the free-surface types CELL_FLUID/CELL_INTERFACE/CELL_GAS, but free surfaces are not supported.");
+}
+
+void CaseValidator::check_local_cell_types(const std::vector<std::unique_ptr<Subdomain>>& locals, const bool distributed) {
+	struct Findings {
+		uchar types = 0u;
+		bool moving = false;
+		bool equilibrium = false;
+	};
+	Findings all;
+	for(const auto& sub_ptr : locals) {
+		const Subdomain& sub = *sub_ptr;
+		const Placement& p = sub.placement();
+		const ulong ex = (ulong)p.extent[0], ey = (ulong)p.extent[1], ez = (ulong)p.extent[2];
+		const ulong hx = (ulong)p.halo[0], hy = (ulong)p.halo[1], hz = (ulong)p.halo[2];
+		const ulong ix = ex - 2u * hx, iy = ey - 2u * hy, iz = ez - 2u * hz;
+		const ulong local_cells = p.cells();
+		const uchar* const lf = sub.fields().flags.data();
+		const float* const lu = sub.fields().velocity.data();
+		const float* const ux = lu;
+		const float* const uy = lu + local_cells;
+		const float* const uz = lu + 2u * local_cells;
+		std::vector<Findings> z_found((std::size_t)iz);
+		parallel_for(iz, [&](const ulong z) {
+			Findings& f = z_found[(std::size_t)z];
+			const ulong z_off = (hz + z) * ey;
+			for(ulong y = 0u; y < iy; ++y) {
+				const ulong row = (z_off + hy + y) * ex + hx;
+				for(ulong x = 0u; x < ix; ++x) {
+					const ulong idx = row + x;
+					const uchar type = lf[idx];
+					const uchar boundary = type & (CELL_SOLID | CELL_EQUILIBRIUM);
+					f.types |= type;
+					if(boundary == (CELL_SOLID | CELL_EQUILIBRIUM)) f.moving = true;
+					else if(boundary == CELL_SOLID && (ux[idx] != 0.0f || uy[idx] != 0.0f || uz[idx] != 0.0f)) f.moving = true;
+					if(boundary == CELL_EQUILIBRIUM) f.equilibrium = true;
+				}
+			}
+		});
+		for(const Findings& f : z_found) {
+			all.types |= f.types;
+			all.moving = all.moving || f.moving;
+			all.equilibrium = all.equilibrium || f.equilibrium;
+		}
+	}
+	if(distributed) {
+		std::uint64_t bits[10] = {};
+		for(int b = 0; b < 8; ++b) bits[b] = ((all.types >> b) & 1u) ? 1ull : 0ull;
+		bits[8] = all.moving ? 1ull : 0ull;
+		bits[9] = all.equilibrium ? 1ull : 0ull;
+		coollbm::mpi_allreduce_sum_uint64(bits, 10u);
+		all.types = 0u;
+		for(int b = 0; b < 8; ++b) if(bits[b] != 0ull) all.types |= (uchar)(1u << b);
+		all.moving = bits[8] != 0ull;
+		all.equilibrium = bits[9] != 0ull;
+	}
+	if(coollbm::mpi_is_root()) {
+		if(all.moving && !get_moving_solid_voxels_enabled())
+			log_warning("Some solid cells carry a wall velocity, but moving boundaries are not supported; they act as resting walls.");
+		if(!all.equilibrium)
+			log_warning("No equilibrium boundary cells (CELL_EQUILIBRIUM) are set; the lattice has no inflow or outflow.");
+	}
 	if(all.types&(CELL_FLUID|CELL_INTERFACE|CELL_GAS))
 		fatal_error("Some cells carry the free-surface types CELL_FLUID/CELL_INTERFACE/CELL_GAS, but free surfaces are not supported.");
 }

@@ -20,8 +20,11 @@
 namespace coollbm::solver {
 
 enum class Stage : unsigned char {
+	pressure_boundaries,
 	thermal_outlet,
+	rotating_voxels,
 	immersed_forcing,
+	curved_walls,
 	stream_collide,
 	population_halo,
 	device_barrier,
@@ -34,6 +37,9 @@ struct PipelineConfig {
 	unsigned local_subdomains = 1u; // subdomains of this process
 	bool split = false;             // more than one subdomain globally
 	bool immersed_forcing = false;  // SurfaceIBM runtime attached
+	bool rotating_voxels = false;   // moving/rotating voxel runtime attached
+	bool pressure_boundaries = false; // zero-gradient outer pressure faces active
+	bool curved_walls = false;      // sub-cell curved-wall boundary runtime attached
 };
 
 class StepPipeline {

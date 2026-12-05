@@ -17,7 +17,7 @@ Subdomain::Subdomain(const Decomposition& grid, const unsigned id, const gpu::De
 	kernels_.init_damping_tables();
 	if(grid.any_split())
 		halo_ = HaloPort(device_, fields_, grid.halo_capacity(), halo_cell_bytes(storage_of(features_)), time(),
-			features_.temperature_enabled);
+			features_.temperature_enabled, features_.subgrid.uses_velocity_gradient());
 	luw_emit_progress("gpu_memory", "Configuring GPU memory", "Device "+ordinal+" buffers ready", 1ll, 1ll, false);
 }
 
@@ -46,6 +46,10 @@ void Subdomain::bake_flag_hints() {
 	kernels_.bake_flag_hints();
 }
 
+void Subdomain::sync_sgs_velocity() {
+	kernels_.sync_sgs_velocity();
+}
+
 void Subdomain::initialize_fields() {
 	kernels_.initialize(physics_.forces, fields_.force.has_host() ? 1u : 0u);
 }
@@ -62,6 +66,11 @@ void Subdomain::refresh_macros() {
 	temperature_outlet();
 	kernels_.update_macros(time(), physics_.forces, fields_.force.has_host() ? 1u : 0u);
 	macros_time_ = time();
+}
+
+void Subdomain::pressure_boundaries() {
+	if(physics_.pressure_face_mask!=0u)
+		kernels_.pressure_boundaries(time(), physics_.pressure_face_mask, placement_, grid_);
 }
 
 void Subdomain::temperature_outlet() {
@@ -86,6 +95,11 @@ void Subdomain::ibm_base_predictor(gpu::MirroredBuffer<ulong>& support, const ul
 	// velocity of its support cells after it has reset its own force field.
 	if(!features_.surface_ibm.enabled || count==0u) return;
 	kernels_.update_ibm_support(time(), physics_.forces, fields_.force.has_host() ? 1u : 0u, support, count);
+}
+
+void Subdomain::ibm_base_predictor_dynamic(gpu::Buffer<ulong>& support_with_count, const ulong capacity) {
+	if(!features_.surface_ibm.enabled || capacity==0u) return;
+	kernels_.update_ibm_support_dynamic(time(), physics_.forces, fields_.force.has_host() ? 1u : 0u, support_with_count, capacity);
 }
 
 void Subdomain::start_subgrid_sample() {

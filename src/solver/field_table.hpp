@@ -22,6 +22,7 @@ struct LatticeStorage {
 	unsigned temperature_set = 7u;       // thermal DDFs per cell
 	unsigned temperature_face_ddfs = 1u; // thermal DDFs crossing one subdomain face
 	bool surface_ibm = false;            // SurfaceIBM force and active-cell mask
+	bool velocity_gradient_sgs = false;  // ping-pong FP16 velocity buffers for WALE/Vreman SGS
 };
 
 enum class FieldId : unsigned char {
@@ -33,7 +34,9 @@ enum class FieldId : unsigned char {
 	thermal_ddf, // thermal DDFs gi (ushort words)
 	temperature, // T
 	ibm_force,   // SurfaceIBM Eulerian force, three components
-	ibm_mask     // SurfaceIBM active-cell mask
+	ibm_mask,    // SurfaceIBM active-cell mask
+	sgs_vel_a,   // FP16C velocity ping-pong buffer A (3 components)
+	sgs_vel_b    // FP16C velocity ping-pong buffer B (3 components)
 };
 
 // Where the host copy of a field lives.

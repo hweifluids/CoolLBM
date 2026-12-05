@@ -102,18 +102,32 @@ DDF_Storage get_ddf_storage();
 const char* get_ddf_storage_name();
 uint get_ddf_bytes(); // bytes per stored DDF
 
+enum class Subgrid_Model : uint {
+	Smagorinsky = 0u, // local non-equilibrium stress Smagorinsky-Lilly (zero extra memory)
+	WALE = 1u,        // Nicoud & Ducros (1999) Wall-Adapting Local Eddy-viscosity (O(y^3) near-wall, 0 in pure shear)
+	Vreman = 2u       // Vreman (2004) algebraic velocity-gradient eddy-viscosity (0 in laminar/2D shear)
+};
+const char* get_subgrid_model_name(Subgrid_Model model);
+
 struct Subgrid_Configuration {
 #ifdef SUBGRID
 	bool enabled = true;
 #else
 	bool enabled = false;
 #endif
+	Subgrid_Model model = Subgrid_Model::Smagorinsky;
 	float smagorinsky_constant = 0.173265956f;
+	float wale_constant = 0.325f;
+	float vreman_constant = 0.07f;
 	bool scalar_coupling = true;
 	float turbulent_prandtl = 1.0f;
-	// -1 selects the local stress-derived Smagorinsky value. A non-negative
+	// -1 selects the local SGS model value. A non-negative
 	// value is an LBM-unit constant eddy viscosity for deterministic tests.
 	float fixed_eddy_viscosity = -1.0f;
+
+	bool uses_velocity_gradient() const noexcept {
+		return enabled && model != Subgrid_Model::Smagorinsky && fixed_eddy_viscosity < 0.0f;
+	}
 };
 
 struct Subgrid_Statistics {
@@ -262,6 +276,49 @@ extern int sponge_n_cells;
 extern float sponge_inv_tau_lbmu;
 extern int sponge_ref_mode;
 
+// Scoped override for whether newly constructed solvers compile in moving/
+// rotating solid voxel support (default false for zero overhead on static runs).
+bool set_moving_solid_voxels_enabled(bool enabled);
+bool get_moving_solid_voxels_enabled();
+class Moving_Solid_Voxels_Scope {
+public:
+	explicit Moving_Solid_Voxels_Scope(bool enabled);
+	~Moving_Solid_Voxels_Scope();
+	Moving_Solid_Voxels_Scope(const Moving_Solid_Voxels_Scope&) = delete;
+	Moving_Solid_Voxels_Scope& operator=(const Moving_Solid_Voxels_Scope&) = delete;
+private:
+	bool previous_enabled = false;
+};
+
+// Scoped override for whether newly constructed solvers compile in specular
+// free-slip reflection on outer CELL_SOLID|CELL_AUX_X faces (zero overhead on
+// bulk interior cells via out-of-line boundary helper).
+bool set_free_slip_boundaries_enabled(bool enabled);
+bool get_free_slip_boundaries_enabled();
+class Free_Slip_Boundaries_Scope {
+public:
+	explicit Free_Slip_Boundaries_Scope(bool enabled);
+	~Free_Slip_Boundaries_Scope();
+	Free_Slip_Boundaries_Scope(const Free_Slip_Boundaries_Scope&) = delete;
+	Free_Slip_Boundaries_Scope& operator=(const Free_Slip_Boundaries_Scope&) = delete;
+private:
+	bool previous_enabled = false;
+};
+
+// Scoped override for whether newly constructed solvers compile in the sparse
+// sub-cell curved-wall boundary kernels (zero overhead on stream_collide).
+bool set_curved_walls_enabled(bool enabled);
+bool get_curved_walls_enabled();
+class Curved_Walls_Scope {
+public:
+	explicit Curved_Walls_Scope(bool enabled);
+	~Curved_Walls_Scope();
+	Curved_Walls_Scope(const Curved_Walls_Scope&) = delete;
+	Curved_Walls_Scope& operator=(const Curved_Walls_Scope&) = delete;
+private:
+	bool previous_enabled = false;
+};
+
 namespace coollbm::solver {
 
 // Snapshot of every runtime selection a solver compiles into its kernels and
@@ -282,6 +339,9 @@ struct FeatureSet {
 	Subgrid_Configuration subgrid;
 	surface_ibm::Config surface_ibm;
 	Wall_Model_Lattice wall_model;
+	bool moving_solid_voxels = false;
+	bool free_slip_boundaries = false;
+	bool curved_walls = false;
 
 	// The current process-wide selections, with the wall model resolved for
 	// the active nesting level and the global Units scale.

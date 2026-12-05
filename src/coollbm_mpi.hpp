@@ -1,9 +1,36 @@
 #ifndef COOLLBM_MPI_HPP
 #define COOLLBM_MPI_HPP
 
+#include <cstddef>
 #include <cstdint>
 
 namespace coollbm {
+
+struct MpiTransfer {
+	int peer_rank = 0;
+	void* buffer = nullptr;
+	std::uint64_t bytes = 0u;
+	int tag = 0;
+};
+
+// Returns true when CUDA-aware GPU-direct MPI transfers are enabled
+// (COOLLBM_CUDA_AWARE_MPI=1, or MPICH_GPU_SUPPORT_ENABLED=1 when
+// COOLLBM_CUDA_AWARE_MPI is unset).
+bool mpi_cuda_aware_enabled();
+
+// General sparse peer-to-peer non-blocking byte exchange on the simulation
+// communicator (posts all Irecv, then all Isend, then Waitall). Safe with both
+// host pinned buffers and CUDA-aware device pointers.
+void mpi_exchange_sparse_bytes(
+	const MpiTransfer* sends,
+	std::size_t send_count,
+	const MpiTransfer* recvs,
+	std::size_t recv_count);
+
+// All-to-all exchange of one uint64 count per rank (setup-time sparse discovery).
+void mpi_alltoall_uint64(
+	const std::uint64_t* send_per_rank,
+	std::uint64_t* recv_per_rank);
 
 // MPI is initialized from the executable entry point before CULBM starts
 // worker threads. A direct launch remains on the local multi-GPU path;

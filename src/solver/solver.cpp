@@ -116,17 +116,39 @@ Solver::Solver(const uint nx, const uint ny, const uint nz, const uint dx, const
 }
 
 Solver::~Solver() {
+	curved_walls_.reset();
 	forcing_.reset(); // its device buffers go before the subdomains
+	rotating_voxels_.reset();
 }
 
 void Solver::attach_immersed_forcing(std::unique_ptr<ImmersedForcing> forcing) {
 	forcing_ = std::move(forcing);
-	pipeline_.build(PipelineConfig{local_count(), grid_.any_split(), has_immersed_forcing()});
+	pipeline_.build(PipelineConfig{local_count(), grid_.any_split(), has_immersed_forcing(), has_rotating_voxels(), physics_.pressure_face_mask!=0u, has_curved_walls()});
 }
 
 void Solver::detach_immersed_forcing() {
 	forcing_.reset();
-	pipeline_.build(PipelineConfig{local_count(), grid_.any_split(), false});
+	pipeline_.build(PipelineConfig{local_count(), grid_.any_split(), false, has_rotating_voxels(), physics_.pressure_face_mask!=0u, has_curved_walls()});
+}
+
+void Solver::attach_rotating_voxels(std::unique_ptr<RotatingVoxelRuntime> runtime) {
+	rotating_voxels_ = std::move(runtime);
+	pipeline_.build(PipelineConfig{local_count(), grid_.any_split(), has_immersed_forcing(), has_rotating_voxels(), physics_.pressure_face_mask!=0u, has_curved_walls()});
+}
+
+void Solver::detach_rotating_voxels() {
+	rotating_voxels_.reset();
+	pipeline_.build(PipelineConfig{local_count(), grid_.any_split(), has_immersed_forcing(), false, physics_.pressure_face_mask!=0u, has_curved_walls()});
+}
+
+void Solver::attach_curved_walls(std::unique_ptr<CurvedWallRuntime> runtime) {
+	curved_walls_ = std::move(runtime);
+	pipeline_.build(PipelineConfig{local_count(), grid_.any_split(), has_immersed_forcing(), has_rotating_voxels(), physics_.pressure_face_mask!=0u, has_curved_walls()});
+}
+
+void Solver::detach_curved_walls() {
+	curved_walls_.reset();
+	pipeline_.build(PipelineConfig{local_count(), grid_.any_split(), has_immersed_forcing(), has_rotating_voxels(), physics_.pressure_face_mask!=0u, false});
 }
 
 void Solver::set_rotation(const float omega_x, const float omega_y, const float omega_z) {
@@ -153,6 +175,11 @@ bool Solver::set_temperature_outlet_face(const int face) {
 	return true;
 }
 
+void Solver::set_pressure_face_mask(const uint face_mask) {
+	physics_.pressure_face_mask = face_mask & 0x3Fu;
+	pipeline_.build(PipelineConfig{local_count(), grid_.any_split(), has_immersed_forcing(), has_rotating_voxels(), physics_.pressure_face_mask!=0u, has_curved_walls()});
+}
+
 void Solver::barrier() const {
 	if(distributed_) coollbm::mpi_barrier();
 }
@@ -163,6 +190,12 @@ void Solver::barrier() const {
 // whose global z=0 cell is not a wall carry 0xFFFF. SurfaceIBM solvers only
 // model the compacted ground row, so their map ignores solids above it.
 void Solver::build_wall_columns() {
+	bool any_sgs_wall = false;
+	for(const auto& s : locals_) {
+		if(s->wall_model().sgs) { any_sgs_wall = true; break; }
+	}
+	if(!any_sgs_wall) return;
+	if(distributed_) flags_.download();
 	const long long nx = grid_.size(0u), ny = grid_.size(1u);
 	const ulong nz = grid_.size(2u);
 	const bool single = (grid_.count()==1u);
@@ -203,10 +236,11 @@ void Solver::build_wall_columns() {
 
 void Solver::initialize() {
 	CaseValidator::check_immersed_boundary(has_ibm_storage(), has_immersed_forcing());
-	CaseValidator::check_cell_types(flags_, velocity_);
+	CaseValidator::check_local_cell_types(locals_, distributed_);
 	for(const auto& s : locals_) s->fields().density.upload_async();
 	for(const auto& s : locals_) s->fields().velocity.upload_async();
 	for(const auto& s : locals_) s->fields().flags.upload_async();
+	if(rotating_voxels_) rotating_voxels_->apply_state_at_step(0u, false);
 	build_wall_columns();
 	// F has a host copy only once the host wrote or read it; until then the
 	// device keeps the zeros it was created with.
@@ -218,9 +252,11 @@ void Solver::initialize() {
 	for(const auto& s : locals_) s->advance_clock();
 	halos_.exchange(HaloField::flags);
 	for(const auto& s : locals_) s->bake_flag_hints();
+	if(curved_walls_) curved_walls_->on_initialize();
 	for(const auto& s : locals_) s->initialize_fields();
 	halos_.exchange(HaloField::macros);
 	if(features_.temperature_enabled) halos_.exchange(HaloField::temperature);
+	// HaloField::populations fuses sgs_velocity when WALE/Vreman is active.
 	halos_.exchange(HaloField::populations);
 	synchronize();
 	for(const auto& s : locals_) s->rewind_clock();
@@ -231,16 +267,26 @@ void Solver::initialize() {
 void Solver::step() {
 	for(const Stage stage : pipeline_.stages()) {
 		switch(stage) {
+		case Stage::pressure_boundaries:
+			for(const auto& s : locals_) s->pressure_boundaries();
+			break;
 		case Stage::thermal_outlet:
 			for(const auto& s : locals_) s->temperature_outlet();
 			break;
+		case Stage::rotating_voxels:
+			rotating_voxels_->prepare_step();
+			break;
 		case Stage::immersed_forcing:
 			forcing_->prepare_step();
+			break;
+		case Stage::curved_walls:
+			curved_walls_->prepare_step();
 			break;
 		case Stage::stream_collide:
 			for(const auto& s : locals_) s->stream_collide();
 			break;
 		case Stage::population_halo:
+			// Fused populations + sgs_velocity exchange (single round-trip per axis).
 			halos_.exchange(HaloField::populations);
 			break;
 		case Stage::device_barrier:
@@ -284,11 +330,13 @@ void Solver::refresh_macros() {
 
 void Solver::bake_flag_hints() {
 	for(const auto& s : locals_) s->bake_flag_hints();
+	if(curved_walls_) curved_walls_->reapply_flag_hints();
 }
 
 void Solver::publish_flags() {
 	halos_.exchange(HaloField::flags);
 	for(const auto& s : locals_) s->bake_flag_hints();
+	if(curved_walls_) curved_walls_->reapply_flag_hints();
 	synchronize();
 }
 
@@ -788,8 +836,27 @@ bool Solver::read_checkpoint_block(std::istream& in, ulong& restored_step, std::
 		}
 		s->set_clock(static_cast<ulong>(hdr.step));
 	}
+	if(features_.subgrid.uses_velocity_gradient()) {
+		for(const auto& s : locals_) s->sync_sgs_velocity();
+		if(grid_.any_split()) {
+			// Populate halos of whichever ping-pong buffer the next step reads.
+			for(const auto& s : locals_) s->advance_clock();
+			halos_.exchange(HaloField::sgs_velocity);
+			for(const auto& s : locals_) s->set_clock(static_cast<ulong>(hdr.step));
+		}
+	}
 	synchronize();
 	restored_step = static_cast<ulong>(hdr.step);
+	if(rotating_voxels_) {
+		rotating_voxels_->apply_state_at_step(static_cast<std::uint64_t>(restored_step), false);
+		publish_flags();
+	}
+	if(forcing_) {
+		forcing_->on_checkpoint_restore(static_cast<unsigned long long>(restored_step));
+	}
+	if(curved_walls_) {
+		curved_walls_->on_checkpoint_restore(static_cast<std::uint64_t>(restored_step));
+	}
 	return true;
 }
 

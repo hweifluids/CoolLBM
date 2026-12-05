@@ -106,9 +106,21 @@ string feature_list(const Solver& solver) {
 #endif
 	if(forces.omega_x!=0.0f || forces.omega_y!=0.0f || forces.omega_z!=0.0f) on.push_back("Coriolis");
 	if(forces.fx!=0.0f || forces.fy!=0.0f || forces.fz!=0.0f) on.push_back("volume force");
-	if(f.subgrid.enabled) on.push_back("Smagorinsky SGS (Cs "+to_string(f.subgrid.smagorinsky_constant, 4u)+")");
+	if(f.subgrid.enabled) {
+		if(f.subgrid.fixed_eddy_viscosity>=0.0f) {
+			on.push_back("Fixed SGS (nu_t "+to_string(f.subgrid.fixed_eddy_viscosity, 5u)+")");
+		} else if(f.subgrid.model==Subgrid_Model::WALE) {
+			on.push_back("WALE SGS (Cw "+to_string(f.subgrid.wale_constant, 4u)+")");
+		} else if(f.subgrid.model==Subgrid_Model::Vreman) {
+			on.push_back("Vreman SGS (cv "+to_string(f.subgrid.vreman_constant, 4u)+")");
+		} else {
+			on.push_back("Smagorinsky SGS (Cs "+to_string(f.subgrid.smagorinsky_constant, 4u)+")");
+		}
+	}
 	if(f.wall_model.enabled) on.push_back(f.wall_model.ground_only ? "wall model (voxel walls)" : "wall model");
 	if(f.surface_ibm.enabled) on.push_back("SurfaceIBM");
+	if(solver.has_curved_walls())
+		on.push_back(solver.curved_walls()->wall_model_active() ? "CurvedWall (Reichardt WM)" : "CurvedWall (Bouzidi)");
 	if(solver.statistics_active()) on.push_back("device statistics");
 	if(solver.probes_active()) on.push_back("velocity probes");
 	return on.empty() ? string("none") : join(on, ", ");

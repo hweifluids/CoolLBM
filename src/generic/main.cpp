@@ -49,7 +49,7 @@ std::string solver_info_text() {
     info += "vtkhdf=0\n";
 #endif
     info += "deck_format=toml(.coollbm)\n";
-    info += "mesh_features=d3q19,d3q27,thermal_d3q7,thermal_d3q19,fp16c,fp16s,fp32,sgs_les,wall_model,surface_ibm,vertical_nesting,gpu_particles,ipc_control,checkpoint_resume,pull_insitu,manifest_v2\n";
+    info += "mesh_features=d3q19,d3q27,thermal_d3q7,thermal_d3q19,fp16c,fp16s,fp32,sgs_les,wale_sgs,vreman_sgs,wall_model,curved_wall,surface_ibm,vertical_nesting,box_nesting,gpu_particles,ipc_control,checkpoint_resume,pull_insitu,manifest_v2,rotating_machinery\n";
     return info;
 }
 

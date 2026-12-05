@@ -129,6 +129,7 @@ endfunction()
 coollbm_embed_cuda_source(cuda_prelude.cuh coollbm_cuda_prelude)
 coollbm_embed_cuda_source(lbm_kernels.cu coollbm_lbm_kernels)
 coollbm_embed_cuda_source(runtime_kernels.cu coollbm_runtime_kernels)
+coollbm_embed_cuda_source(curved_wall_kernels.cu coollbm_curved_wall_kernels)
 coollbm_embed_cuda_source(particle_advection_kernels.cu coollbm_particle_advection_kernels)
 coollbm_embed_cuda_source(surface_ibm_kernels.cu coollbm_surface_ibm_kernels)
 include_directories(BEFORE "${COOLLBM_GENERATED_CUDA_DIR}")
@@ -140,12 +141,14 @@ set(COOLLBM_SOLVER_SRC "${CMAKE_CURRENT_LIST_DIR}/src/solver")
 set(COOLLBM_SOLVER_CORE_SOURCES
     "${COOLLBM_SOLVER_SRC}/kernel.cpp"
     "${COOLLBM_SOLVER_SRC}/case_validator.cpp"
+    "${COOLLBM_SOLVER_SRC}/curved_wall.cpp"
     "${COOLLBM_SOLVER_SRC}/field_set.cpp"
     "${COOLLBM_SOLVER_SRC}/field_table.cpp"
     "${COOLLBM_SOLVER_SRC}/field_view.cpp"
     "${COOLLBM_SOLVER_SRC}/halo_exchanger.cpp"
     "${COOLLBM_SOLVER_SRC}/kernel_set.cpp"
     "${COOLLBM_SOLVER_SRC}/lattice_config.cpp"
+    "${COOLLBM_SOLVER_SRC}/rotating_body.cpp"
     "${COOLLBM_SOLVER_SRC}/solver.cpp"
     "${COOLLBM_SOLVER_SRC}/step_pipeline.cpp"
     "${COOLLBM_SOLVER_SRC}/subdomain.cpp"
@@ -175,6 +178,8 @@ set(COOLLBM_CORE_SOURCES
     ${COOLLBM_GPU_SOURCES}
     ${COOLLBM_REPORT_SOURCES}
     ${COOLLBM_SURFACE_IBM_RUNTIME_SOURCES}
+    "${CMAKE_CURRENT_LIST_DIR}/src/box_nesting_plan.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/box_nesting.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/coollbm_mpi.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/nested_runtime.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/nested_solver.cpp"
@@ -364,6 +369,54 @@ if(BUILD_TESTING AND COOLLBM_BUILD_TESTS)
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${COOLLBM_HDF5_RUNTIME_TARGET}>")
     endif()
 
+    add_executable(CoolLBM-wale-vreman-sgs-gpu-test
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_wale_vreman_sgs_gpu.cpp")
+    coollbm_apply_compiler_flags(CoolLBM-wale-vreman-sgs-gpu-test)
+    coollbm_apply_exe_link_flags(CoolLBM-wale-vreman-sgs-gpu-test)
+    target_link_libraries(CoolLBM-wale-vreman-sgs-gpu-test PRIVATE coollbm_generic)
+    add_test(NAME CoolLBM.WaleVremanSgsGPU COMMAND CoolLBM-wale-vreman-sgs-gpu-test)
+    set_tests_properties(CoolLBM.WaleVremanSgsGPU PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 180
+        RUN_SERIAL TRUE
+        LABELS "gpu;sgs;wale;vreman")
+    if(WIN32 AND COOLLBM_HDF5_RUNTIME_TARGET)
+        set_tests_properties(CoolLBM.WaleVremanSgsGPU PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${COOLLBM_HDF5_RUNTIME_TARGET}>")
+    endif()
+
+    add_executable(CoolLBM-curved-wall-gpu-test
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_curved_wall_gpu.cpp")
+    coollbm_apply_compiler_flags(CoolLBM-curved-wall-gpu-test)
+    coollbm_apply_exe_link_flags(CoolLBM-curved-wall-gpu-test)
+    target_link_libraries(CoolLBM-curved-wall-gpu-test PRIVATE coollbm_generic)
+    add_test(NAME CoolLBM.CurvedWallGPU COMMAND CoolLBM-curved-wall-gpu-test)
+    set_tests_properties(CoolLBM.CurvedWallGPU PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 240
+        RUN_SERIAL TRUE
+        LABELS "gpu;curved-wall;bouzidi;wall-model")
+    if(WIN32 AND COOLLBM_HDF5_RUNTIME_TARGET)
+        set_tests_properties(CoolLBM.CurvedWallGPU PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${COOLLBM_HDF5_RUNTIME_TARGET}>")
+    endif()
+
+    add_executable(CoolLBM-box-nesting-gpu-test
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_box_nesting_gpu.cpp")
+    coollbm_apply_compiler_flags(CoolLBM-box-nesting-gpu-test)
+    coollbm_apply_exe_link_flags(CoolLBM-box-nesting-gpu-test)
+    target_link_libraries(CoolLBM-box-nesting-gpu-test PRIVATE coollbm_generic)
+    add_test(NAME CoolLBM.BoxNestingGPU COMMAND CoolLBM-box-nesting-gpu-test)
+    set_tests_properties(CoolLBM.BoxNestingGPU PROPERTIES
+        SKIP_RETURN_CODE 77
+        TIMEOUT 240
+        RUN_SERIAL TRUE
+        LABELS "gpu;nesting;box-nesting;rohde")
+    if(WIN32 AND COOLLBM_HDF5_RUNTIME_TARGET)
+        set_tests_properties(CoolLBM.BoxNestingGPU PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${COOLLBM_HDF5_RUNTIME_TARGET}>")
+    endif()
+
     add_test(
         NAME CoolLBM.GenericCliValidate
         COMMAND $<TARGET_FILE:CoolLBM> --validate
@@ -386,6 +439,7 @@ if(BUILD_TESTING AND COOLLBM_BUILD_TESTS)
             "${COOLLBM_DEVICE_SRC}/cuda_prelude.cuh"
             "${COOLLBM_DEVICE_SRC}/lbm_kernels.cu"
             "${COOLLBM_DEVICE_SRC}/runtime_kernels.cu"
+            "${COOLLBM_DEVICE_SRC}/curved_wall_kernels.cu"
             "${COOLLBM_DEVICE_SRC}/particle_advection_kernels.cu"
             "${COOLLBM_DEVICE_SRC}/surface_ibm_kernels.cu")
     set_tests_properties(CoolLBM.CudaSourceEmbedding PROPERTIES LABELS "cuda;source;build")
@@ -645,6 +699,19 @@ if(BUILD_TESTING AND COOLLBM_BUILD_TESTS)
         SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE LABELS "gpu;collision;srt;trt;mrt")
     if(WIN32 AND COOLLBM_HDF5_RUNTIME_TARGET)
         set_tests_properties(CoolLBM.CollisionOperatorsGPU PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${COOLLBM_HDF5_RUNTIME_TARGET}>")
+    endif()
+
+    add_executable(CoolLBM-rotating-machinery-gpu-test
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_rotating_machinery_gpu.cpp")
+    coollbm_apply_compiler_flags(CoolLBM-rotating-machinery-gpu-test)
+    coollbm_apply_exe_link_flags(CoolLBM-rotating-machinery-gpu-test)
+    target_link_libraries(CoolLBM-rotating-machinery-gpu-test PRIVATE coollbm_generic)
+    add_test(NAME CoolLBM.RotatingMachineryGPU COMMAND CoolLBM-rotating-machinery-gpu-test)
+    set_tests_properties(CoolLBM.RotatingMachineryGPU PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE LABELS "gpu;rotating;surface_ibm;wall_model;nesting")
+    if(WIN32 AND COOLLBM_HDF5_RUNTIME_TARGET)
+        set_tests_properties(CoolLBM.RotatingMachineryGPU PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${COOLLBM_HDF5_RUNTIME_TARGET}>")
     endif()
 
