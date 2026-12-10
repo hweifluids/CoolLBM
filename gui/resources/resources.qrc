@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/coollbm">
+    <file>ColorMaps.json</file>
+  </qresource>
+</RCC>

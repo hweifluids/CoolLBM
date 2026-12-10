@@ -1,0 +1,23 @@
+# Build outputs and caches
+/build/
+/build-*/
+/bin/
+/gui/build/
+/gui/build-*/
+/gui/bin/
+/test-output/
+/*.out
+/*.err
+
+# Python offline validation caches
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Local validation run results
+/validation/gea/results/
+
+# IDE and CMake user presets
+/.vs/
+/.vscode/
+/CMakeUserPresets.json
