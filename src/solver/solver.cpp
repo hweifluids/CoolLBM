@@ -62,6 +62,9 @@ Solver::Solver(const uint nx, const uint ny, const uint nz, const uint dx, const
 		log_warning("The lattice "+requested+" is not divisible into "+to_string(dx)+"x"+to_string(dy)+"x"+to_string(dz)+
 			" subdomains; it is reduced to "+fitted+".");
 	features_ = FeatureSet::current();
+	if(features_.is_kbc_compressible() && features_.velocity_set!=27u) {
+		fatal_error("Fully compressible KBC requires the D3Q27 momentum velocity set (select Momentum_Lattice::Q27).");
+	}
 	report_wall_model(features_.wall_model);
 	physics_.transport.nu = coefficients.nu;
 	physics_.transport.alpha = coefficients.alpha;

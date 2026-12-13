@@ -53,7 +53,8 @@ struct RunOut {
 RunOut run_deck_text(const std::string& toml_text,
                      const std::string& tag,
                      const std::filesystem::path& resume_ckpt = {},
-                     const std::filesystem::path& save_ckpt = {}) {
+                     const std::filesystem::path& save_ckpt = {},
+                     std::uint64_t telemetry_interval_ms = 20u) {
     RunOut out;
     const std::filesystem::path tmp = std::filesystem::temp_directory_path() / ("coollbm_box_test_" + tag);
     std::error_code ec;
@@ -71,7 +72,7 @@ RunOut run_deck_text(const std::string& toml_text,
 
     RunControlOptions opts;
     opts.emit_telemetry = true;
-    opts.telemetry_interval_ms = 20u;
+    opts.telemetry_interval_ms = telemetry_interval_ms;
     opts.resume_checkpoint = resume_ckpt;
     opts.save_checkpoint = save_ckpt;
     out.ok = run_coollbm_case(deck, out.summary, opts);
@@ -544,20 +545,33 @@ lift_dir = [0.0, 0.0, 1.0]
 vtk = false
 )";
 
-        const RunOut ru = run_deck_text(uniform_fine, "sphere_unif");
-        const RunOut rb = run_deck_text(box_nested, "sphere_box");
+        // At 20 ms the fine-grid tail can contain only five points, which
+        // aliases the oscillatory drag. Both runs cover the same physical time.
+        const RunOut ru = run_deck_text(uniform_fine, "sphere_unif", {}, {}, 1u);
+        const RunOut rb = run_deck_text(box_nested, "sphere_box", {}, {}, 1u);
         ok &= check(ru.ok && !ru.rows.empty(), "Uniform fine sphere reference completed");
         ok &= check(rb.ok && !rb.rows.empty(), "2-level 3D box-nested sphere completed");
-        if (!ru.rows.empty() && !rb.rows.empty()) {
+        auto covers_tail = [](const std::vector<MonitorRow>& rows) {
+            return rows.size() >= 2 && rows.front().step <= rows.back().step * (2.0 / 3.0);
+        };
+        const bool covered = covers_tail(ru.rows) && covers_tail(rb.rows);
+        ok &= check(covered, "Both sphere histories cover the final third of simulated time");
+        if (covered) {
+            // Wall-clock telemetry is irregular. Each grid has a fixed dt, so
+            // integrate by step and interpolate at the exact start of the tail.
             auto avg_tail = [](const std::vector<MonitorRow>& rows, auto getter) {
-                const std::size_t start = (rows.size() * 2u) / 3u;
-                double s = 0.0;
-                std::size_t n = 0u;
-                for (std::size_t i = start; i < rows.size(); ++i) {
-                    s += getter(rows[i]);
-                    ++n;
+                const double start = rows.back().step * (2.0 / 3.0);
+                double integral = 0.0;
+                for (std::size_t i = 1; i < rows.size(); ++i) {
+                    const auto& a = rows[i - 1];
+                    const auto& b = rows[i];
+                    const double left = std::max(start, a.step);
+                    if (b.step <= left) continue;
+                    const double t = (left - a.step) / (b.step - a.step);
+                    const double value = getter(a) + t * (getter(b) - getter(a));
+                    integral += (b.step - left) * 0.5 * (value + getter(b));
                 }
-                return n > 0u ? (s / static_cast<double>(n)) : 0.0;
+                return integral / (rows.back().step - start);
             };
             const double cd_u = avg_tail(ru.rows, [](const MonitorRow& r) { return r.cd; });
             const double cl_u = avg_tail(ru.rows, [](const MonitorRow& r) { return r.cl; });

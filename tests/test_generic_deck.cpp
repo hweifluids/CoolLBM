@@ -61,6 +61,29 @@ radius = 4.5
     require(err.find("duplicate") != std::string::npos, "duplicate key error not descriptive");
 }
 
+void test_kbc_selection() {
+    using namespace coollbm::generic;
+    const std::string base = "[domain]\nresolution = [16,16,16]\n[time]\nsteps = 50\n"
+                             "[units]\nmode = \"lattice\"\n[physics]\nkinematic_viscosity = 0.01\n"
+                             "[lattice]\nvelocity_set = \"D3Q27\"\ncollision = \"KBC\"\n";
+    CoolLBMDeck deck;
+    std::string err;
+    require(parse_coollbm_deck_text(base, {}, deck, err) && deck.kbc.variant == KBC_Variant::Auto &&
+            deck.kbc.resolved_variant() == KBC_Variant::N4, "weakly compressible KBC default");
+    const std::string comp = base + "kbc_compressible = true\n";
+    require(parse_coollbm_deck_text(comp, {}, deck, err) && deck.kbc.resolved_variant() == KBC_Variant::N1,
+            "compressible KBC default");
+    const auto toml = format_coollbm_deck_toml(deck);
+    require(toml.find("kbc_variant = \"auto\"") != std::string::npos &&
+            parse_coollbm_deck_text(toml, {}, deck, err) && deck.kbc.variant == KBC_Variant::Auto &&
+            format_coollbm_deck_dump(deck).find("kbc_resolved_variant = N1") != std::string::npos,
+            "KBC auto round-trip and resolved report");
+    require(parse_coollbm_deck_text(comp + "kbc_variant = \"N4\"\n", {}, deck, err) &&
+            deck.kbc.resolved_variant() == KBC_Variant::N4, "explicit KBC variant must take priority");
+    require(!parse_coollbm_deck_text(comp + "kbc_variant = \"unknown\"\n", {}, deck, err),
+            "unknown KBC variants must be rejected");
+}
+
 void test_deck_lattice_and_si() {
     const std::string lattice_toml = R"TOML(
 [case]
@@ -96,6 +119,34 @@ type = "wall"
     require(deck.faces[4].type == coollbm::generic::BoundaryType::Wall &&
             deck.faces[5].type == coollbm::generic::BoundaryType::Wall, "bottom/top wall mismatch");
     require(deck.faces[0].type == coollbm::generic::BoundaryType::Periodic, "default face should be periodic");
+    using Integration = coollbm::solver::Curved_Wall_Pressure_Integration;
+    require(deck.curved_wall.pressure_integration == Integration::MomentumBalance && !deck.curved_wall.confined_bounce_back,
+            "default curved-wall reaction should use the final link impulse");
+    const auto cw = lattice_toml + "\n[physics.curved_wall]\nenabled = true\nmode = \"wall_model\"\n";
+    for (const auto* mode : {"momentum_balance", "gauss_links"}) {
+        const std::string option = std::string("pressure_integration = \"") + mode + "\"";
+        require(coollbm::generic::parse_coollbm_deck_text(cw + option + "\n", {}, deck, err) &&
+                coollbm::generic::format_coollbm_deck_toml(deck).find(option) != std::string::npos,
+                "link reaction mode should round-trip");
+    }
+    require(!coollbm::generic::parse_coollbm_deck_text(cw + "pressure_integration = \"typo\"\n", {}, deck, err) &&
+            err.find("pressure_integration") != std::string::npos, "invalid pressure integration should be rejected");
+    for (const auto* invalid : {"friction_length_m = -0.1", "transition_re = 0"}) {
+        require(!coollbm::generic::parse_coollbm_deck_text(cw + invalid + "\n", {}, deck, err),
+                "invalid transition setting should be rejected");
+    }
+    require(coollbm::generic::parse_coollbm_deck_text(cw + "pressure_integration = \"stl_exact\"\nconfined_bounce_back = true\n"
+            "friction_length_m = 0.125\ntransition_re = 400000\n",
+            {}, deck, err), "STL surface deck failed: " + err);
+    const auto serialized = coollbm::generic::format_coollbm_deck_toml(deck);
+    require(coollbm::generic::parse_coollbm_deck_text(serialized, {}, deck, err) &&
+            deck.curved_wall.pressure_integration == Integration::StlExact && deck.curved_wall.confined_bounce_back &&
+            deck.curved_wall.friction_length_m == 0.125f && deck.curved_wall.transition_re == 400000.f,
+            "curved-wall settings should round-trip");
+    require(coollbm::generic::parse_coollbm_deck_text(cw + "pressure_integration = \"stl_tangent\"\n", {}, deck, err) &&
+            deck.curved_wall.pressure_integration == Integration::StlTangent &&
+            coollbm::generic::format_coollbm_deck_toml(deck).find("pressure_integration = \"stl_tangent\"") != std::string::npos,
+            "tangential quadrature should round-trip");
 
     // Periodic symmetry check must reject periodic west + wall east
     const std::string bad_periodic = R"TOML(
@@ -299,6 +350,7 @@ netcdf = true
 int main() {
     try {
         test_toml_parser();
+        test_kbc_selection();
         test_deck_lattice_and_si();
         std::cout << "CoolLBM generic TOML & deck tests passed.\n";
         return 0;

@@ -64,6 +64,17 @@ const char* boundary_type_name(const BoundaryType type) noexcept {
 
 namespace {
 
+const char* pressure_integration_name(coollbm::solver::Curved_Wall_Pressure_Integration mode) {
+    using Integration = coollbm::solver::Curved_Wall_Pressure_Integration;
+    switch (mode) {
+        case Integration::MomentumBalance: return "momentum_balance";
+        case Integration::GaussLinks: return "gauss_links";
+        case Integration::StlExact: return "stl_exact";
+        case Integration::StlTangent: return "stl_tangent";
+    }
+    return "unknown";
+}
+
 std::string to_lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
@@ -490,15 +501,69 @@ bool resolve_and_validate(CoolLBMDeck& deck, std::string& error) {
         return false;
     }
 
+    // 1b. Validate & normalize compressible KBC settings before unit/grid scaling
+    const bool comp_kbc = deck.is_kbc_compressible();
+    if (comp_kbc) {
+        if (deck.velocity_set != Momentum_Lattice::Q27) {
+            error = "[lattice]: kbc_compressible = true requires velocity_set = \"D3Q27\"";
+            return false;
+        }
+        if (!(std::isfinite(deck.kbc.adiabatic_gamma) && deck.kbc.adiabatic_gamma > 1.001f && deck.kbc.adiabatic_gamma <= 2.5f)) {
+            error = "[lattice]: kbc_gamma must be finite and in (1.001, 2.5]";
+            return false;
+        }
+        if (!(std::isfinite(deck.kbc.prandtl) && deck.kbc.prandtl >= 0.05f && deck.kbc.prandtl <= 10.0f)) {
+            error = "[lattice]: kbc_prandtl must be finite and in [0.05, 10.0]";
+            return false;
+        }
+        if (!(std::isfinite(deck.kbc.reference_temperature) &&
+              deck.kbc.reference_temperature >= 0.08f && deck.kbc.reference_temperature <= 0.45f)) {
+            error = "[lattice]: kbc_reference_temperature must be finite and in [0.08, 0.45]";
+            return false;
+        }
+        if (!(std::isfinite(deck.kbc.energy_ghost_blend) &&
+              deck.kbc.energy_ghost_blend >= 0.0f && deck.kbc.energy_ghost_blend <= 1.0f)) {
+            error = "[lattice]: kbc_energy_ghost_blend must be finite and in [0.0, 1.0]";
+            return false;
+        }
+        if (!(std::isfinite(deck.kbc.viscosity_temp_exponent) &&
+              deck.kbc.viscosity_temp_exponent >= 0.0f && deck.kbc.viscosity_temp_exponent <= 1.5f)) {
+            error = "[lattice]: kbc_viscosity_temp_exponent must be finite and in [0.0, 1.5]";
+            return false;
+        }
+        if (!(std::isfinite(deck.kbc.entropic_thermal_coeff) &&
+              deck.kbc.entropic_thermal_coeff >= 0.0f && deck.kbc.entropic_thermal_coeff <= 5.0f)) {
+            error = "[lattice]: kbc_entropic_thermal_coeff must be finite and in [0.0, 5.0]";
+            return false;
+        }
+        if (!(std::isfinite(deck.kbc.specific_gas_constant) && deck.kbc.specific_gas_constant > 0.0f)) {
+            error = "[lattice]: kbc_gas_constant must be positive and finite";
+            return false;
+        }
+        // Fully compressible two-population DDF-KBC always carries D3Q27 total energy g_i.
+        deck.thermal_enabled = true;
+        deck.thermal_lattice = Temperature_Lattice::Q27;
+        if (!deck.has_stop_max_mach_guard) {
+            deck.stop_max_mach_guard = 1.20;
+        }
+    } else if (deck.thermal_lattice == Temperature_Lattice::Q27) {
+        error = "[lattice]: thermal_lattice = \"D3Q27\" is currently supported with collision = \"KBC\" and kbc_compressible = true";
+        return false;
+    }
+
+    const double max_u_lbm = comp_kbc
+        ? std::min(0.85, std::sqrt(std::max(0.05, 0.96 - static_cast<double>(deck.kbc.reference_temperature))))
+        : 0.3;
+
     // 2. Resolve grid dimensions & unit scaling
     if (deck.unit_mode == UnitMode::Lattice) {
         if (!deck.has_resolution) {
             error = "[domain]: 'resolution = [Nx, Ny, Nz]' is required when units.mode = \"lattice\"";
             return false;
         }
-        if (!(deck.lbm_reference_velocity > 0.0 && deck.lbm_reference_velocity < 0.3) ||
+        if (!(deck.lbm_reference_velocity > 0.0 && deck.lbm_reference_velocity < max_u_lbm) ||
             !std::isfinite(deck.lbm_reference_velocity)) {
-            error = "[units]: 'lbm_reference_velocity' must be in (0, 0.3)";
+            error = "[units]: 'lbm_reference_velocity' must be in (0, " + std::to_string(max_u_lbm) + ")";
             return false;
         }
         deck.resolved_grid = deck.resolution;
@@ -506,7 +571,9 @@ bool resolve_and_validate(CoolLBMDeck& deck, std::string& error) {
         deck.resolved_dt = 1.0;
         deck.resolved_u_scale = 1.0;
         deck.resolved_nu_lbm = deck.kinematic_viscosity;
-        deck.resolved_alpha_lbm = deck.thermal_diffusivity;
+        deck.resolved_alpha_lbm = comp_kbc
+            ? (deck.resolved_nu_lbm / static_cast<double>(deck.kbc.prandtl))
+            : deck.thermal_diffusivity;
         deck.density = 1.0;
         if (!deck.has_steps) {
             error = "[time]: 'steps' is required when units.mode = \"lattice\"";
@@ -518,9 +585,22 @@ bool resolve_and_validate(CoolLBMDeck& deck, std::string& error) {
             error = "[units]: 'reference_velocity' must be positive in SI mode";
             return false;
         }
-        if (!(deck.lbm_reference_velocity > 0.0 && deck.lbm_reference_velocity < 0.3) ||
+        if (comp_kbc) {
+            if (!(deck.reference_temperature > 0.0) || !std::isfinite(deck.reference_temperature)) {
+                error = "[units]: 'reference_temperature' (K) must be positive for compressible KBC";
+                return false;
+            }
+            if (deck.kbc.match_physical_mach) {
+                const double c_si = std::sqrt(static_cast<double>(deck.kbc.adiabatic_gamma) *
+                                              static_cast<double>(deck.kbc.specific_gas_constant) *
+                                              deck.reference_temperature);
+                const double c_lbm = deck.sound_speed_lbm();
+                deck.lbm_reference_velocity = (deck.reference_velocity / c_si) * c_lbm;
+            }
+        }
+        if (!(deck.lbm_reference_velocity > 0.0 && deck.lbm_reference_velocity < max_u_lbm) ||
             !std::isfinite(deck.lbm_reference_velocity)) {
-            error = "[units]: 'lbm_reference_velocity' must be in (0, 0.3)";
+            error = "[units]: 'lbm_reference_velocity' must be in (0, " + std::to_string(max_u_lbm) + ")";
             return false;
         }
         if (!(deck.density > 0.0) || !std::isfinite(deck.density)) {
@@ -577,7 +657,9 @@ bool resolve_and_validate(CoolLBMDeck& deck, std::string& error) {
         deck.resolved_dt = deck.resolved_dx * deck.resolved_u_scale;
         const double nu_scale = deck.resolved_dt / (deck.resolved_dx * deck.resolved_dx);
         deck.resolved_nu_lbm = deck.kinematic_viscosity * nu_scale;
-        deck.resolved_alpha_lbm = deck.thermal_diffusivity * nu_scale;
+        deck.resolved_alpha_lbm = comp_kbc
+            ? (deck.resolved_nu_lbm / static_cast<double>(deck.kbc.prandtl))
+            : (deck.thermal_diffusivity * nu_scale);
 
         if (deck.has_steps && deck.has_duration) {
             error = "[time]: specify either 'steps' or 'duration', not both";
@@ -831,6 +913,15 @@ bool parse_coollbm_deck_text(const std::string& text,
         if (!validate_allowed_keys(*t, "lattice", {
                 "velocity_set", "collision", "trt_magic",
                 "mrt_s_e", "mrt_s_eps", "mrt_s_q", "mrt_s_pi", "mrt_s_m",
+                "kbc_variant", "kbc_equilibrium", "kbc_fallback",
+                "kbc_omega_h_min", "kbc_omega_h_max", "kbc_denom_eps",
+                "kbc_newton_iters", "kbc_positivity_guard",
+                "kbc_compressible", "kbc_gamma", "kbc_prandtl",
+                "kbc_reference_temperature", "kbc_cubic_correction",
+                "kbc_energy_ghost", "kbc_energy_ghost_blend",
+                "kbc_viscosity_temp_exponent",
+                "kbc_entropic_thermal_coeff",
+                "kbc_match_physical_mach", "kbc_gas_constant",
                 "ddf_storage", "thermal_enabled", "thermal_lattice"}, error)) return false;
         std::string vset;
         if (!read_string(*t, "velocity_set", vset, error)) return false;
@@ -850,8 +941,9 @@ bool parse_coollbm_deck_text(const std::string& text,
             if (c == "srt" || c == "bgk") deck.collision = Collision_Operator::SRT;
             else if (c == "trt") deck.collision = Collision_Operator::TRT;
             else if (c == "mrt") deck.collision = Collision_Operator::MRT;
+            else if (c == "kbc" || c == "entropic" || c == "elbm") deck.collision = Collision_Operator::KBC;
             else {
-                error = "[lattice]: unknown collision '" + coll + "' (expected SRT, TRT, or MRT)";
+                error = "[lattice]: unknown collision '" + coll + "' (expected SRT, TRT, MRT, or KBC)";
                 return false;
             }
         }
@@ -875,6 +967,130 @@ bool parse_coollbm_deck_text(const std::string& text,
         if (!read_mrt_rate("mrt_s_q", deck.mrt_rates.s_q)) return false;
         if (!read_mrt_rate("mrt_s_pi", deck.mrt_rates.s_pi)) return false;
         if (!read_mrt_rate("mrt_s_m", deck.mrt_rates.s_m)) return false;
+
+        std::string kbc_var;
+        if (!read_string(*t, "kbc_variant", kbc_var, error)) return false;
+        if (!kbc_var.empty()) {
+            std::string kv = to_lower(kbc_var);
+            if (kv.rfind("kbc-", 0u) == 0u || kv.rfind("kbc_", 0u) == 0u) kv = kv.substr(4u);
+            if (kv == "auto") deck.kbc.variant = KBC_Variant::Auto;
+            else if (kv == "n1") deck.kbc.variant = KBC_Variant::N1;
+            else if (kv == "n2") deck.kbc.variant = KBC_Variant::N2;
+            else if (kv == "n3") deck.kbc.variant = KBC_Variant::N3;
+            else if (kv == "n4") deck.kbc.variant = KBC_Variant::N4;
+            else if (kv == "c1") deck.kbc.variant = KBC_Variant::C1;
+            else if (kv == "c2") deck.kbc.variant = KBC_Variant::C2;
+            else if (kv == "c3") deck.kbc.variant = KBC_Variant::C3;
+            else if (kv == "c4") deck.kbc.variant = KBC_Variant::C4;
+            else {
+                error = "[lattice]: unknown kbc_variant '" + kbc_var +
+                        "' (expected auto, N1, N2, N3, N4, C1, C2, C3, or C4)";
+                return false;
+            }
+        }
+        std::string kbc_eq;
+        if (!read_string(*t, "kbc_equilibrium", kbc_eq, error)) return false;
+        if (!kbc_eq.empty()) {
+            const std::string ke = to_lower(kbc_eq);
+            if (ke == "product" || ke == "tensor_product" || ke == "tensor-product")
+                deck.kbc.equilibrium = KBC_Equilibrium::Product;
+            else if (ke == "entropic" || ke == "max_entropy" || ke == "max-entropy")
+                deck.kbc.equilibrium = KBC_Equilibrium::Entropic;
+            else if (ke == "polynomial" || ke == "hermite" || ke == "bgk")
+                deck.kbc.equilibrium = KBC_Equilibrium::Polynomial;
+            else {
+                error = "[lattice]: unknown kbc_equilibrium '" + kbc_eq +
+                        "' (expected product, entropic, or polynomial)";
+                return false;
+            }
+        }
+        std::string kbc_fb;
+        if (!read_string(*t, "kbc_fallback", kbc_fb, error)) return false;
+        if (!kbc_fb.empty()) {
+            const std::string kf = to_lower(kbc_fb);
+            if (kf == "regularized" || kf == "rlbm")
+                deck.kbc.fallback = KBC_Fallback_Mode::Regularized;
+            else if (kf == "bgk" || kf == "srt")
+                deck.kbc.fallback = KBC_Fallback_Mode::BGK;
+            else {
+                error = "[lattice]: unknown kbc_fallback '" + kbc_fb + "' (expected regularized or bgk)";
+                return false;
+            }
+        }
+        {
+            double oh_min = static_cast<double>(deck.kbc.omega_h_min);
+            double oh_max = static_cast<double>(deck.kbc.omega_h_max);
+            double eps = static_cast<double>(deck.kbc.denom_eps);
+            if (!read_double(*t, "kbc_omega_h_min", oh_min, error)) return false;
+            if (!read_double(*t, "kbc_omega_h_max", oh_max, error)) return false;
+            if (!read_double(*t, "kbc_denom_eps", eps, error)) return false;
+            if (!(std::isfinite(oh_min) && std::isfinite(oh_max) && oh_min >= 0.0 && oh_max <= 2.0 && oh_min <= oh_max)) {
+                error = "[lattice]: kbc_omega_h_min/max must satisfy 0 <= min <= max <= 2";
+                return false;
+            }
+            if (!(std::isfinite(eps) && eps > 0.0)) {
+                error = "[lattice]: kbc_denom_eps must be positive and finite";
+                return false;
+            }
+            deck.kbc.omega_h_min = static_cast<float>(oh_min);
+            deck.kbc.omega_h_max = static_cast<float>(oh_max);
+            deck.kbc.denom_eps = static_cast<float>(eps);
+        }
+        {
+            std::uint64_t niters = deck.kbc.newton_iters;
+            bool has_niters = false;
+            if (!read_u64(*t, "kbc_newton_iters", niters, has_niters, error)) return false;
+            if (has_niters) {
+                if (niters > 16u) {
+                    error = "[lattice]: kbc_newton_iters must be in [0, 16]";
+                    return false;
+                }
+                deck.kbc.newton_iters = static_cast<uint>(niters);
+            }
+        }
+        if (!read_bool(*t, "kbc_positivity_guard", deck.kbc.positivity_guard, error)) return false;
+        if (!read_bool(*t, "kbc_compressible", deck.kbc.compressible, error)) return false;
+        {
+            double gamma = static_cast<double>(deck.kbc.adiabatic_gamma);
+            double prandtl = static_cast<double>(deck.kbc.prandtl);
+            double ref_T = static_cast<double>(deck.kbc.reference_temperature);
+            double eg_blend = static_cast<double>(deck.kbc.energy_ghost_blend);
+            double visc_exp = static_cast<double>(deck.kbc.viscosity_temp_exponent);
+            double ent_th = static_cast<double>(deck.kbc.entropic_thermal_coeff);
+            double gas_R = static_cast<double>(deck.kbc.specific_gas_constant);
+            if (!read_double(*t, "kbc_gamma", gamma, error)) return false;
+            if (!read_double(*t, "kbc_prandtl", prandtl, error)) return false;
+            if (!read_double(*t, "kbc_reference_temperature", ref_T, error)) return false;
+            if (!read_double(*t, "kbc_energy_ghost_blend", eg_blend, error)) return false;
+            if (!read_double(*t, "kbc_viscosity_temp_exponent", visc_exp, error)) return false;
+            if (!read_double(*t, "kbc_entropic_thermal_coeff", ent_th, error)) return false;
+            if (!read_double(*t, "kbc_gas_constant", gas_R, error)) return false;
+            deck.kbc.adiabatic_gamma = static_cast<float>(gamma);
+            deck.kbc.prandtl = static_cast<float>(prandtl);
+            deck.kbc.reference_temperature = static_cast<float>(ref_T);
+            deck.kbc.energy_ghost_blend = static_cast<float>(eg_blend);
+            deck.kbc.viscosity_temp_exponent = static_cast<float>(visc_exp);
+            deck.kbc.entropic_thermal_coeff = static_cast<float>(ent_th);
+            deck.kbc.specific_gas_constant = static_cast<float>(gas_R);
+        }
+        if (!read_bool(*t, "kbc_cubic_correction", deck.kbc.cubic_correction, error)) return false;
+        {
+            std::string eg;
+            if (!read_string(*t, "kbc_energy_ghost", eg, error)) return false;
+            if (!eg.empty()) {
+                const std::string egl = to_lower(eg);
+                if (egl == "bgk" || egl == "srt") deck.kbc.energy_ghost = KBC_Energy_Ghost_Mode::BGK;
+                else if (egl == "entropic" || egl == "kbc") deck.kbc.energy_ghost = KBC_Energy_Ghost_Mode::Entropic;
+                else if (egl == "regularized" || egl == "rlbm") deck.kbc.energy_ghost = KBC_Energy_Ghost_Mode::Regularized;
+                else if (egl == "hybrid" || egl == "hrr") deck.kbc.energy_ghost = KBC_Energy_Ghost_Mode::Hybrid;
+                else {
+                    error = "[lattice]: unknown kbc_energy_ghost '" + eg +
+                            "' (expected bgk, entropic, regularized, or hybrid)";
+                    return false;
+                }
+            }
+        }
+        if (!read_bool(*t, "kbc_match_physical_mach", deck.kbc.match_physical_mach, error)) return false;
         std::string storage;
         if (!read_string(*t, "ddf_storage", storage, error)) return false;
         if (!storage.empty()) {
@@ -894,8 +1110,9 @@ bool parse_coollbm_deck_text(const std::string& text,
             const std::string tl = to_lower(tlat);
             if (tl == "d3q7") deck.thermal_lattice = Temperature_Lattice::Q7;
             else if (tl == "d3q19") deck.thermal_lattice = Temperature_Lattice::Q19;
+            else if (tl == "d3q27") deck.thermal_lattice = Temperature_Lattice::Q27;
             else {
-                error = "[lattice]: unknown thermal_lattice '" + tlat + "' (expected D3Q7 or D3Q19)";
+                error = "[lattice]: unknown thermal_lattice '" + tlat + "' (expected D3Q7, D3Q19, or D3Q27)";
                 return false;
             }
         }
@@ -1076,8 +1293,22 @@ bool parse_coollbm_deck_text(const std::string& text,
         if (const TomlValue* cw = t->find("curved_wall")) {
             if (!validate_allowed_keys(*cw, "physics.curved_wall", {
                     "enabled", "mode", "wall_model", "exchange_distance_lu",
-                    "kappa", "smooth_wall_b", "z0_m"}, error)) return false;
+                    "kappa", "smooth_wall_b", "z0_m", "pressure_integration", "confined_bounce_back",
+                    "friction_length_m", "transition_re"}, error)) return false;
             if (!read_bool(*cw, "enabled", deck.curved_wall.enabled, error)) return false;
+            if (!read_bool(*cw, "confined_bounce_back", deck.curved_wall.confined_bounce_back, error)) return false;
+            std::string integration = pressure_integration_name(deck.curved_wall.pressure_integration);
+            if (!read_string(*cw, "pressure_integration", integration, error)) return false;
+            using Integration = coollbm::solver::Curved_Wall_Pressure_Integration;
+            integration = to_lower(integration);
+            if (integration == "momentum_balance") deck.curved_wall.pressure_integration = Integration::MomentumBalance;
+            else if (integration == "gauss_links") deck.curved_wall.pressure_integration = Integration::GaussLinks;
+            else if (integration == "stl_exact") deck.curved_wall.pressure_integration = Integration::StlExact;
+            else if (integration == "stl_tangent") deck.curved_wall.pressure_integration = Integration::StlTangent;
+            else {
+                error = "[physics.curved_wall]: pressure_integration must be momentum_balance, gauss_links, stl_exact or stl_tangent";
+                return false;
+            }
             std::string mode_str;
             if (!read_string(*cw, "mode", mode_str, error)) return false;
             if (mode_str.empty()) {
@@ -1099,6 +1330,20 @@ bool parse_coollbm_deck_text(const std::string& text,
             double kap = deck.curved_wall.kappa;
             double b = deck.curved_wall.smooth_wall_B;
             double z0 = deck.curved_wall.z0_m;
+            double length = deck.curved_wall.friction_length_m;
+            double re = deck.curved_wall.transition_re;
+            if (!read_double(*cw, "friction_length_m", length, error)) return false;
+            if (!read_double(*cw, "transition_re", re, error)) return false;
+            if (!(length >= 0.0) || !std::isfinite(static_cast<float>(length))) {
+                error = "[physics.curved_wall]: friction_length_m must be finite and nonnegative";
+                return false;
+            }
+            if (!(static_cast<float>(re) > 0.0f) || !std::isfinite(static_cast<float>(re))) {
+                error = "[physics.curved_wall]: transition_re must be finite and positive";
+                return false;
+            }
+            deck.curved_wall.friction_length_m = static_cast<float>(length);
+            deck.curved_wall.transition_re = static_cast<float>(re);
             if (!read_double(*cw, "exchange_distance_lu", ex_d, error)) return false;
             if (!read_double(*cw, "kappa", kap, error)) return false;
             if (!read_double(*cw, "smooth_wall_b", b, error)) return false;
@@ -1459,7 +1704,7 @@ bool parse_coollbm_deck_text(const std::string& text,
         std::uint64_t pat = deck.stop_residual_patience;
         if (!read_u64(*sp, "residual_patience", pat, error)) return false;
         deck.stop_residual_patience = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(pat, 1u, 1000u));
-        if (!read_double(*sp, "max_mach_guard", deck.stop_max_mach_guard, error)) return false;
+        if (!read_double(*sp, "max_mach_guard", deck.stop_max_mach_guard, deck.has_stop_max_mach_guard, error)) return false;
     }
 
     return resolve_and_validate(deck, error);
@@ -1583,7 +1828,8 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
     out << "velocity_set = " << toml_quote(deck.velocity_set == Momentum_Lattice::Q27 ? "D3Q27" : "D3Q19") << "\n";
     out << "collision = " << toml_quote(
         deck.collision == Collision_Operator::TRT ? "TRT"
-        : (deck.collision == Collision_Operator::MRT ? "MRT" : "SRT")) << "\n";
+        : (deck.collision == Collision_Operator::MRT ? "MRT"
+           : (deck.collision == Collision_Operator::KBC ? "KBC" : "SRT"))) << "\n";
     if (deck.collision == Collision_Operator::TRT && std::fabs(deck.trt_magic - 0.1875) > 1.0e-7) {
         out << "trt_magic = " << toml_num(deck.trt_magic) << "\n";
     }
@@ -1595,11 +1841,48 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
         if (std::fabs(deck.mrt_rates.s_pi - def.s_pi) > 1.0e-6f) out << "mrt_s_pi = " << toml_num(deck.mrt_rates.s_pi) << "\n";
         if (std::fabs(deck.mrt_rates.s_m - def.s_m) > 1.0e-6f) out << "mrt_s_m = " << toml_num(deck.mrt_rates.s_m) << "\n";
     }
+    if (deck.collision == Collision_Operator::KBC) {
+        const KBC_Configuration def{};
+        out << "kbc_variant = " << toml_quote(get_kbc_variant_name(deck.kbc.variant)) << "\n";
+        out << "kbc_equilibrium = " << toml_quote(get_kbc_equilibrium_name(deck.kbc.equilibrium)) << "\n";
+        if (deck.kbc.fallback != def.fallback)
+            out << "kbc_fallback = " << toml_quote(get_kbc_fallback_name(deck.kbc.fallback)) << "\n";
+        if (std::fabs(deck.kbc.omega_h_min - def.omega_h_min) > 1.0e-6f)
+            out << "kbc_omega_h_min = " << toml_num(deck.kbc.omega_h_min) << "\n";
+        if (std::fabs(deck.kbc.omega_h_max - def.omega_h_max) > 1.0e-6f)
+            out << "kbc_omega_h_max = " << toml_num(deck.kbc.omega_h_max) << "\n";
+        if (std::fabs(deck.kbc.denom_eps - def.denom_eps) > 1.0e-18f)
+            out << "kbc_denom_eps = " << toml_num(deck.kbc.denom_eps) << "\n";
+        if (deck.kbc.newton_iters != def.newton_iters)
+            out << "kbc_newton_iters = " << deck.kbc.newton_iters << "\n";
+        if (deck.kbc.positivity_guard != def.positivity_guard)
+            out << "kbc_positivity_guard = " << (deck.kbc.positivity_guard ? "true" : "false") << "\n";
+        if (deck.kbc.compressible) {
+            out << "kbc_compressible = true\n";
+            out << "kbc_gamma = " << toml_num(deck.kbc.adiabatic_gamma) << "\n";
+            out << "kbc_prandtl = " << toml_num(deck.kbc.prandtl) << "\n";
+            out << "kbc_reference_temperature = " << toml_num(deck.kbc.reference_temperature) << "\n";
+            out << "kbc_cubic_correction = " << (deck.kbc.cubic_correction ? "true" : "false") << "\n";
+            out << "kbc_energy_ghost = " << toml_quote(get_kbc_energy_ghost_name(deck.kbc.energy_ghost)) << "\n";
+            if (std::fabs(deck.kbc.energy_ghost_blend - def.energy_ghost_blend) > 1.0e-6f)
+                out << "kbc_energy_ghost_blend = " << toml_num(deck.kbc.energy_ghost_blend) << "\n";
+            if (std::fabs(deck.kbc.viscosity_temp_exponent - def.viscosity_temp_exponent) > 1.0e-6f)
+                out << "kbc_viscosity_temp_exponent = " << toml_num(deck.kbc.viscosity_temp_exponent) << "\n";
+            if (std::fabs(deck.kbc.entropic_thermal_coeff - def.entropic_thermal_coeff) > 1.0e-6f)
+                out << "kbc_entropic_thermal_coeff = " << toml_num(deck.kbc.entropic_thermal_coeff) << "\n";
+            if (deck.kbc.match_physical_mach != def.match_physical_mach)
+                out << "kbc_match_physical_mach = " << (deck.kbc.match_physical_mach ? "true" : "false") << "\n";
+            if (std::fabs(deck.kbc.specific_gas_constant - def.specific_gas_constant) > 1.0e-3f)
+                out << "kbc_gas_constant = " << toml_num(deck.kbc.specific_gas_constant) << "\n";
+        }
+    }
     out << "ddf_storage = " << toml_quote(
         deck.ddf_storage == DDF_Storage::FP16S ? "FP16S"
         : (deck.ddf_storage == DDF_Storage::FP16C ? "FP16C" : "FP32")) << "\n";
     out << "thermal_enabled = " << (deck.thermal_enabled ? "true" : "false") << "\n";
-    out << "thermal_lattice = " << toml_quote(deck.thermal_lattice == Temperature_Lattice::Q19 ? "D3Q19" : "D3Q7") << "\n\n";
+    out << "thermal_lattice = " << toml_quote(
+        deck.thermal_lattice == Temperature_Lattice::Q27 ? "D3Q27"
+        : (deck.thermal_lattice == Temperature_Lattice::Q19 ? "D3Q19" : "D3Q7")) << "\n\n";
 
     out << "[time]\n";
     if (deck.has_duration && deck.duration > 0.0 && !deck.has_steps) {
@@ -1675,6 +1958,10 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
     const bool cw_non_default =
         deck.curved_wall.enabled ||
         deck.curved_wall.mode != coollbm::solver::Curved_Wall_Mode::Auto ||
+        deck.curved_wall.pressure_integration != coollbm::solver::Curved_Wall_Pressure_Integration::MomentumBalance ||
+        deck.curved_wall.confined_bounce_back ||
+        deck.curved_wall.friction_length_m > 0.0f ||
+        deck.curved_wall.transition_re != 5.e5f ||
         deck.curved_wall.exchange_distance_lu != 1.5f ||
         deck.curved_wall.kappa != 0.41f ||
         deck.curved_wall.smooth_wall_B != 5.2f ||
@@ -1685,6 +1972,12 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
         const char* cwm = deck.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::Bouzidi ? "bouzidi"
             : (deck.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::WallModel ? "wall_model" : "auto");
         out << "mode = " << toml_quote(cwm) << "\n";
+        out << "pressure_integration = " << toml_quote(pressure_integration_name(deck.curved_wall.pressure_integration)) << "\n";
+        if (deck.curved_wall.confined_bounce_back) out << "confined_bounce_back = true\n";
+        if (deck.curved_wall.friction_length_m > 0.0f)
+            out << "friction_length_m = " << toml_num(deck.curved_wall.friction_length_m) << "\n";
+        if (deck.curved_wall.friction_length_m > 0.0f || deck.curved_wall.transition_re != 5.e5f)
+            out << "transition_re = " << toml_num(deck.curved_wall.transition_re) << "\n";
         out << "exchange_distance_lu = " << toml_num(deck.curved_wall.exchange_distance_lu) << "\n";
         out << "kappa = " << toml_num(deck.curved_wall.kappa) << "\n";
         out << "smooth_wall_b = " << toml_num(deck.curved_wall.smooth_wall_B) << "\n";
@@ -1967,7 +2260,9 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
         out << "moment_center = " << toml_vec3(deck.aero_moment_center) << "\n";
     }
 
-    if (deck.stop_residual_u.has_value() || deck.stop_max_mach_guard != 0.65 || deck.stop_residual_patience != 5u) {
+    const double default_mach_guard = deck.is_kbc_compressible() ? 1.20 : 0.65;
+    if (deck.stop_residual_u.has_value() || deck.has_stop_max_mach_guard ||
+        std::fabs(deck.stop_max_mach_guard - default_mach_guard) > 1.0e-9 || deck.stop_residual_patience != 5u) {
         out << "\n[stopping]\n";
         if (deck.stop_residual_u.has_value()) {
             out << "residual_u = " << toml_num(*deck.stop_residual_u) << "\n";
@@ -2020,13 +2315,40 @@ std::string format_coollbm_deck_dump(const CoolLBMDeck& deck) {
     out << "velocity_set = " << (deck.velocity_set == Momentum_Lattice::Q27 ? "D3Q27" : "D3Q19") << "\n";
     out << "collision = "
         << (deck.collision == Collision_Operator::TRT ? "TRT"
-            : (deck.collision == Collision_Operator::MRT ? "MRT" : "SRT"))
+            : (deck.collision == Collision_Operator::MRT ? "MRT"
+               : (deck.collision == Collision_Operator::KBC ? "KBC" : "SRT")))
         << "\n";
+    if (deck.collision == Collision_Operator::KBC) {
+        out << "kbc_variant = " << get_kbc_variant_name(deck.kbc.variant) << "\n";
+        out << "kbc_resolved_variant = " << get_kbc_variant_name(deck.kbc.resolved_variant()) << "\n";
+        out << "kbc_equilibrium = " << get_kbc_equilibrium_name(deck.kbc.equilibrium) << "\n";
+        out << "kbc_fallback = " << get_kbc_fallback_name(deck.kbc.fallback) << "\n";
+        out << "kbc_omega_h_range = [" << deck.kbc.omega_h_min << ", " << deck.kbc.omega_h_max << "]\n";
+        out << "kbc_denom_eps = " << deck.kbc.denom_eps << "\n";
+        out << "kbc_newton_iters = " << deck.kbc.newton_iters << "\n";
+        out << "kbc_positivity_guard = " << (deck.kbc.positivity_guard ? "true" : "false") << "\n";
+        out << "kbc_compressible = " << (deck.kbc.compressible ? "true" : "false") << "\n";
+        if (deck.kbc.compressible) {
+            out << "kbc_gamma = " << deck.kbc.adiabatic_gamma << "\n";
+            out << "kbc_prandtl = " << deck.kbc.prandtl << "\n";
+            out << "kbc_reference_temperature = " << deck.kbc.reference_temperature << "\n";
+            out << "kbc_cubic_correction = " << (deck.kbc.cubic_correction ? "true" : "false") << "\n";
+            out << "kbc_energy_ghost = " << get_kbc_energy_ghost_name(deck.kbc.energy_ghost) << "\n";
+            out << "kbc_energy_ghost_blend = " << deck.kbc.energy_ghost_blend << "\n";
+            out << "kbc_viscosity_temp_exponent = " << deck.kbc.viscosity_temp_exponent << "\n";
+            out << "kbc_entropic_thermal_coeff = " << deck.kbc.entropic_thermal_coeff << "\n";
+            out << "kbc_match_physical_mach = " << (deck.kbc.match_physical_mach ? "true" : "false") << "\n";
+            out << "kbc_gas_constant = " << deck.kbc.specific_gas_constant << "\n";
+        }
+    }
     out << "ddf_storage = "
         << (deck.ddf_storage == DDF_Storage::FP16S ? "FP16S" : (deck.ddf_storage == DDF_Storage::FP16C ? "FP16C" : "FP32"))
         << "\n";
     out << "thermal_enabled = " << (deck.thermal_enabled ? "true" : "false") << "\n";
-    out << "thermal_lattice = " << (deck.thermal_lattice == Temperature_Lattice::Q19 ? "D3Q19" : "D3Q7") << "\n\n";
+    out << "thermal_lattice = "
+        << (deck.thermal_lattice == Temperature_Lattice::Q27 ? "D3Q27"
+            : (deck.thermal_lattice == Temperature_Lattice::Q19 ? "D3Q19" : "D3Q7"))
+        << "\n\n";
 
     out << "[time]\n";
     out << "steps = " << deck.resolved_steps << "\n\n";
@@ -2039,7 +2361,12 @@ std::string format_coollbm_deck_dump(const CoolLBMDeck& deck) {
         : (deck.sgs.model == Subgrid_Model::Vreman ? "vreman" : "smagorinsky")) << "\n";
     out << "wall_model_enabled = " << (deck.wall_model.enabled ? "true" : "false") << "\n";
     out << "surface_ibm_enabled = " << (deck.surface_ibm.enabled ? "true" : "false") << "\n";
-    out << "curved_wall_enabled = " << (deck.curved_wall.enabled ? "true" : "false") << "\n\n";
+    out << "curved_wall_enabled = " << (deck.curved_wall.enabled ? "true" : "false") << "\n";
+    out << "curved_wall_pressure_integration = "
+        << pressure_integration_name(deck.curved_wall.pressure_integration) << "\n";
+    out << "curved_wall_confined_bounce_back = " << (deck.curved_wall.confined_bounce_back ? "true" : "false") << "\n";
+    out << "curved_wall_friction_length_m = " << deck.curved_wall.friction_length_m << "\n";
+    out << "curved_wall_transition_re = " << deck.curved_wall.transition_re << "\n\n";
 
     out << "[boundaries]\n";
     for (int i = 0; i < 6; ++i) {

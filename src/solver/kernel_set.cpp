@@ -89,8 +89,10 @@ void add_geometry(DeviceConfigBuilder& d, const Placement& p, const Decompositio
 void add_lattice(DeviceConfigBuilder& d, const FeatureSet& f, const Transport& transport) {
 	d.flag("D3Q"+to_string(f.velocity_set));
 	d.u32("q_mom", f.velocity_set).u32("dims", 3u).u32("q_mom_face", f.face_ddfs);
+	const bool kbc_comp = f.is_kbc_compressible();
+	const float tau_ref = kbc_comp ? (transport.nu / f.kbc.reference_temperature + 0.5f) : transport.tau();
 	d.f32_expr("cs", "0.57735027f");
-	d.f32("tau", transport.tau()).f32("omega", 1.0f/transport.tau());
+	d.f32("tau", tau_ref).f32("omega", 1.0f / tau_ref);
 	if(f.velocity_set==27u) {
 		d.f32_expr("w0", "(1.0f/3.375f)").f32_expr("ws", "(1.0f/13.5f)")
 			.f32_expr("we", "(1.0f/54.0f)").f32_expr("wc", "(1.0f/216.0f)");
@@ -109,6 +111,54 @@ void add_lattice(DeviceConfigBuilder& d, const FeatureSet& f, const Transport& t
 			.f32("mrt_s_pi", f.mrt_rates.s_pi)
 			.f32("mrt_s_m", f.mrt_rates.s_m);
 		break;
+	case Collision_Operator::KBC: {
+		const uint var_id = static_cast<uint>(f.kbc.resolved_variant());
+		const bool is_central = var_id >= 4u;
+		const uint sub_id = var_id & 3u;
+		const bool include_trace = (sub_id == 1u || sub_id == 3u);
+		const bool include_q = (sub_id == 2u || sub_id == 3u);
+		d.flag("KBC")
+			.u32("kbc_variant", var_id)
+			.boolean("kbc_is_central", is_central)
+			.boolean("kbc_include_trace", include_trace)
+			.boolean("kbc_include_q", include_q)
+			.u32("kbc_eq_mode", static_cast<uint>(f.kbc.equilibrium))
+			.boolean("kbc_fallback_bgk", f.kbc.fallback == KBC_Fallback_Mode::BGK)
+			.f32("kbc_omega_h_min", f.kbc.omega_h_min)
+			.f32("kbc_omega_h_max", f.kbc.omega_h_max)
+			.f32("kbc_denom_eps", f.kbc.denom_eps)
+			.u32("kbc_newton_iters", f.kbc.newton_iters)
+			.boolean("kbc_positivity_guard", f.kbc.positivity_guard);
+		if(kbc_comp) {
+			const float gam = f.kbc.adiabatic_gamma;
+			const float T0 = f.kbc.reference_temperature;
+			const float cv = 1.0f / (gam - 1.0f);
+			const float cp = cv + 1.0f;
+			const float twoE0 = 2.0f * cv * T0;
+			const float cs0 = std::sqrt(gam * T0);
+			const float u_max = std::min(0.85f, std::sqrt(std::max(0.05f, 0.96f - T0)));
+			d.flag("KBC_COMPRESSIBLE")
+				.f32("kbc_gamma", gam)
+				.f32("kbc_prandtl", f.kbc.prandtl)
+				.f32("kbc_inv_prandtl", 1.0f / f.kbc.prandtl)
+				.f32("kbc_T0", T0)
+				.f32("kbc_cv", cv)
+				.f32("kbc_cp", cp)
+				.f32("kbc_twoE0", twoE0)
+				.f32("kbc_inv_twoE0", 1.0f / twoE0)
+				.f32("kbc_cs0", cs0)
+				.f32("kbc_u_max", u_max)
+				.f32("kbc_mu0", transport.nu)
+				.f32("kbc_visc_exp", f.kbc.viscosity_temp_exponent)
+				.f32("kbc_entropic_thermal_coeff", f.kbc.entropic_thermal_coeff)
+				.f32("kbc_energy_ghost_blend", f.kbc.energy_ghost_blend)
+				.u32("kbc_energy_ghost", static_cast<uint>(f.kbc.energy_ghost));
+			if(f.kbc.cubic_correction) {
+				d.flag("KBC_CUBIC_CORRECTION");
+			}
+		}
+		break;
+	}
 	default:
 		d.flag("SRT");
 		break;
@@ -141,14 +191,19 @@ void add_physics(DeviceConfigBuilder& d, const FeatureSet& f, const Transport& t
 	if(f.temperature_enabled) {
 		d.flag("TEMPERATURE");
 		d.u32("q_temp", f.temperature_set).u32("q_temp_face", f.temperature_face_ddfs);
-		d.flag(f.temperature==Temperature_Lattice::Q19 ? "TEMPERATURE_D3Q19" : "TEMPERATURE_D3Q7");
-		d.f32("omega_T", 1.0f/(0.5f+transport.alpha/f.temperature_cs2));
-		d.f32("beta", transport.beta).f32("T_ref", 1.0f);
+		d.flag(f.temperature==Temperature_Lattice::Q27 ? "TEMPERATURE_D3Q27"
+			: (f.temperature==Temperature_Lattice::Q19 ? "TEMPERATURE_D3Q19" : "TEMPERATURE_D3Q7"));
+		const float omega_T_val = f.is_kbc_compressible()
+			? (1.0f / (0.5f + transport.nu / (f.kbc.prandtl * f.kbc.reference_temperature)))
+			: (1.0f / (0.5f + transport.alpha / f.temperature_cs2));
+		d.f32("omega_T", omega_T_val);
+		d.f32("beta", transport.beta).f32("T_ref", f.is_kbc_compressible() ? f.kbc.reference_temperature : 1.0f);
 	}
 
 	const Subgrid_Configuration& sgs = f.subgrid;
 	if(sgs.enabled) {
 		d.flag("SUBGRID").f32("sgs_prefactor", 18.0f*sqrt(2.0f)*sq(sgs.smagorinsky_constant));
+		d.f32("sgs_inv_pr_t", 1.0f/sgs.turbulent_prandtl);
 		if(sgs.fixed_eddy_viscosity>=0.0f) {
 			d.flag("SUBGRID_FIXED_EDDY_VISCOSITY").f32("sgs_fixed_nu_t", sgs.fixed_eddy_viscosity);
 		} else if(sgs.model==Subgrid_Model::WALE) {
@@ -276,7 +331,9 @@ KernelSet::KernelSet(const gpu::Device& device, FieldSet& fields, const FeatureS
 	: cells_(fields.cells()), temperature_(features.temperature_enabled), subgrid_(features.subgrid.enabled),
 	  subgrid_vel_grad_(features.subgrid.uses_velocity_gradient()),
 	  surface_ibm_(features.surface_ibm.enabled), moving_solid_voxels_(features.moving_solid_voxels),
-	  local_rotating_frame_(features.local_rotating_frame.enabled) {
+	  local_rotating_frame_(features.local_rotating_frame.enabled),
+	  kbc_compressible_(features.is_kbc_compressible()),
+	  kbc_cubic_correction_(features.uses_kbc_cubic_correction()) {
 	const Wall_Model_Lattice& wm = features.wall_model;
 	has_damping_tables_ = buffer_nudging_active || top_sponge_active;
 	if(has_damping_tables_) {
@@ -316,6 +373,7 @@ KernelSet::KernelSet(const gpu::Device& device, FieldSet& fields, const FeatureS
 
 	pressure_bc_ = gpu::Launch(device, "update_pressure_boundaries");
 	pressure_bc_.push(fields.ddf, fields.velocity, fields.flags, t, (uint)0u, (uint)0u);
+	if(kbc_compressible_) pressure_bc_.push(fields.thermal_ddf, fields.temperature);
 
 	if(temperature_) {
 		outlet_ = gpu::Launch(device, "update_temperature_outlet");
@@ -364,6 +422,11 @@ KernelSet::KernelSet(const gpu::Device& device, FieldSet& fields, const FeatureS
 		update_fields_.push(fields.sgs_vel_a, fields.sgs_vel_b);
 		sync_sgs_vel_ = gpu::Launch(device, "coollbm_sync_sgs_velocity", cells_);
 		sync_sgs_vel_.push(fields.velocity, fields.flags, fields.sgs_vel_a, fields.sgs_vel_b);
+	}
+	if(kbc_cubic_correction_) {
+		initialize_.push(fields.comp_defect_a, fields.comp_defect_b);
+		stream_collide_.push(fields.comp_defect_a, fields.comp_defect_b);
+		update_fields_.push(fields.comp_defect_a, fields.comp_defect_b);
 	}
 }
 

@@ -2984,19 +2984,6 @@ __device__ __forceinline__ void sliding_eval_cell_moments(
     uz = uzp;
   }
 
-  // Extract pure viscous post-collision Pi_neq (subtracting eq and +0.5*(u F + F u) Guo shift).
-  const float dp = (1.0f / 3.0f) * (rho - 1.0f);
-  out_rho = rho;
-  out_ux = ux;
-  out_uy = uy;
-  out_uz = uz;
-  out_pxx = mxx - dp - rho * ux * ux - ux * Fx;
-  out_pyy = myy - dp - rho * uy * uy - uy * Fy;
-  out_pzz = mzz - dp - rho * uz * uz - uz * Fz;
-  out_pxy = mxy - rho * ux * uy - 0.5f * (ux * Fy + uy * Fx);
-  out_pxz = mxz - rho * ux * uz - 0.5f * (ux * Fz + uz * Fx);
-  out_pyz = myz - rho * uy * uz - 0.5f * (uy * Fz + uz * Fy);
-
   float tm1 = 0.0f;
 #ifdef TEMPERATURE
   if (tr.has_temp != 0u) {
@@ -3007,7 +2994,31 @@ __device__ __forceinline__ void sliding_eval_cell_moments(
     }
   }
 #endif
+
+#ifdef KBC_COMPRESSIBLE
+  // From post-collision energy sum_g_post = sum_g_pre + 2*(u'.F)/(2*E0),
+  // exact half-step total energy is 2*rho*E = 2*E0*(1 + sum_g_post) - u'.F.
+  const float u_dot_F_src = fmaf(ux, Fx, fmaf(uy, Fy, uz * Fz));
+  const float two_rho_E_src = fmaf(kcfg::kbc_twoE0, 1.0f + tm1, -u_dot_F_src);
+  const float u2_src = ux * ux + uy * uy + uz * uz;
+  const float T_cell = clamp_val(0.5f * (kcfg::kbc_gamma - 1.0f) * (two_rho_E_src * inv_rho - u2_src), 0.04f, 0.90f);
+  const float dp = rho * T_cell - kcfg::kbc_T0;
+  out_Tm1 = T_cell - kcfg::kbc_T0;
+#else
+  // Extract pure viscous post-collision Pi_neq (subtracting eq and +0.5*(u F + F u) Guo shift).
+  const float dp = (1.0f / 3.0f) * (rho - 1.0f);
   out_Tm1 = tm1;
+#endif
+  out_rho = rho;
+  out_ux = ux;
+  out_uy = uy;
+  out_uz = uz;
+  out_pxx = mxx - dp - rho * ux * ux - ux * Fx;
+  out_pyy = myy - dp - rho * uy * uy - uy * Fy;
+  out_pzz = mzz - dp - rho * uz * uz - uz * Fz;
+  out_pxy = mxy - rho * ux * uy - 0.5f * (ux * Fy + uy * Fx);
+  out_pxz = mxz - rho * ux * uz - 0.5f * (ux * Fz + uz * Fx);
+  out_pyz = myz - rho * uy * uz - 0.5f * (uy * Fz + uz * Fy);
   out_valid = true;
 }
 
@@ -3229,11 +3240,20 @@ extern "C" __global__ void coollbm_sliding_apply_ghosts(
     return;
   }
   const float u2_d = ux_d * ux_d + uy_d * uy_d + uz_d * uz_d;
+#ifdef KBC_COMPRESSIBLE
+  const float u_lim = kcfg::kbc_u_max;
+  if (u2_d > u_lim * u_lim) {
+    const float sc_u = u_lim * rsqrtf(u2_d);
+    ux_d *= sc_u; uy_d *= sc_u; uz_d *= sc_u;
+  }
+  rho = clamp_val(rho, 0.25f, 4.0f);
+#else
   if (u2_d > 0.30f * 0.30f) {
     const float sc_u = 0.30f * rsqrtf(u2_d);
     ux_d *= sc_u; uy_d *= sc_u; uz_d *= sc_u;
   }
   rho = clamp_val(rho, 0.5f, 2.0f);
+#endif
 
 #ifdef SUBGRID_VEL_GRAD
   if (tr.sgs_only != 0u) {
@@ -3285,7 +3305,68 @@ extern "C" __global__ void coollbm_sliding_apply_ghosts(
     u_dot_F = fmaf(ux_d, Fx, fmaf(uy_d, Fy, uz_d * Fz));
   }
 
-#if defined(MRT) && defined(D3Q27)
+#if defined(KBC_COMPRESSIBLE)
+  const float T_d = clamp_val(kcfg::kbc_T0 + tm1_s, 0.04f, 0.90f);
+  const KbcCompContext ctx_d = make_kbc_comp_context(rho, ux_d, uy_d, uz_d, T_d);
+  const float uF_hat_d = (tr.dst_is_lrf != 0u) ? (u_dot_F * (2.0f * kcfg::kbc_inv_twoE0)) : 0.0f;
+  // Exact 6th-order central-moment non-equilibrium stress reconstruction at local T_d.
+  float G_cm[3][3][3];
+#pragma unroll
+  for (int a = 0; a < 3; ++a)
+#pragma unroll
+    for (int b = 0; b < 3; ++b)
+#pragma unroll
+      for (int c = 0; c < 3; ++c) G_cm[a][b][c] = 0.0f;
+  if (tr.pi_scale != 0.0f) {
+    G_cm[2][0][0] = pxx_d;
+    G_cm[0][2][0] = pyy_d;
+    G_cm[0][0][2] = pzz_d;
+    G_cm[1][1][0] = pxy_d;
+    G_cm[0][1][1] = pyz_d;
+    G_cm[1][0][1] = pxz_d;
+    G_cm[2][2][0] = T_d * (pxx_d + pyy_d);
+    G_cm[2][0][2] = T_d * (pxx_d + pzz_d);
+    G_cm[0][2][2] = T_d * (pyy_d + pzz_d);
+    G_cm[2][1][1] = T_d * pyz_d;
+    G_cm[1][2][1] = T_d * pxz_d;
+    G_cm[1][1][2] = T_d * pxy_d;
+    G_cm[2][2][2] = (T_d * T_d) * (pxx_d + pyy_d + pzz_d);
+    const float ux2_d = ux_d * ux_d, uy2_d = uy_d * uy_d, uz2_d = uz_d * uz_d;
+#pragma unroll
+    for (int ix_c = 0; ix_c < 3; ++ix_c)
+#pragma unroll
+      for (int iy_c = 0; iy_c < 3; ++iy_c) {
+        const float m0 = G_cm[ix_c][iy_c][0], m1 = G_cm[ix_c][iy_c][1], m2 = G_cm[ix_c][iy_c][2];
+        const float s1 = fmaf(uz_d, m0, m1);
+        const float s2 = fmaf(uz2_d, m0, fmaf(2.0f * uz_d, m1, m2));
+        G_cm[ix_c][iy_c][0] = 0.5f * (s2 - s1);
+        G_cm[ix_c][iy_c][1] = m0 - s2;
+        G_cm[ix_c][iy_c][2] = 0.5f * (s2 + s1);
+      }
+#pragma unroll
+    for (int ix_c = 0; ix_c < 3; ++ix_c)
+#pragma unroll
+      for (int iz_c = 0; iz_c < 3; ++iz_c) {
+        const float m0 = G_cm[ix_c][0][iz_c], m1 = G_cm[ix_c][1][iz_c], m2 = G_cm[ix_c][2][iz_c];
+        const float s1 = fmaf(uy_d, m0, m1);
+        const float s2 = fmaf(uy2_d, m0, fmaf(2.0f * uy_d, m1, m2));
+        G_cm[ix_c][0][iz_c] = 0.5f * (s2 - s1);
+        G_cm[ix_c][1][iz_c] = m0 - s2;
+        G_cm[ix_c][2][iz_c] = 0.5f * (s2 + s1);
+      }
+#pragma unroll
+    for (int iy_c = 0; iy_c < 3; ++iy_c)
+#pragma unroll
+      for (int iz_c = 0; iz_c < 3; ++iz_c) {
+        const float m0 = G_cm[0][iy_c][iz_c], m1 = G_cm[1][iy_c][iz_c], m2 = G_cm[2][iy_c][iz_c];
+        const float s1 = fmaf(ux_d, m0, m1);
+        const float s2 = fmaf(ux2_d, m0, fmaf(2.0f * ux_d, m1, m2));
+        G_cm[0][iy_c][iz_c] = 0.5f * (s2 - s1);
+        G_cm[1][iy_c][iz_c] = m0 - s2;
+        G_cm[2][iy_c][iz_c] = 0.5f * (s2 + s1);
+      }
+  }
+#elif defined(MRT) && defined(D3Q27)
   // Exact D3Q27 6th-order separable product equilibrium + central-moment
   // post-collision stress and LRF Guo forcing reconstruction, matching
   // lbm_kernels.cu stream_collide to machine precision on curved staircase
@@ -3377,7 +3458,7 @@ extern "C" __global__ void coollbm_sliding_apply_ghosts(
 
   const bool odd = tr.next_odd != 0u;
   const ulong cells = (ulong)kcfg::cells;
-#ifdef TEMPERATURE
+#if defined(TEMPERATURE) && !defined(KBC_COMPRESSIBLE)
   const float T_d = 1.0f + tm1_s;
 #endif
 
@@ -3410,8 +3491,20 @@ extern "C" __global__ void coollbm_sliding_apply_ghosts(
     const uchar fl_dst = flags[n_dst];
     if ((fl_dst & CELL_BOUNDARY_MASK) != 0u || (fl_dst & CELL_MASKED) != 0u) continue;
 
+#if defined(KBC_COMPRESSIBLE)
+    const float wd = kbc_comp_rest_weight(d);
+    const int px_d = vel_cx(d) + 1;
+    const int py_d = vel_cy(d) + 1;
+    const int pz_d = vel_cz(d) + 1;
+    float f_val = kbc_comp_feq_shifted_q(ctx_d, d);
+    if (tr.pi_scale != 0.0f) {
+      f_val += clamp_val(G_cm[px_d][py_d][pz_d], -0.25f * wd, 0.25f * wd);
+    }
+    if (tr.dst_is_lrf != 0u) {
+      f_val = fmaf(0.5f, kbc_comp_force_q(ctx_d, d, Fx, Fy, Fz), f_val);
+    }
+#elif defined(MRT) && defined(D3Q27)
     const float wd = mom_weight(d);
-#if defined(MRT) && defined(D3Q27)
     const int px_d = vel_cx(d) + 1;
     const int py_d = vel_cy(d) + 1;
     const int pz_d = vel_cz(d) + 1;
@@ -3422,6 +3515,7 @@ extern "C" __global__ void coollbm_sliding_apply_ghosts(
         dx1_d[px_d] * dy1_d[py_d] * dz1_d[pz_d];
     float f_val = fmaf(rho, dp_d, wd * rhom1_d) + clamp_val(G_cm[px_d][py_d][pz_d], -0.25f * wd, 0.25f * wd);
 #else
+    const float wd = mom_weight(d);
     const float cx = (float)vel_cx(d);
     const float cy = (float)vel_cy(d);
     const float cz = (float)vel_cz(d);
@@ -3441,12 +3535,28 @@ extern "C" __global__ void coollbm_sliding_apply_ghosts(
       f_val += 0.5f * wd * (3.0f * (c_dot_F - u_dot_F) + 9.0f * c_dot_u * c_dot_F);
     }
 #endif
+#ifdef KBC_COMPRESSIBLE
+    // A positive upstream equilibrium at finite velocity can be smaller
+    // than one tenth of the rest weight. Preserve that equilibrium while
+    // keeping the positivity margin relative to the smaller population.
+    const float eq = rho * kbc_comp_psi_unit_q(ctx_d, d);
+    f_val = fmaxf(f_val, 0.10f * clamp_val(eq, 0.0f, wd) - wd);
+#else
     f_val = fmaxf(f_val, -0.90f * wd);
+#endif
     nested_store_incoming_mom(fi, dx_u, dy_u, dz_u, d, odd, f_val, kcfg::nx, kcfg::ny, kcfg::nz, cells);
 
 #ifdef TEMPERATURE
     if (tr.has_temp != 0u && d < kcfg::q_temp) {
+#ifdef KBC_COMPRESSIBLE
+      const float g_val =
+          (tr.dst_is_lrf != 0u)
+              ? fmaf(0.5f, kbc_comp_force_g_hat_q(ctx_d, d, uF_hat_d, Fx, Fy, Fz),
+                     kbc_comp_geq_hat_shifted_q(ctx_d, d))
+              : kbc_comp_geq_hat_shifted_q(ctx_d, d);
+#else
       const float g_val = thermal_eq_component(d, T_d, tm1_s, ux_d, uy_d, uz_d);
+#endif
       nested_store_incoming_temp(gi, dx_u, dy_u, dz_u, d, odd, g_val, kcfg::nx, kcfg::ny, kcfg::nz, cells);
     }
 #endif

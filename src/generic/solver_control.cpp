@@ -233,9 +233,14 @@ CooperativePollResult CooperativeController::poll_between_steps(
     return result;
 }
 
-bool CooperativeController::telemetry_due(const bool force) const {
+bool CooperativeController::telemetry_step_due(const std::uint64_t step) const {
+    return options_.emit_telemetry && options_.telemetry_steps != 0u && step % options_.telemetry_steps == 0u;
+}
+
+bool CooperativeController::telemetry_due(const std::uint64_t step, const bool force) const {
     if (!options_.emit_telemetry) return false;
     if (force) return true;
+    if (options_.telemetry_steps != 0u) return telemetry_step_due(step);
     const double now = steady_seconds();
     return (now - last_telemetry_clock_s_) * 1000.0 >= static_cast<double>(options_.telemetry_interval_ms);
 }

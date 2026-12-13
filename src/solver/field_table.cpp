@@ -38,6 +38,12 @@ std::vector<CellField> cell_fields(const LatticeStorage& s) {
 		table.push_back({FieldId::sgs_vel_a, "sgs_vel_a", 2u, 4u, HostCopy::none, 8u});
 		table.push_back({FieldId::sgs_vel_b, "sgs_vel_b", 2u, 4u, HostCopy::none, 8u});
 	}
+	if(s.kbc_cubic_correction) {
+		// Ping-pong packed ushort4 IEEE half3 cubic-defect buffers (Dx, Dy, Dz, valid)
+		// for exact Saadat-Bosch-Karlin 3rd-order moment correction on D3Q27.
+		table.push_back({FieldId::comp_defect_a, "comp_defect_a", 2u, 4u, HostCopy::none, 8u});
+		table.push_back({FieldId::comp_defect_b, "comp_defect_b", 2u, 4u, HostCopy::none, 8u});
+	}
 	return table;
 }
 
@@ -53,9 +59,9 @@ CellCost cell_cost(const LatticeStorage& storage) {
 
 unsigned halo_cell_bytes(const LatticeStorage& s) {
 	constexpr unsigned macro_bytes = 17u; // rho, u and flags of one face cell
-	const unsigned sgs_bytes = s.velocity_gradient_sgs ? 8u : 0u;
-	const unsigned momentum = s.face_ddfs*s.ddf_bytes + sgs_bytes;
-	const unsigned coupled = s.temperature ? (s.face_ddfs+s.temperature_face_ddfs)*s.ddf_bytes + sgs_bytes : 0u;
+	const unsigned aux_bytes = (s.velocity_gradient_sgs ? 8u : 0u) + (s.kbc_cubic_correction ? 8u : 0u);
+	const unsigned momentum = s.face_ddfs*s.ddf_bytes + aux_bytes;
+	const unsigned coupled = s.temperature ? (s.face_ddfs+s.temperature_face_ddfs)*s.ddf_bytes + aux_bytes : 0u;
 	return std::max({momentum, macro_bytes, coupled});
 }
 

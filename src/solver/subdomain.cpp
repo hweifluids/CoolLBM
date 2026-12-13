@@ -17,7 +17,8 @@ Subdomain::Subdomain(const Decomposition& grid, const unsigned id, const gpu::De
 	kernels_.init_damping_tables();
 	if(grid.any_split())
 		halo_ = HaloPort(device_, fields_, grid.halo_capacity(), halo_cell_bytes(storage_of(features_)), time(),
-			features_.temperature_enabled, features_.subgrid.uses_velocity_gradient());
+			features_.temperature_enabled, features_.subgrid.uses_velocity_gradient(),
+			features_.uses_kbc_cubic_correction());
 	luw_emit_progress("gpu_memory", "Configuring GPU memory", "Device "+ordinal+" buffers ready", 1ll, 1ll, false);
 }
 

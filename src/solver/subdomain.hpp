@@ -88,6 +88,7 @@ public:
 	KernelSet& kernels() { return kernels_; }
 	HaloPort& halo() { return halo_; }
 	const Wall_Model_Lattice& wall_model() const { return features_.wall_model; }
+	const FeatureSet& features() const { return features_; }
 	bool has_ibm_storage() const { return features_.surface_ibm.enabled; }
 
 	// The console thread reads the step while the solver advances it.

@@ -369,9 +369,10 @@ bool build_geometries(const CoolLBMDeck& deck,
 
 void voxelize_geometries(coollbm::solver::Solver& solver,
                          const CoolLBMDeck& deck,
-                         const BuiltGeometrySet& geometries) {
+                         const BuiltGeometrySet& geometries,
+                         const std::function<bool(const BuiltGeometryItem&)>& covered_by_child) {
     for (const BuiltGeometryItem& item : geometries.items) {
-        if (!item.mesh_lu) continue;
+        if (!item.mesh_lu || (covered_by_child && covered_by_child(item))) continue;
         // Dynamic rotating-voxel bodies are handled by RotatingVoxelRuntime / rotating
         // SurfaceIBM; rotating bodies with moving_voxels=false keep their static CAD
         // solid voxelized and enforce tangential surface velocity via CurvedWallRuntime.
@@ -406,11 +407,15 @@ void voxelize_geometries(coollbm::solver::Solver& solver,
                 const auto& prior = prior_local_flags[d];
                 for (std::size_t k = 0u; k < cnt; ++k) {
                     const uchar f = fl[k];
-                    if ((f & item.cell_flag) != 0u && (prior[k] & item.cell_flag) == 0u) {
+                    if ((f & CELL_BOUNDARY_MASK) == item.cell_flag &&
+                        (prior[k] & CELL_BOUNDARY_MASK) != item.cell_flag) {
                         fl[k] = static_cast<uchar>(f | CELL_THERMAL);
                         temp[k] = t_lbm;
                     }
                 }
+                // The next mesh voxelization downloads the device flags again.
+                // Keep earlier Dirichlet tags alive until initialize() uploads T.
+                sub.fields().flags.upload();
             }
         }
     }

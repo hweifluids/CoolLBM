@@ -21,7 +21,8 @@
 
 enum class Temperature_Lattice : uint {
 	Q7 = 7u,
-	Q19 = 19u
+	Q19 = 19u,
+	Q27 = 27u
 };
 
 // Runtime scalar outlet orientation. Values deliberately match the
@@ -64,7 +65,83 @@ enum class Momentum_Lattice : uint {
 enum class Collision_Operator : uint {
 	SRT = 0u, // single-relaxation-time (BGK)
 	TRT = 1u, // two-relaxation-time (even/odd relaxation with magic parameter Lambda)
-	MRT = 2u  // multi-relaxation-time (orthogonal moment space: D3Q19 d'Humieres / D3Q27 tensor-product)
+	MRT = 2u, // multi-relaxation-time (Galilean-invariant central-moment MRT)
+	KBC = 3u  // Karlin-Bosch-Chikatamarla entropic multi-relaxation-time (N1-N4, C1-C4)
+};
+enum class KBC_Variant : uint {
+	N1 = 0u, // Natural moments: s = {D}         (shear only; fluctuating bulk viscosity)
+	N2 = 1u, // Natural moments: s = {D, T}      (shear + trace; fixed bulk viscosity)
+	N3 = 2u, // Natural moments: s = {D, Q}      (shear + 3rd-order Q; fluctuating bulk viscosity)
+	N4 = 3u, // Natural moments: s = {D, T, Q}   (shear + trace + 3rd-order Q; fixed bulk viscosity)
+	C1 = 4u, // Central moments: s = {D}         (co-moving shear only; fluctuating bulk viscosity)
+	C2 = 5u, // Central moments: s = {D, T}      (co-moving shear + trace; fixed bulk viscosity)
+	C3 = 6u, // Central moments: s = {D, Q}      (co-moving shear + 3rd-order Q; fluctuating bulk viscosity)
+	C4 = 7u, // Central moments: s = {D, T, Q}   (co-moving shear + trace + 3rd-order Q; fixed bulk viscosity)
+	Auto = 8u // Resolve at kernel selection so switching the compressible mode also updates the default.
+};
+enum class KBC_Equilibrium : uint {
+	Product    = 0u, // Exact 3D tensor-product equilibrium (D3Q27 6th-order / D3Q19 4th-order)
+	Entropic   = 1u, // Ansumali-Karlin-Ottinger maximum-entropy product equilibrium (Bosch 2015 Eq. 3)
+	Polynomial = 2u  // Standard 2nd-order Hermite/BGK polynomial equilibrium
+};
+enum class KBC_Fallback_Mode : uint {
+	BGK         = 0u, // omega_h = omega (gamma = 2) when <dh|dh> <= denom_eps
+	Regularized = 1u  // omega_h = 1.0 (gamma = 1/beta) when <dh|dh> <= denom_eps
+};
+enum class KBC_Energy_Ghost_Mode : uint {
+	BGK         = 0u, // Standard quasi-equilibrium BGK relaxation on total-energy DDF g_i
+	Entropic    = 1u, // Relax non-hydrodynamic ghost modes of g_i at local KBC rate omega_h
+	Regularized = 2u, // Project non-hydrodynamic ghost modes of g_i to 0 (omega_g = 1.0)
+	Hybrid      = 3u  // Hybrid-regularized relaxation: omega_{h,g} = 1 + blend * max(w1 - 1, 0)
+};
+struct KBC_Configuration {
+	KBC_Variant variant = KBC_Variant::Auto;
+	KBC_Equilibrium equilibrium = KBC_Equilibrium::Product;
+	KBC_Fallback_Mode fallback = KBC_Fallback_Mode::Regularized;
+	// Bounds on effective higher-order relaxation rate omega_h = beta * gamma in [0, 2].
+	float omega_h_min = 0.0f;
+	float omega_h_max = 2.0f;
+	// Entropic inner-product denominator floor <dh|dh> below which fallback is used.
+	float denom_eps = 1.0e-12f;
+	// Optional exact discrete Boltzmann H-theorem Newton-Raphson refinement steps (0 = closed-form).
+	uint newton_iters = 0u;
+	// Optional single-pass positivity safeguard pulling omega_h toward 1.0 if any f_q' <= 0.
+	bool positivity_guard = false;
+	// Fully compressible two-population (D3Q27 f_i + D3Q27 total-energy g_i) KBC mode
+	// (Saadat, Bosch & Karlin, Phys. Rev. E 99, 013306, 2019).
+	bool compressible = false;
+	KBC_Variant resolved_variant() const noexcept {
+		if(variant != KBC_Variant::Auto) return variant;
+		// Leave the stress trace to the entropic relaxation in the two-population model.
+		return compressible ? KBC_Variant::N1 : KBC_Variant::N4;
+	}
+	// Polytropic adiabatic index gamma = c_p / c_v > 1 (1.4 for diatomic air, 5/3 monatomic).
+	float adiabatic_gamma = 1.4f;
+	// Molecular Prandtl number Pr = c_p * mu / kappa (0.71 for air).
+	float prandtl = 0.71f;
+	// Reference ambient lattice temperature T_0 (sound speed c_0 = sqrt(gamma * T_0)).
+	// Default T_0 = 0.24 keeps D3Q27 1D equilibrium weights positive past Ma = 0.53 with CFL margin to Ma ~ 0.72.
+	float reference_temperature = 0.24f;
+	// Exact Strang-split 3rd-order diagonal moment correction Phi_i restoring Galilean
+	// invariance of the normal stress tensor on standard D3Q27.
+	bool cubic_correction = true;
+	// Non-hydrodynamic ghost-mode relaxation policy for the total-energy population g_i.
+	KBC_Energy_Ghost_Mode energy_ghost = KBC_Energy_Ghost_Mode::Hybrid;
+	// Hybrid energy-ghost blend factor theta in [0, 1]: omega_{h,g} = 1 + theta * max(w1 - 1, 0).
+	// Hybrid applies this rate to the higher moments of g - H*f, with H the
+	// specific total enthalpy. BGK and Regularized operate directly on g.
+	float energy_ghost_blend = 0.40f;
+	// Dynamic viscosity temperature power-law exponent: mu(T) = mu_0 * (T / T_0)^eta (0 = const mu).
+	float viscosity_temp_exponent = 0.0f;
+	// Entropic thermal diffusivity coupling coefficient C_alpha >= 0: adds
+	// alpha_ent = C_alpha * T * kn^2 / (kn + 0.05) from KBC's higher-order kinetic
+	// H-departure kn = min(sqrt(Delta H_h / rho), 1) so smooth waves remain O(Kn^2)
+	// exact while shocks/corners receive matched entropic thermal damping (0 = disabled).
+	float entropic_thermal_coeff = 1.0f;
+	// SI-mode helper: match true physical Mach number M_ref = U_ref / sqrt(gamma * R * T_ref_SI).
+	bool match_physical_mach = false;
+	// Specific gas constant R [J/(kg*K)] for SI physical sound speed (287.058 for dry air).
+	float specific_gas_constant = 287.058f;
 };
 enum class DDF_Storage : uint {
 	FP16C = 0u, // custom 16-bit format, software conversion
@@ -97,6 +174,12 @@ bool set_trt_magic_parameter(float lambda);
 float get_trt_magic_parameter();
 bool set_mrt_relaxation_rates(const MRT_Relaxation_Rates& rates);
 MRT_Relaxation_Rates get_mrt_relaxation_rates();
+const char* get_kbc_variant_name(KBC_Variant variant);
+const char* get_kbc_equilibrium_name(KBC_Equilibrium equilibrium);
+const char* get_kbc_fallback_name(KBC_Fallback_Mode fallback);
+const char* get_kbc_energy_ghost_name(KBC_Energy_Ghost_Mode mode);
+bool set_kbc_configuration(const KBC_Configuration& configuration);
+KBC_Configuration get_kbc_configuration();
 bool set_ddf_storage(DDF_Storage storage);
 DDF_Storage get_ddf_storage();
 const char* get_ddf_storage_name();
@@ -349,6 +432,7 @@ struct FeatureSet {
 	Collision_Operator collision = Collision_Operator::SRT;
 	float trt_magic = trt_magic_parameter;
 	MRT_Relaxation_Rates mrt_rates;
+	KBC_Configuration kbc;
 	DDF_Storage storage = DDF_Storage::FP16C;
 	uint ddf_bytes = 2u;         // bytes per stored DDF
 	bool temperature_enabled = true;
@@ -363,6 +447,13 @@ struct FeatureSet {
 	bool free_slip_boundaries = false;
 	bool curved_walls = false;
 	Local_Rotating_Frame_Configuration local_rotating_frame;
+
+	bool is_kbc_compressible() const noexcept {
+		return collision == Collision_Operator::KBC && kbc.compressible;
+	}
+	bool uses_kbc_cubic_correction() const noexcept {
+		return is_kbc_compressible() && kbc.cubic_correction;
+	}
 
 	// The current process-wide selections, with the wall model resolved for
 	// the active nesting level and the global Units scale.

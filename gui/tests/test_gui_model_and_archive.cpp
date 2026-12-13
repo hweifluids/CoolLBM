@@ -1229,6 +1229,81 @@ int main(int argc, char* argv[]) {
                    "Core resolve_coollbm_deck rejects gpu_split == 0 in Lattice mode");
         }
 
+        // 13h. KBC collision operator & all KBC options TOML + project JSON round-trip
+        {
+            SimulationModel kbcModel = SimulationModel::createTemplate(CaseTemplateKind::LidDrivenCavity3D);
+            kbcModel.deck.velocity_set = Momentum_Lattice::Q27;
+            kbcModel.deck.collision = Collision_Operator::KBC;
+            kbcModel.deck.kbc.variant = KBC_Variant::C2;
+            kbcModel.deck.kbc.equilibrium = KBC_Equilibrium::Entropic;
+            kbcModel.deck.kbc.fallback = KBC_Fallback_Mode::BGK;
+            kbcModel.deck.kbc.omega_h_min = 0.15f;
+            kbcModel.deck.kbc.omega_h_max = 1.92f;
+            kbcModel.deck.kbc.denom_eps = 1.0e-10f;
+            kbcModel.deck.kbc.newton_iters = 2u;
+            kbcModel.deck.kbc.positivity_guard = true;
+
+            const QJsonObject kbcJson = kbcModel.toJson();
+            SimulationModel kbcRestored;
+            QString kerr;
+            expect(SimulationModel::fromJson(kbcJson, kbcRestored, kerr),
+                   "KBC SimulationModel JSON + TOML round-trip succeeded");
+            expect(kbcRestored.deck.collision == Collision_Operator::KBC &&
+                       kbcRestored.deck.kbc.variant == KBC_Variant::C2 &&
+                       kbcRestored.deck.kbc.equilibrium == KBC_Equilibrium::Entropic &&
+                       kbcRestored.deck.kbc.fallback == KBC_Fallback_Mode::BGK &&
+                       std::abs(kbcRestored.deck.kbc.omega_h_min - 0.15f) < 1e-5f &&
+                       std::abs(kbcRestored.deck.kbc.omega_h_max - 1.92f) < 1e-5f &&
+                       std::abs(kbcRestored.deck.kbc.denom_eps - 1.0e-10f) < 1e-14f &&
+                       kbcRestored.deck.kbc.newton_iters == 2u &&
+                       kbcRestored.deck.kbc.positivity_guard,
+                   "KBC SimulationModel preserves all 8 KBC parameters across project archive round-trip");
+        }
+
+        // 13i. Fully compressible DDF-KBC (D3Q27) TOML + project JSON + SI Mach-matching diagnostics round-trip
+        {
+            SimulationModel compModel = SimulationModel::createTemplate(CaseTemplateKind::BluffBodyAerodynamics);
+            compModel.deck.unit_mode = coollbm::generic::UnitMode::SI;
+            compModel.deck.reference_velocity = 180.0; // Ma ~ 0.52 at 298.15 K
+            compModel.deck.reference_temperature = 298.15;
+            compModel.deck.velocity_set = Momentum_Lattice::Q27;
+            compModel.deck.collision = Collision_Operator::KBC;
+            expect(compModel.deck.kbc.variant == KBC_Variant::Auto, "New projects use automatic KBC selection");
+            compModel.deck.kbc.compressible = true;
+            compModel.deck.kbc.adiabatic_gamma = 1.4f;
+            compModel.deck.kbc.prandtl = 0.72f;
+            compModel.deck.kbc.reference_temperature = 0.18f;
+            compModel.deck.kbc.cubic_correction = true;
+            compModel.deck.kbc.energy_ghost = KBC_Energy_Ghost_Mode::Entropic;
+            compModel.deck.kbc.viscosity_temp_exponent = 0.67f;
+            compModel.deck.kbc.match_physical_mach = true;
+            compModel.deck.kbc.specific_gas_constant = 287.1f;
+
+            const QJsonObject compJson = compModel.toJson();
+            SimulationModel compRestored;
+            QString cerr;
+            expect(SimulationModel::fromJson(compJson, compRestored, cerr),
+                   "Compressible KBC SimulationModel JSON + TOML round-trip succeeded");
+            expect(compRestored.deck.is_kbc_compressible() &&
+                       compRestored.deck.kbc.variant == KBC_Variant::Auto &&
+                       compRestored.deck.kbc.resolved_variant() == KBC_Variant::N1 &&
+                       compRestored.deck.thermal_enabled &&
+                       compRestored.deck.thermal_lattice == Temperature_Lattice::Q27 &&
+                       std::abs(compRestored.deck.kbc.adiabatic_gamma - 1.4f) < 1e-5f &&
+                       std::abs(compRestored.deck.kbc.prandtl - 0.72f) < 1e-5f &&
+                       std::abs(compRestored.deck.kbc.reference_temperature - 0.18f) < 1e-5f &&
+                       compRestored.deck.kbc.cubic_correction &&
+                       compRestored.deck.kbc.energy_ghost == KBC_Energy_Ghost_Mode::Entropic &&
+                       std::abs(compRestored.deck.kbc.viscosity_temp_exponent - 0.67f) < 1e-5f &&
+                       compRestored.deck.kbc.match_physical_mach &&
+                       std::abs(compRestored.deck.kbc.specific_gas_constant - 287.1f) < 1e-3f,
+                   "Compressible KBC SimulationModel preserves all 9 compressible parameters across round-trip");
+            const SimulationDiagnostics diag = compRestored.computeDiagnostics();
+            const double expectedMach = 180.0 / std::sqrt(1.4 * 287.1 * 298.15);
+            expect(diag.valid && std::abs(diag.mach - expectedMach) < 1.0e-3,
+                   "Compressible KBC SI diagnostics match true physical Mach number");
+        }
+
         // Rotating machinery template + TOML + project JSON round-trip
         {
             SimulationModel rot = SimulationModel::createTemplate(CaseTemplateKind::RotatingRotorHover);
@@ -1265,8 +1340,17 @@ int main(int argc, char* argv[]) {
                    "3D box nesting diagnostics report exact total cells and effective updates per coarse step");
 
             // Round-trip WALE/Vreman + curved_wall + moving_voxels=false + [[nesting.boxes]] via JSON & TOML
+            SimulationModel balanced;
+            QString balanceError;
+            expect(SimulationModel::fromJson(aero.toJson(), balanced, balanceError) &&
+                       balanced.deck.curved_wall.pressure_integration == coollbm::solver::Curved_Wall_Pressure_Integration::MomentumBalance,
+                   "New aerodynamic models round-trip the default link impulse reaction");
             aero.deck.geometries[0].moving_voxels = false;
             aero.deck.geometries[0].rpm = -1200.0;
+            aero.deck.curved_wall.pressure_integration = coollbm::solver::Curved_Wall_Pressure_Integration::StlTangent;
+            aero.deck.curved_wall.confined_bounce_back = true;
+            aero.deck.curved_wall.friction_length_m = 0.125f;
+            aero.deck.curved_wall.transition_re = 400000.0f;
             aero.deck.geometries[0].rotation_axis = {0.0, 1.0, 0.0};
             const QJsonObject aeroJson = aero.toJson();
             SimulationModel aero2;
@@ -1275,6 +1359,10 @@ int main(int argc, char* argv[]) {
             expect(aero2.deck.sgs.model == Subgrid_Model::WALE &&
                        aero2.deck.curved_wall.enabled &&
                        aero2.deck.curved_wall.mode == coollbm::solver::Curved_Wall_Mode::WallModel &&
+                       aero2.deck.curved_wall.pressure_integration == coollbm::solver::Curved_Wall_Pressure_Integration::StlTangent &&
+                       aero2.deck.curved_wall.confined_bounce_back &&
+                       aero2.deck.curved_wall.friction_length_m == 0.125f &&
+                       aero2.deck.curved_wall.transition_re == 400000.0f &&
                        aero2.deck.nesting_boxes.size() == 2u &&
                        !aero2.deck.geometries[0].moving_voxels &&
                        aero2.deck.geometries[0].curved_wall.value_or(false),

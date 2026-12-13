@@ -23,20 +23,23 @@ struct LatticeStorage {
 	unsigned temperature_face_ddfs = 1u; // thermal DDFs crossing one subdomain face
 	bool surface_ibm = false;            // SurfaceIBM force and active-cell mask
 	bool velocity_gradient_sgs = false;  // ping-pong FP16 velocity buffers for WALE/Vreman SGS
+	bool kbc_cubic_correction = false;   // ping-pong FP16 cubic-defect buffers for compressible KBC
 };
 
 enum class FieldId : unsigned char {
-	ddf,         // momentum DDFs (ushort words)
-	density,     // rho
-	velocity,    // u, three components
-	flags,       // cell type bits
-	force,       // per-cell body force F, three components
-	thermal_ddf, // thermal DDFs gi (ushort words)
-	temperature, // T
-	ibm_force,   // SurfaceIBM Eulerian force, three components
-	ibm_mask,    // SurfaceIBM active-cell mask
-	sgs_vel_a,   // FP16C velocity ping-pong buffer A (3 components)
-	sgs_vel_b    // FP16C velocity ping-pong buffer B (3 components)
+	ddf,           // momentum DDFs (ushort words)
+	density,       // rho
+	velocity,      // u, three components
+	flags,         // cell type bits
+	force,         // per-cell body force F, three components
+	thermal_ddf,   // thermal DDFs gi (ushort words)
+	temperature,   // T
+	ibm_force,     // SurfaceIBM Eulerian force, three components
+	ibm_mask,      // SurfaceIBM active-cell mask
+	sgs_vel_a,     // FP16C velocity ping-pong buffer A (3 components)
+	sgs_vel_b,     // FP16C velocity ping-pong buffer B (3 components)
+	comp_defect_a, // Compressible KBC cubic-defect ping-pong buffer A (ushort4)
+	comp_defect_b  // Compressible KBC cubic-defect ping-pong buffer B (ushort4)
 };
 
 // Where the host copy of a field lives.

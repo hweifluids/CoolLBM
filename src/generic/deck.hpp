@@ -8,6 +8,7 @@
 #include "vtk_output.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -186,6 +187,7 @@ struct CoolLBMDeck {
     Collision_Operator collision = Collision_Operator::SRT;
     double trt_magic = 3.0 / 16.0;
     MRT_Relaxation_Rates mrt_rates;
+    KBC_Configuration kbc;
     DDF_Storage ddf_storage = DDF_Storage::FP16C;
     bool thermal_enabled = false;
     Temperature_Lattice thermal_lattice = Temperature_Lattice::Q7;
@@ -279,6 +281,7 @@ struct CoolLBMDeck {
     // [stopping]
     std::optional<double> stop_residual_u;
     std::uint32_t stop_residual_patience = 5u;
+    bool has_stop_max_mach_guard = false;
     double stop_max_mach_guard = 0.65; // <= 0 disables divergence guard
 
     // Resolved grid & unit conversions (populated by parse_coollbm_deck)
@@ -289,6 +292,28 @@ struct CoolLBMDeck {
     double resolved_nu_lbm = 1.0 / 6.0;
     double resolved_alpha_lbm = 1.0 / 6.0;
     double resolved_u_scale = 1.0; // u_lbm / u_phys
+
+    bool is_kbc_compressible() const noexcept {
+        return collision == Collision_Operator::KBC && kbc.compressible;
+    }
+    double ambient_temperature_lbm() const noexcept {
+        return is_kbc_compressible() ? static_cast<double>(kbc.reference_temperature) : 1.0;
+    }
+    double sound_speed_lbm() const noexcept {
+        return is_kbc_compressible()
+            ? std::sqrt(static_cast<double>(kbc.adiabatic_gamma) * static_cast<double>(kbc.reference_temperature))
+            : (1.0 / std::sqrt(3.0));
+    }
+    double resolved_temp_scale() const noexcept {
+        if (unit_mode != UnitMode::SI) return 1.0;
+        return is_kbc_compressible()
+            ? (reference_temperature / static_cast<double>(kbc.reference_temperature))
+            : temperature_scale;
+    }
+    double resolved_temp_offset() const noexcept {
+        if (unit_mode != UnitMode::SI) return 0.0;
+        return is_kbc_compressible() ? 0.0 : (reference_temperature - temperature_scale);
+    }
 
     CoolLBMDeck();
 };

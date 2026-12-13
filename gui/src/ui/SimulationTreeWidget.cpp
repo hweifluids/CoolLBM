@@ -465,7 +465,13 @@ void SimulationTreeWidget::rebuildFromModel(const SimulationModel& model, const 
     makeNode(modelsNode, QStringLiteral("Three Dimensional"), QStringLiteral("continua.models"), ic(GlyphId::Physics));
     const QString collLabel = (model.deck.collision == Collision_Operator::TRT)
                                   ? QStringLiteral("TRT")
-                                  : (model.deck.collision == Collision_Operator::MRT ? QStringLiteral("MRT") : QStringLiteral("SRT"));
+                                  : (model.deck.collision == Collision_Operator::MRT
+                                         ? QStringLiteral("MRT")
+                                         : (model.deck.collision == Collision_Operator::KBC
+                                                ? QStringLiteral("%1KBC-%2")
+                                                      .arg(model.deck.kbc.compressible ? QStringLiteral("Comp. ") : QString(),
+                                                           QString::fromLatin1(get_kbc_variant_name(model.deck.kbc.resolved_variant())))
+                                                : QStringLiteral("SRT")));
     makeNode(modelsNode,
              QStringLiteral("Lattice Boltzmann (%1, %2)")
                  .arg(model.deck.velocity_set == Momentum_Lattice::Q27 ? QStringLiteral("D3Q27") : QStringLiteral("D3Q19"), collLabel),
@@ -500,9 +506,11 @@ void SimulationTreeWidget::rebuildFromModel(const SimulationModel& model, const 
     }
     if (model.deck.thermal_enabled) {
         makeNode(modelsNode,
-                 model.deck.thermal_lattice == Temperature_Lattice::Q19
-                     ? QStringLiteral("Thermal Energy (D3Q19)")
-                     : QStringLiteral("Thermal Energy (D3Q7)"),
+                 model.deck.thermal_lattice == Temperature_Lattice::Q27
+                     ? QStringLiteral("Total Energy (D3Q27)")
+                     : (model.deck.thermal_lattice == Temperature_Lattice::Q19
+                            ? QStringLiteral("Thermal Energy (D3Q19)")
+                            : QStringLiteral("Thermal Energy (D3Q7)")),
                  QStringLiteral("continua.thermal"), ic(GlyphId::Physics));
     }
     if (model.deck.particles.enabled) {

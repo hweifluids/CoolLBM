@@ -36,6 +36,8 @@ public:
 	gpu::Buffer<uchar> ibm_mask;
 	gpu::Buffer<ushort> sgs_vel_a;
 	gpu::Buffer<ushort> sgs_vel_b;
+	gpu::Buffer<ushort> comp_defect_a;
+	gpu::Buffer<ushort> comp_defect_b;
 
 	// Subgrid diagnostics: sums of nu_t and rho*nu_t, their maxima and the
 	// sampled cell count, reduced on the device (pinned, read asynchronously).
@@ -50,7 +52,7 @@ public:
 	gpu::MirroredBuffer<float> mem_reaction;
 
 private:
-	void allocate(const gpu::Device& device, const CellField& field);
+	void allocate(const gpu::Device& device, const CellField& field, float temp_default);
 
 	index_t cells_ = 0u;
 };

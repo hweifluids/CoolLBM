@@ -181,7 +181,7 @@ bool configure_damping_and_coriolis(const CoolLBMDeck& deck,
     coriolis.f_lbm = 2.0f * coriolis.omega_z_lbm;
     set_coriolis_configuration(coriolis);
 
-    summary.temperature_outlet_face = inferred_downstream;
+    summary.temperature_outlet_face = deck.is_kbc_compressible() ? 0 : inferred_downstream;
     summary.downstream_bc_token = downstream_token_from_face_id(
         damping.buffer_downstream_face_id != 0 ? damping.buffer_downstream_face_id : inferred_downstream);
 
@@ -222,7 +222,7 @@ bool apply_initial_and_boundaries(coollbm::solver::Solver& solver,
     const float init_uz_lbm = static_cast<float>(deck.initial_velocity[2] * deck.resolved_u_scale);
     const float init_T_lbm = deck.initial_temperature.has_value()
         ? to_lbm_temp(deck, *deck.initial_temperature)
-        : 1.0f;
+        : static_cast<float>(deck.ambient_temperature_lbm());
 
     // Initialize fluid cells directly on owned local subdomains (strictly O(N_local) RAM, zero MPI replica).
     for (uint d = 0u; d < solver.local_count(); ++d) {

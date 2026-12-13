@@ -1118,10 +1118,12 @@ SimulationDiagnostics SimulationModel::computeDiagnostics() const {
     out.dt = copy.resolved_dt;
     out.steps = copy.resolved_steps;
     out.nuLbm = copy.resolved_nu_lbm;
-    out.tau = 3.0 * out.nuLbm + 0.5;
+    out.tau = copy.is_kbc_compressible()
+        ? (out.nuLbm / static_cast<double>(copy.kbc.reference_temperature) + 0.5)
+        : (3.0 * out.nuLbm + 0.5);
 
     const double uLbmRef = copy.lbm_reference_velocity;
-    out.mach = uLbmRef * std::sqrt(3.0);
+    out.mach = uLbmRef / copy.sound_speed_lbm();
     const double charLen = std::max(out.dx, static_cast<double>(std::min({out.grid[0], out.grid[1], out.grid[2]})) * out.dx);
     if (copy.unit_mode == coollbm::generic::UnitMode::SI && copy.kinematic_viscosity > 0.0) {
         out.reynolds = copy.reference_velocity * charLen / copy.kinematic_viscosity;
@@ -1193,7 +1195,12 @@ SimulationDiagnostics SimulationModel::computeDiagnostics() const {
         bytesPerCell += 2.0;  // sparse boundary q-links + off-wall probe buffers amortized
     }
     if (copy.thermal_enabled) {
-        bytesPerCell += ((copy.thermal_lattice == Temperature_Lattice::Q19) ? 19.0 : 7.0) * ddfBytes + 4.0;
+        const double qTemp = (copy.thermal_lattice == Temperature_Lattice::Q27) ? 27.0
+            : ((copy.thermal_lattice == Temperature_Lattice::Q19) ? 19.0 : 7.0);
+        bytesPerCell += qTemp * ddfBytes + 4.0;
+    }
+    if (copy.is_kbc_compressible() && copy.kbc.cubic_correction) {
+        bytesPerCell += 16.0; // double-buffered FP16 cubic-defect snapshots (comp_defect_a/b)
     }
     if (copy.statistics_enabled) {
         bytesPerCell += 28.0;
@@ -1204,8 +1211,10 @@ SimulationDiagnostics SimulationModel::computeDiagnostics() const {
     if (out.tau < 0.505 && !copy.sgs.enabled) {
         out.warnings.push_back(QStringLiteral("Low relaxation time (tau=%1) without SGS LES; consider enabling WALE, Vreman, or Smagorinsky-Lilly LES or increasing viscosity.").arg(out.tau, 0, 'f', 5));
     }
-    if (out.mach > 0.25) {
+    if (!copy.is_kbc_compressible() && out.mach > 0.25) {
         out.warnings.push_back(QStringLiteral("Lattice Mach number (Ma=%1) exceeds recommended weakly-compressible limit (0.25).").arg(out.mach, 0, 'f', 3));
+    } else if (copy.is_kbc_compressible() && out.mach > 0.85) {
+        out.warnings.push_back(QStringLiteral("Compressible KBC Mach number (Ma=%1) approaches standard D3Q27 CFL limit; consider lowering kbc_reference_temperature T0.").arg(out.mach, 0, 'f', 3));
     }
     if (out.estimatedVramMiBPerGpu > 20000.0) {
         out.warnings.push_back(QStringLiteral("Estimated VRAM per GPU (~%1 MiB) is high; verify GPU memory or increase GPU split.").arg(out.estimatedVramMiBPerGpu, 0, 'f', 0));

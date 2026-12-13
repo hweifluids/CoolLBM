@@ -17,7 +17,8 @@ unsigned slot_of(const HaloField field) {
 	}
 }
 
-const char* kernel_suffix(const HaloField field, const bool temperature_enabled, const bool sgs_velocity_enabled) {
+const char* kernel_suffix(const HaloField field, const bool temperature_enabled,
+	const bool sgs_velocity_enabled, const bool comp_defect_enabled) {
 	switch(field) {
 	case HaloField::macros: return "rho_u_flags";
 	case HaloField::flags: return "flags";
@@ -25,6 +26,8 @@ const char* kernel_suffix(const HaloField field, const bool temperature_enabled,
 	case HaloField::temperature: return "T";
 	case HaloField::sgs_velocity: return "sgs_u";
 	default:
+		if(temperature_enabled && comp_defect_enabled && sgs_velocity_enabled) return "fi_gi_sgs_comp";
+		if(temperature_enabled && comp_defect_enabled) return "fi_gi_comp";
 		if(temperature_enabled && sgs_velocity_enabled) return "fi_gi_sgs";
 		if(temperature_enabled) return "fi_gi";
 		if(sgs_velocity_enabled) return "fi_sgs";
@@ -43,13 +46,16 @@ uint halo_cell_bytes(const HaloField field, const FeatureSet& f) {
 	case HaloField::sgs_velocity: return f.subgrid.uses_velocity_gradient() ? 8u : 0u;
 	default: {
 		const uint ddf = (f.face_ddfs+(f.temperature_enabled ? f.temperature_face_ddfs : 0u))*f.ddf_bytes;
-		return f.subgrid.uses_velocity_gradient() ? (ddf + 8u) : ddf;
+		const uint aux = (f.subgrid.uses_velocity_gradient() ? 8u : 0u) +
+			(f.uses_kbc_cubic_correction() ? 8u : 0u);
+		return ddf + aux;
 	}
 	}
 }
 
 HaloPort::HaloPort(const gpu::Device& device, FieldSet& fields, const index_t face_capacity,
-	const uint cell_bytes, const ulong t, const bool temperature_enabled, const bool sgs_velocity_enabled) {
+	const uint cell_bytes, const ulong t, const bool temperature_enabled,
+	const bool sgs_velocity_enabled, const bool comp_defect_enabled) {
 	// One set of face buffers serves all split axes. Their pinned host mirrors
 	// stage MPI exchanges and the copies between GPUs without peer access.
 	const auto face_buffer = [&]() {
@@ -67,7 +73,7 @@ HaloPort::HaloPort(const gpu::Device& device, FieldSet& fields, const index_t fa
 	// Slots 0 and 1 (axis, time step) are rebound on every exchange.
 	const auto connect = [&](const HaloField field, const auto&... cell_fields) {
 		const unsigned s = slot_of(field);
-		const string suffix = kernel_suffix(field, temperature_enabled, sgs_velocity_enabled);
+		const string suffix = kernel_suffix(field, temperature_enabled, sgs_velocity_enabled, comp_defect_enabled);
 		pack_[s] = gpu::Launch(device, "coollbm_halo_pack_"+suffix).block(128u);
 		pack_[s].push(0u, t, to_upper, to_lower, cell_fields...);
 		unpack_[s] = gpu::Launch(device, "coollbm_halo_unpack_"+suffix).block(128u);
@@ -78,7 +84,12 @@ HaloPort::HaloPort(const gpu::Device& device, FieldSet& fields, const index_t fa
 	connect(HaloField::velocity, fields.velocity);
 	if(temperature_enabled) {
 		connect(HaloField::temperature, fields.temperature);
-		if(sgs_velocity_enabled)
+		if(comp_defect_enabled && sgs_velocity_enabled)
+			connect(HaloField::populations, fields.ddf, fields.thermal_ddf, fields.sgs_vel_a, fields.sgs_vel_b,
+				fields.comp_defect_a, fields.comp_defect_b);
+		else if(comp_defect_enabled)
+			connect(HaloField::populations, fields.ddf, fields.thermal_ddf, fields.comp_defect_a, fields.comp_defect_b);
+		else if(sgs_velocity_enabled)
 			connect(HaloField::populations, fields.ddf, fields.thermal_ddf, fields.sgs_vel_a, fields.sgs_vel_b);
 		else
 			connect(HaloField::populations, fields.ddf, fields.thermal_ddf);

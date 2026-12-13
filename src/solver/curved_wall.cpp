@@ -1,4 +1,5 @@
 #include "curved_wall.hpp"
+#include "curved_wall_quadrature.hpp"
 
 #include "solver.hpp"
 #include "../coollbm_mpi.hpp"
@@ -8,11 +9,14 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
 namespace coollbm::solver {
 namespace {
+
+constexpr int reaction_size = 34; // total, pressure, friction, MEM, four diagnostics, transition reduction
 
 // Discrete velocity table matching lbm_kernels.cu (D3Q19: 0..18, D3Q27: 0..26).
 constexpr int kCx[27] = {0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 0, 0, 1, -1, 1, -1, 0, 0, 1, -1, 1, -1, 1, -1, -1, 1};
@@ -25,47 +29,40 @@ struct TriEntry {
 	ushort body_index = 0u;
 };
 
-// Ericson (Real-Time Collision Detection) exact closest point on triangle ABC to P.
-float3 closest_point_on_triangle(const float3& p, const float3& a, const float3& b, const float3& c) noexcept {
-	const float3 ab = b - a;
-	const float3 ac = c - a;
-	const float3 ap = p - a;
-	const float d1 = dot(ab, ap);
-	const float d2 = dot(ac, ap);
-	if (d1 <= 0.0f && d2 <= 0.0f) return a;
-
-	const float3 bp = p - b;
-	const float d3 = dot(ab, bp);
-	const float d4 = dot(ac, bp);
-	if (d3 >= 0.0f && d4 <= d3) return b;
-
-	const float vc = d1 * d4 - d3 * d2;
-	if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
-		const float v = d1 / (d1 - d3);
-		return a + v * ab;
+// Evaluate P minus its closest point in double. On slender, oblique facets
+// the barycentric determinants and the displacement both lose precision
+// if computed in float, especially for cells almost on the surface.
+float3 closest_offset(const float3& p, const float3& a, const float3& b, const float3& c) noexcept {
+	using quadrature::Point;
+	using quadrature::dot3;
+	const auto delta = [](const float3& u, const float3& v) -> Point {
+		return {double(u.x)-v.x, double(u.y)-v.y, double(u.z)-v.z};
+	};
+	const auto ab = delta(b, a), ac = delta(c, a), ap = delta(p, a);
+	const auto offset = [&](double v, double w) {
+		return float3(float(ap[0] - v*ab[0] - w*ac[0]),
+		              float(ap[1] - v*ab[1] - w*ac[1]),
+		              float(ap[2] - v*ab[2] - w*ac[2]));
+	};
+	const double d1 = dot3(ab, ap), d2 = dot3(ac, ap);
+	if (d1 <= 0.0 && d2 <= 0.0) return offset(0.0, 0.0);
+	const auto bp = delta(p, b);
+	const double d3 = dot3(ab, bp), d4 = dot3(ac, bp);
+	if (d3 >= 0.0 && d4 <= d3) return offset(1.0, 0.0);
+	const double vc = d1*d4-d3*d2;
+	if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) return offset(d1/(d1-d3), 0.0);
+	const auto cp = delta(p, c);
+	const double d5 = dot3(ab, cp), d6 = dot3(ac, cp);
+	if (d6 >= 0.0 && d5 <= d6) return offset(0.0, 1.0);
+	const double vb = d5*d2-d1*d6;
+	if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) return offset(0.0, d2/(d2-d6));
+	const double va = d3*d6-d5*d4;
+	if (va <= 0.0 && d4 >= d3 && d5 >= d6) {
+		const double w = (d4-d3) / ((d4-d3)+(d5-d6));
+		return offset(1.0-w, w);
 	}
-
-	const float3 cp = p - c;
-	const float d5 = dot(ab, cp);
-	const float d6 = dot(ac, cp);
-	if (d6 >= 0.0f && d5 <= d6) return c;
-
-	const float vb = d5 * d2 - d1 * d6;
-	if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
-		const float w = d2 / (d2 - d6);
-		return a + w * ac;
-	}
-
-	const float va = d3 * d6 - d5 * d4;
-	if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
-		const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-		return b + w * (c - b);
-	}
-
-	const float denom = 1.0f / (va + vb + vc);
-	const float v = vb * denom;
-	const float w = vc * denom;
-	return a + ab * v + ac * w;
+	const double denom = 1.0 / (va+vb+vc);
+	return offset(vb*denom, vc*denom);
 }
 
 // Moller-Trumbore ray-triangle intersection for segment P + t * D, t in (0, 1].
@@ -274,6 +271,11 @@ struct CurvedWallPeerSlice {
 	ulong count = 0ull;
 };
 
+// One row of the surface quadrature, transposed onto a fluid pressure sample.
+// Keeping the moments in double on the host avoids cancellation in r x F when
+// the lattice origin is far from the body. Only sample requests read back p.
+using SurfaceMoment = std::array<double, 6>;
+
 struct SubdomainCurvedWall {
 	Subdomain* sub = nullptr;
 	uint sub_id = 0u;
@@ -292,11 +294,15 @@ struct SubdomainCurvedWall {
 	gpu::Buffer<uchar> link_dir;
 	gpu::Buffer<uchar> link_q;
 	gpu::Buffer<float> link_f_new;
+	gpu::Buffer<float> link_g_new;
+	gpu::MirroredBuffer<double> wall_balance;
 	gpu::Buffer<ulong> probe_cells;
 	gpu::Buffer<ulong> export_probe_cells;
 	gpu::MirroredBuffer<float> remote_send;
 	gpu::MirroredBuffer<float> remote_recv;
-	gpu::MirroredBuffer<float> reaction;
+	gpu::MirroredBuffer<double> reaction;
+	mutable gpu::MirroredBuffer<float> surface_pressure;
+	std::vector<SurfaceMoment> surface_moments;
 
 	gpu::Launch clear_wall_adj;
 	gpu::Launch update_probes;
@@ -307,6 +313,212 @@ struct SubdomainCurvedWall {
 	uint compute_t_slot = 0u;
 	uint apply_t_slot = 0u;
 };
+
+struct SurfaceNode {
+	ushort body;
+	SurfaceMoment* moment; // null on remote ranks, still participates in interpolation
+};
+
+// Bisect long CAD facets before sampling pressure. Carry the original oriented
+// area through subdivision so even very skinny triangles retain their moments.
+using quadrature::Point;
+Point difference(const Point& a, const Point& b) {
+	return {a[0]-b[0], a[1]-b[1], a[2]-b[2]};
+}
+double norm2(const Point& v) {
+	return quadrature::dot3(v,v);
+}
+
+template<class Integrate>
+void integrate_facet(const Point& a, const Point& b, const Point& c, const double fraction,
+                     const Integrate& integrate) {
+	const double ab = norm2(difference(b, a)), bc = norm2(difference(c, b)), ca = norm2(difference(a, c));
+	if (std::max({ab, bc, ca}) <= 1.0) {
+		const Point centroid{(a[0]+b[0]+c[0])/3.0, (a[1]+b[1]+c[1])/3.0, (a[2]+b[2]+c[2])/3.0};
+		integrate(centroid, fraction);
+		return;
+	}
+	auto bisect = [&](const Point& p, const Point& q, const Point& r) {
+		const Point mid{0.5*(p[0]+q[0]), 0.5*(p[1]+q[1]), 0.5*(p[2]+q[2])};
+		integrate_facet(p, mid, r, 0.5*fraction, integrate);
+		integrate_facet(mid, q, r, 0.5*fraction, integrate);
+	};
+	if (ab >= bc && ab >= ca) bisect(a, b, c);
+	else if (bc >= ca) bisect(b, c, a);
+	else bisect(c, a, b);
+}
+
+void build_surface_moments(const Decomposition& grid, const std::vector<TriEntry>& triangles,
+                           const std::vector<bool>& use_wm, const std::vector<std::vector<CurvedWallCellDeviceDesc>>& cells,
+                           std::vector<SubdomainCurvedWall>& parts, bool distributed, bool center_tangent,
+                           const std::array<bool, 3>& periodic) {
+	std::unordered_map<ulong, SurfaceNode> nodes;
+	struct Sample { ulong key; uint body; };
+	std::vector<Sample> owned;
+	for (std::size_t d = 0; d < parts.size(); ++d) {
+		auto& part = parts[d];
+		const Subdomain& sub = *part.sub;
+		if (!part.has_wall_model_cells) continue;
+		part.surface_moments.resize(cells[d].size());
+		for (std::size_t i = 0; i < cells[d].size(); ++i) {
+			const auto& cell = cells[d][i];
+			if ((cell.flags & 1u) == 0u) continue;
+			const ulong yz = cell.cell / sub.extent(0u);
+			const int x = static_cast<int>(cell.cell % sub.extent(0u)) + sub.origin(0u);
+			const int y = static_cast<int>(yz % sub.extent(1u)) + sub.origin(1u);
+			const int z = static_cast<int>(yz / sub.extent(1u)) + sub.origin(2u);
+			const ulong key = grid.index(x, y, z);
+			nodes.emplace(key, SurfaceNode{cell.body_index, &part.surface_moments[i]});
+			if (distributed) owned.push_back({key, cell.body_index});
+		}
+	}
+	// Every rank has the same mesh. Share sparse owned indices once, never
+	// halo copies, so interpolation is normalized across decomposition seams.
+	if (distributed) {
+		for (int p = 0; p < coollbm::mpi_size(); ++p) {
+			const bool local = p == coollbm::mpi_rank();
+			std::uint64_t count = local ? owned.size() : 0u;
+			coollbm::mpi_broadcast_simulation_bytes(&count, sizeof(count), p);
+			std::vector<Sample> remote(local ? 0u : count);
+			coollbm::mpi_broadcast_simulation_bytes(local ? owned.data() : remote.data(), count * sizeof(Sample), p);
+			for (const auto& s : remote) nodes.emplace(s.key, SurfaceNode{static_cast<ushort>(s.body), nullptr});
+		}
+	}
+	// Only wrap bodies spanning both faces. Ordinary closed bodies in a
+	// periodic domain must not reach through the seam for pressure samples.
+	using Axes = std::array<bool, 3>;
+	std::vector<Axes> lo(use_wm.size()), hi(use_wm.size()), spans(use_wm.size());
+	for (const auto& tri : triangles) {
+		for (const float3& v : {tri.a, tri.b, tri.c}) {
+			const Point p{v.x, v.y, v.z};
+			for (int j = 0; j < 3; ++j) if (periodic[j]) {
+				lo[tri.body_index][j] |= p[j] <= -0.5;
+				hi[tri.body_index][j] |= p[j] >= grid.size(j)-0.5;
+			}
+		}
+	}
+	for (std::size_t i = 0; i < use_wm.size(); ++i) {
+		for (int j = 0; j < 3; ++j) spans[i][j] = lo[i][j] && hi[i][j];
+	}
+	auto lookup = [&](int x, int y, int z, ushort body) -> SurfaceNode* {
+		auto wrap = [&](int& position, int axis) {
+			if (!spans[body][axis]) return;
+			const int period = static_cast<int>(grid.size(axis));
+			position %= period;
+			if (position < 0) position += period;
+		};
+		wrap(x, 0);
+		wrap(y, 1);
+		wrap(z, 2);
+		if (x < 0 || y < 0 || z < 0 || uint(x) >= grid.size(0u) || uint(y) >= grid.size(1u) || uint(z) >= grid.size(2u))
+			return nullptr;
+		auto it = nodes.find(grid.index(x, y, z));
+		return it != nodes.end() && it->second.body == body ? &it->second : nullptr;
+	};
+	// Necessary (not sufficient) checks for a closed, outward-oriented mesh.
+	// A flipped surface would silently reverse all pressure forces.
+	struct GeometryCheck {
+		Point area_vector{}, active_vector{};
+		double area = 0.0, volume = 0.0, active_area = 0.0;
+	};
+	std::vector<GeometryCheck> checks(use_wm.size());
+	std::vector<Point> polygon, scratch;
+	double area = 0.0, fallback_area = 0.0;
+	for (const auto& tri : triangles) {
+		if (!use_wm[tri.body_index]) continue;
+		const Point a{tri.a.x, tri.a.y, tri.a.z}, b{tri.b.x, tri.b.y, tri.b.z}, c{tri.c.x, tri.c.y, tri.c.z};
+		const Point normal = quadrature::cross3(difference(b,a), difference(c,a));
+		const double facet_area = 0.5 * std::sqrt(norm2(normal));
+		Point unit_normal = normal;
+		for (double& c0 : unit_normal) c0 /= (2.0 * facet_area);
+		auto& check = checks[tri.body_index];
+		check.area += facet_area;
+		for (int k = 0; k < 3; ++k) {
+			check.area_vector[k] += 0.5 * normal[k];
+			check.volume += a[k] * normal[k] / 6.0;
+		}
+		auto sample = [&](const Point& p, double fraction) {
+			const Point moment = quadrature::cross3(p, normal);
+			const int bx = static_cast<int>(std::floor(p[0])), by = static_cast<int>(std::floor(p[1])), bz = static_cast<int>(std::floor(p[2]));
+			SurfaceNode* samples[8];
+			Point offsets[8];
+			double weights[8], sum = 0.0;
+			int n = 0;
+			for (int z = bz; z <= bz+1; ++z) for (int y = by; y <= by+1; ++y) for (int x = bx; x <= bx+1; ++x) {
+				const double dx = x-p[0], dy = y-p[1], dz = z-p[2];
+				if (dx*normal[0] + dy*normal[1] + dz*normal[2] <= 0.0) continue;
+				const double w = (1.0-std::abs(dx))*(1.0-std::abs(dy))*(1.0-std::abs(dz));
+				if (w <= 0.0) continue;
+				if (auto* node = lookup(x, y, z, tri.body_index)) {
+					samples[n] = node;
+					offsets[n] = {dx,dy,dz};
+					weights[n++] = w;
+					sum += w;
+				}
+			}
+			if (!n) {
+				// A closed gap may contain no fluid corner. Never lose a patch or
+				// silently assign it to a different body.
+				fallback_area += fraction * facet_area;
+				double best = std::numeric_limits<double>::max();
+				for (int z = bz-2; z <= bz+3; ++z) for (int y = by-2; y <= by+3; ++y) for (int x = bx-2; x <= bx+3; ++x) {
+					const double d2 = norm2({x-p[0], y-p[1], z-p[2]});
+					if (d2 >= best) continue;
+					if (auto* node = lookup(x, y, z, tri.body_index)) {
+						samples[0] = node;
+						best = d2;
+						n = 1;
+					}
+				}
+				if (!n) throw std::runtime_error("CurvedWall STL: no nearby boundary sample on body " +
+					std::to_string(tri.body_index) + " at (" + std::to_string(p[0]) + ", " +
+					std::to_string(p[1]) + ", " + std::to_string(p[2]) +
+					") lu. Check internal contact faces, resolution and nesting coverage.");
+				weights[0] = sum = 1.0;
+			} else if (center_tangent) {
+				quadrature::center_tangential_weights(unit_normal, offsets, weights, n, sum);
+			}
+			for (int j = 0; j < n; ++j) {
+				auto* row = samples[j]->moment;
+				if (!row) continue;
+				const double w = 0.5 * fraction * weights[j] / sum;
+				for (int k = 0; k < 3; ++k) {
+					(*row)[k] -= w * normal[k];
+					(*row)[k+3] -= w * moment[k];
+				}
+			}
+		};
+		polygon = {a,b,c};
+		for (int j = 0; j < 3; ++j) {
+			if (spans[tri.body_index][j]) quadrature::clip_period(polygon, scratch, j, grid.size(j));
+		}
+		for (std::size_t j = 2; j < polygon.size(); ++j) {
+			const Point& u = polygon[0];
+			const Point& v = polygon[j-1];
+			const Point& w = polygon[j];
+			const Point cross = quadrature::cross3(difference(v,u), difference(w,u));
+			const double part = 0.5 * std::sqrt(norm2(cross));
+			if (part == 0.0) continue;
+			area += part;
+			check.active_area += part;
+			for (int k = 0; k < 3; ++k) check.active_vector[k] += 0.5 * cross[k];
+			integrate_facet(u, v, w, part / facet_area, sample);
+		}
+	}
+	for (std::size_t i = 0; i < checks.size(); ++i) {
+		const auto& check = checks[i];
+		if (!use_wm[i]) continue;
+		if (!(check.volume > 0.0) || std::sqrt(norm2(check.area_vector)) > 1.e-6 * check.area)
+			throw std::runtime_error("CurvedWall STL: expected a closed mesh with outward winding for body " +
+			                         std::to_string(i) + ". Check triangle orientation or use gauss_links.");
+		if (!(check.active_area > 0.0) || std::sqrt(norm2(check.active_vector)) > 1.e-6 * check.active_area)
+			throw std::runtime_error("CurvedWall STL: surface does not close within one period for body " +
+			                         std::to_string(i) + ". Check matching periodic sections.");
+	}
+	if (coollbm::mpi_is_root()) log_info(std::string("CurvedWall ") + (center_tangent ? "stl_tangent" : "stl_exact") +
+		": area_lu2=" + std::to_string(area) +
+		", nearest fallback area_lu2=" + std::to_string(fallback_area));
+}
 
 } // namespace
 
@@ -324,6 +536,10 @@ public:
 		kappa_ = std::clamp(config_.kappa, 0.1f, 1.0f);
 		reichardt_cr_ = config_.smooth_wall_B - std::log(kappa_) / kappa_;
 		exchange_dist_ = std::clamp(config_.exchange_distance_lu, 0.5f, 3.0f);
+		if (!(config_.friction_length_m >= 0.0f && config_.transition_re > 0.0f) ||
+		    !std::isfinite(config_.friction_length_m) || !std::isfinite(config_.transition_re) ||
+		    (config_.friction_length_m > 0.0f && !(dx_m_ > 0.0f)))
+			throw std::invalid_argument("CurvedWall: invalid friction length, lattice spacing or transition Reynolds number");
 
 		// Keep copies of body kinematics and resolved per-body flags.
 		body_kinematics_.reserve(bodies_.size());
@@ -350,6 +566,7 @@ public:
 		total_bc_cells_ = 0u;
 		global_bc_cells_ = 0u;
 		total_links_ = 0u;
+		std::uint64_t thin_links = 0u;
 		total_probes_ = 0u;
 		total_remote_probes_ = 0u;
 		has_remote_probes_ = false;
@@ -373,6 +590,7 @@ public:
 			std::array<uchar, 26> dirs{};
 			std::array<uchar, 26> qs{};
 			uint nlinks = 0u;
+			uint thin_links = 0u;
 		};
 		struct SubTemp {
 			std::vector<uchar> is_bc_cell;
@@ -486,19 +704,18 @@ public:
 				if (tri_ids.empty()) return;
 
 				float best_d2 = 2.25f * 2.25f;
-				float3 best_xw = P;
+				float3 best_offset(0.0f);
 				float3 best_tri_n(0.0f, 0.0f, 1.0f);
 				ushort best_body = 0u;
 				bool found = false;
 
 				for (const uint tid : tri_ids) {
 					const TriEntry& te = tri_grid_.tris[tid];
-					const float3 cp = closest_point_on_triangle(P, te.a, te.b, te.c);
-					const float3 diff = P - cp;
+					const float3 diff = closest_offset(P, te.a, te.b, te.c);
 					const float d2 = dot(diff, diff);
 					if (d2 < best_d2) {
 						best_d2 = d2;
-						best_xw = cp;
+						best_offset = diff;
 						best_tri_n = te.normal;
 						best_body = te.body_index;
 						found = true;
@@ -509,7 +726,7 @@ public:
 				const float h_n = std::sqrt(best_d2);
 				float3 n_hat = best_tri_n;
 				if (h_n > 1.0e-4f) {
-					n_hat = (P - best_xw) / h_n;
+					n_hat = best_offset / h_n;
 				} else {
 					float3 fluid_dir(0.0f, 0.0f, 0.0f);
 					for (uint dir = 1u; dir < 7u; ++dir) {
@@ -527,6 +744,7 @@ public:
 				const ulong local_cell = static_cast<ulong>(xyz.x) + (static_cast<ulong>(xyz.y) + static_cast<ulong>(xyz.z) * ey) * ex;
 				r.xyz = xyz;
 				r.desc.cell = local_cell;
+				const auto best_xw = P - best_offset;
 				r.desc.wx = best_xw.x;
 				r.desc.wy = best_xw.y;
 				r.desc.wz = best_xw.z;
@@ -537,7 +755,10 @@ public:
 				r.desc.body_index = best_body;
 				const bool use_wm = body_use_wm_[best_body];
 				r.desc.flags = use_wm ? 1u : 0u;
+				if (use_wm || body_has_motion_[best_body]) r.desc.flags |= 4u;
 
+				const bool stationary_wm = use_wm && !body_has_motion_[best_body] && solver_.features().is_kbc_compressible();
+				float3 incident_sum(0.0f);
 				uint lcnt = 0u;
 				for (uint dir = 1u; dir < q_mom; ++dir) {
 					uint nx_o, ny_o, nz_o;
@@ -548,12 +769,21 @@ public:
 
 					const float3 ray_dir(static_cast<float>(kCx[dir]), static_cast<float>(kCy[dir]), static_cast<float>(kCz[dir]));
 					float best_t = 2.0f;
+					float entry = 2.0f, exit = -1.0f;
+					float3 entry_normal(0.0f);
 					for (const uint tid : tri_ids) {
 						const TriEntry& te = tri_grid_.tris[tid];
-						if (!solid_nb && std::fabs(dot(ray_dir, te.normal)) <= 0.05f) continue;
+						const float incidence = dot(ray_dir, te.normal);
+						if (!solid_nb && std::fabs(incidence) <= (stationary_wm ? 1.e-6f : 0.05f)) continue;
 						float t_hit = 0.0f;
 						if (intersect_segment_triangle(P, ray_dir, te.a, te.b, te.c, t_hit)) {
 							if (t_hit < best_t) best_t = t_hit;
+							if (solid_nb || !stationary_wm || te.body_index != best_body) continue;
+							if (incidence < 0.f && t_hit < entry) {
+								entry = t_hit;
+								entry_normal = te.normal;
+							}
+							if (incidence > 0.f) exit = std::max(exit, t_hit);
 						}
 					}
 					float q_val = 0.5f;
@@ -570,6 +800,14 @@ public:
 						// Double-sided thin-wall fluid-to-fluid link blocking (sub-cell trailing edge / thin shell).
 						if (!(best_t > 1.0e-4f && best_t < 1.0f - 1.0e-4f)) continue;
 						q_val = std::clamp(best_t, 0.02f, 0.98f);
+						++r.thin_links;
+						// A ray touching a vertex can hit both faces at the same
+						// point. Do not let facet order choose the wall tangent.
+						if (entry == best_t && exit > entry + 1.e-5f) {
+							// D3Q27 weights up to a common factor, projected on the face.
+							const float weight = dir < 7u ? 4.f : (dir < 19u ? 1.f : 0.25f);
+							incident_sum = incident_sum - weight * dot(entry_normal, ray_dir) * entry_normal;
+						}
 					}
 					const int q_int = std::clamp(static_cast<int>(std::lround(q_val * 255.0f)), 1, 255);
 					r.dirs[lcnt] = static_cast<uchar>(dir);
@@ -577,6 +815,27 @@ public:
 					++lcnt;
 				}
 				if (lcnt == 0u) return;
+				// At a sharp unresolved edge the closest-point vector can point
+				// along the flow. Prefer the incident surface for the probe and
+				// tangential slip only when every link has two fluid endpoints.
+				if (r.thin_links == lcnt && dot(incident_sum, n_hat) > 0.f) {
+					const float norm = std::sqrt(dot(incident_sum, incident_sum));
+					if (norm > 1.e-6f) {
+						r.desc.nx = incident_sum.x / norm;
+						r.desc.ny = incident_sum.y / norm;
+						r.desc.nz = incident_sum.z / norm;
+					}
+				}
+				if (config_.confined_bounce_back && stationary_wm) {
+					// Both directions of a lattice line meet a wall within one step.
+					// Count actual cuts, including fluid-to-fluid thin-wall links.
+					uint axes = 0u;
+					for (uint k = 0u; k < lcnt; ++k) {
+						const uint axis = 1u << ((r.dirs[k] - 1u) / 2u);
+						if (axes & axis) r.desc.flags |= 2u;
+						axes |= axis;
+					}
+				}
 				r.nlinks = lcnt;
 				r.desc.link_count = static_cast<ushort>(lcnt);
 				r.keep = true;
@@ -732,7 +991,7 @@ public:
 			parallel_for(static_cast<ulong>(tmp.results.size()), [&](const ulong ci) {
 				CandResult& r = tmp.results[static_cast<std::size_t>(ci)];
 				if (!r.keep) return;
-				if ((r.desc.flags & 1u) == 0u) {
+				if ((r.desc.flags & 1u) == 0u || (r.desc.flags & 2u) != 0u) {
 					r.desc.probe_count = 0u;
 					r.desc.y_ex = r.desc.h_n;
 					return;
@@ -840,6 +1099,7 @@ public:
 				const CandResult& r = tmp.results[ci];
 				if (!r.keep) continue;
 				CurvedWallCellDeviceDesc desc = r.desc;
+				thin_links += r.thin_links;
 				desc.link_begin = static_cast<uint>(h_link_dir.size());
 				for (uint k = 0u; k < r.nlinks; ++k) {
 					h_link_dir.push_back(r.dirs[k]);
@@ -861,6 +1121,13 @@ public:
 				h_cells.push_back(desc);
 			}
 			part.has_wall_model_cells = sub_has_wm;
+		}
+
+		if (any_wm_ && (config_.pressure_integration == Curved_Wall_Pressure_Integration::StlExact ||
+		                config_.pressure_integration == Curved_Wall_Pressure_Integration::StlTangent)) {
+			build_surface_moments(grid, tri_grid_.tris, body_use_wm_, h_cells_all, parts_, distributed,
+			                      config_.pressure_integration == Curved_Wall_Pressure_Integration::StlTangent,
+			                      config_.periodic_axes);
 		}
 
 		// Pass 3: Exchange imported remote probe lists back to owner subdomains so every owner
@@ -956,7 +1223,13 @@ public:
 				part.link_q = gpu::Buffer<uchar>(dev, part.link_count, 1u, gpu::Init::none);
 				part.link_q.copy_from(h_q_all[d].data());
 				part.link_f_new = gpu::Buffer<float>(dev, part.link_count, 1u, gpu::Init::zero);
-				part.reaction = gpu::MirroredBuffer<float>(dev, 6ull, 1u, gpu::HostMemory::pinned, 0.0f);
+				if (sub.features().is_kbc_compressible()) {
+					part.link_g_new = gpu::Buffer<float>(dev, part.link_count, 1u, gpu::Init::zero);
+				}
+				part.reaction = gpu::MirroredBuffer<double>(dev, reaction_size, 1u, gpu::HostMemory::pinned, 0.0);
+				if (!part.surface_moments.empty()) {
+					part.surface_pressure = gpu::MirroredBuffer<float>(dev, part.bc_count, 1u, gpu::HostMemory::pinned);
+				}
 
 				part.clear_wall_adj = gpu::Launch(dev, "coollbm_curved_wall_clear_wall_adj", part.bc_count);
 				part.clear_wall_adj.push(sub.fields().flags, part.bc_cells, part.bc_count);
@@ -966,12 +1239,19 @@ public:
 				                        sub.fields().flags, part.body_states, part.bc_cells, part.bc_count,
 				                        part.link_dir, part.link_q, part.link_f_new, part.reaction, part.remote_recv);
 				part.compute_t_slot = part.compute_links.slot_count();
-				part.compute_links.push((ulong)0ull, nu_lbm_, kappa_, reichardt_cr_);
+				part.compute_links.push((ulong)0ull, nu_lbm_, kappa_, reichardt_cr_, part.surface_pressure);
+				if (sub.features().is_kbc_compressible()) {
+					part.wall_balance = gpu::MirroredBuffer<double>(dev, body_kinematics_.size(), 4u, gpu::HostMemory::pinned);
+					part.compute_links.push(sub.fields().thermal_ddf, part.link_g_new, part.wall_balance);
+				}
 
 				part.apply_links = gpu::Launch(dev, "coollbm_curved_wall_apply", part.bc_count);
 				part.apply_links.push(sub.fields().ddf, sub.fields().flags, part.bc_cells, part.bc_count, part.link_dir, part.link_f_new);
 				part.apply_t_slot = part.apply_links.slot_count();
 				part.apply_links.push((ulong)0ull);
+				if (sub.features().is_kbc_compressible()) {
+					part.apply_links.push(sub.fields().thermal_ddf, part.link_g_new, part.wall_balance);
+				}
 
 				part.clear_wall_adj.submit();
 			}
@@ -983,24 +1263,27 @@ public:
 		}
 
 		upload_body_states(0ull);
-		for (auto& part : parts_) {
-			if (part.sub && (part.bc_count > 0ull || part.probe_count > 0ull)) part.sub->synchronize();
-		}
 
 		std::uint64_t g_bc = total_bc_cells_, g_links = total_links_, g_probes = total_probes_, g_rem = total_remote_probes_;
 		if (distributed) {
 			coollbm::mpi_allreduce_sum_uint64(&g_bc, 1u);
 			coollbm::mpi_allreduce_sum_uint64(&g_links, 1u);
+			coollbm::mpi_allreduce_sum_uint64(&thin_links, 1u);
 			coollbm::mpi_allreduce_sum_uint64(&g_probes, 1u);
 			coollbm::mpi_allreduce_sum_uint64(&g_rem, 1u);
 		}
 		global_bc_cells_ = g_bc;
+		// Every rank, even one without local wall cells, joins the same reduction.
+		const bool moving = std::find(body_has_motion_.begin(), body_has_motion_.end(), true) != body_has_motion_.end();
+		const bool reduce = solver_.features().is_kbc_compressible() && (any_wm_ || moving) && grid.any_split();
+		body_totals_.resize(reduce ? 4u * body_kinematics_.size() : 0u);
 		has_remote_probes_ = (g_rem > 0u);
 		if (coollbm::mpi_is_root()) {
 			log_info("CurvedWallRuntime initialized: mode=" +
 			         string(any_wm_ ? "Reichardt wall-model" : "Bouzidi 2nd-order no-slip") +
 			         ", boundary_cells=" + to_string((ulong)g_bc) +
 			         ", solid_links=" + to_string((ulong)g_links) +
+			         ", thin_links=" + to_string((ulong)thin_links) +
 			         ", probe_cells=" + to_string((ulong)g_probes) +
 			         (g_rem > 0u ? (", remote_probes=" + to_string((ulong)g_rem)) : string("")) + ".");
 		}
@@ -1026,6 +1309,8 @@ public:
 			st.lin_vy = kin.linear_velocity_lu.y;
 			st.lin_vz = kin.linear_velocity_lu.z;
 			st.z0_lu = body_z0_lu_[i];
+			st.friction_length_lu = config_.friction_length_m > 0.0f ? config_.friction_length_m / dx_m_ : 0.0f;
+			st.transition_re = config_.transition_re;
 			st.use_wall_model = body_use_wm_[i] ? 1u : 0u;
 			st.flags = body_has_motion_[i] ? 1u : 0u;
 		}
@@ -1034,7 +1319,33 @@ public:
 			std::copy(states.begin(), states.end(), part.body_states.data());
 			part.body_states.upload_async();
 		}
+		// Each device reuses a single pinned host buffer. During a ramp the CPU
+		// can queue the next step before the previous upload has read its speed.
+		// Submit all copies first. Constant-speed steps skip this routine.
+		for (auto& part : parts_) {
+			if (part.sub && (part.bc_count > 0ull || part.probe_count > 0ull)) part.sub->synchronize();
+		}
 		last_uploaded_step_ = step;
+	}
+
+	// Combine only the four scalar moments per body. Halo cells do not own
+	// links. A single domain keeps the reduction and return path on the GPU.
+	void reduce_body_balances() {
+		if (body_totals_.empty()) return;
+		std::fill(body_totals_.begin(), body_totals_.end(), 0.0);
+		for (auto& part : parts_) {
+			if (!part.wall_balance.has_host()) continue;
+			part.wall_balance.synchronize();
+			for (std::size_t i = 0; i < body_totals_.size(); ++i)
+				body_totals_[i] += part.wall_balance[i];
+		}
+		if (solver_.distributed())
+			coollbm::mpi_allreduce_sum_double(body_totals_.data(), static_cast<uint>(body_totals_.size()));
+		for (auto& part : parts_) {
+			if (!part.wall_balance.has_host()) continue;
+			std::copy(body_totals_.begin(), body_totals_.end(), part.wall_balance.data());
+			part.wall_balance.upload_async();
+		}
 	}
 
 	void prepare_step() {
@@ -1060,6 +1371,7 @@ public:
 					part.clear_wall_adj.submit();
 				}
 				part.reaction.zero_device_async();
+				if (part.wall_balance.has_host()) part.wall_balance.zero_device_async();
 			}
 			if (part.probe_count > 0ull) {
 				part.update_probes.bind(part.probe_t_slot, t_now).submit();
@@ -1128,6 +1440,11 @@ public:
 		for (auto& part : parts_) {
 			if (!part.sub || part.bc_count == 0ull) continue;
 			part.compute_links.bind(part.compute_t_slot, t_now).submit();
+			if (!body_totals_.empty()) part.wall_balance.download_async();
+		}
+		reduce_body_balances();
+		for (auto& part : parts_) {
+			if (!part.sub || part.bc_count == 0ull) continue;
 			part.apply_links.bind(part.apply_t_slot, t_now).submit();
 		}
 		if (has_remote_probes_ && !solver_.distributed()) {
@@ -1157,24 +1474,57 @@ public:
 	CurvedWallReaction reaction() const {
 		CurvedWallReaction out;
 		if (!has_reaction_) return out;
-		double sum[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+		double sum[reaction_size] = {};
 		for (const auto& part : parts_) {
 			if (!part.sub || part.bc_count == 0ull) continue;
 			// Const-cast only to download pinned read-back buffer cleanly.
-			auto& rx = const_cast<gpu::MirroredBuffer<float>&>(part.reaction);
+			auto& rx = const_cast<gpu::MirroredBuffer<double>&>(part.reaction);
 			rx.download_async();
+			if (!part.surface_moments.empty()) part.surface_pressure.download_async();
 		}
 		for (const auto& part : parts_) {
 			if (!part.sub || part.bc_count == 0ull) continue;
 			part.sub->synchronize();
-			for (int k = 0; k < 6; ++k) sum[k] += static_cast<double>(part.reaction[k]);
+			for (int k = 0; k < reaction_size; ++k) sum[k] += part.reaction[k];
+			for (std::size_t i = 0; i < part.surface_moments.size(); ++i) {
+				const double pressure = part.surface_pressure[i];
+				for (int k = 0; k < 6; ++k) {
+					const double load = pressure * part.surface_moments[i][k];
+					sum[k+6] += load;
+				}
+			}
 		}
 		if (solver_.distributed()) {
-			coollbm::mpi_allreduce_sum_double(sum, 6u);
+			coollbm::mpi_allreduce_sum_double(sum, reaction_size);
 		}
+		out.force_friction_raw_lu = {sum[12], sum[13], sum[14]};
+		out.torque_friction_raw_lu = {sum[15], sum[16], sum[17]};
+		// Keep the kinetic reaction independent of the wall-stress model.
+		// Transition corrections only affect the modelled shear and its estimate.
+		const bool momentum = config_.pressure_integration == Curved_Wall_Pressure_Integration::MomentumBalance;
+		double gap[6];
+		for (int k = 0; k < 6; ++k) {
+			sum[k+12] -= sum[k+28];
+			const double estimate = sum[k+6] + sum[k+12] + sum[k+18];
+			gap[k] = sum[k] - estimate;
+			if (!momentum) sum[k] = estimate;
+		}
+		out.force_gap_lu = {gap[0], gap[1], gap[2]};
+		out.torque_gap_lu = {gap[3], gap[4], gap[5]};
 		out.valid = true;
-		out.force_lu = float3(static_cast<float>(sum[0]), static_cast<float>(sum[1]), static_cast<float>(sum[2]));
-		out.torque_lu = float3(static_cast<float>(sum[3]), static_cast<float>(sum[4]), static_cast<float>(sum[5]));
+		out.force_lu = {sum[0], sum[1], sum[2]};
+		out.torque_lu = {sum[3], sum[4], sum[5]};
+		out.has_breakdown = true;
+		out.force_pressure_lu = {sum[6], sum[7], sum[8]};
+		out.torque_pressure_lu = {sum[9], sum[10], sum[11]};
+		out.force_friction_lu = {sum[12], sum[13], sum[14]};
+		out.torque_friction_lu = {sum[15], sum[16], sum[17]};
+		out.force_mem_lu = {sum[18], sum[19], sum[20]};
+		out.torque_mem_lu = {sum[21], sum[22], sum[23]};
+		out.wm_alpha_sum = sum[24];
+		out.wm_cell_count = sum[25];
+		out.wm_yplus_sum = sum[26];
+		out.wm_area_lu = sum[27];
 		return out;
 	}
 
@@ -1199,6 +1549,7 @@ private:
 	std::vector<float> body_z0_lu_;
 	TriangleSpatialGrid tri_grid_;
 	std::vector<SubdomainCurvedWall> parts_;
+	std::vector<double> body_totals_;
 
 	float nu_lbm_ = 1.0f / 6.0f;
 	float dx_m_ = 1.0f;

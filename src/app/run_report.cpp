@@ -52,6 +52,7 @@ const char* collision_name(const Collision_Operator collision) {
 	switch(collision) {
 	case Collision_Operator::TRT: return "TRT";
 	case Collision_Operator::MRT: return "MRT";
+	case Collision_Operator::KBC: return "KBC";
 	default: return "SRT";
 	}
 }
@@ -174,7 +175,10 @@ void print_run_report(const Solver& solver, const std::uint64_t last_step) {
 	row("Steps", last_step==open_ended ? string("open-ended") : to_string((ulong)last_step));
 
 	const coollbm::solver::Transport& transport = physics.transport;
-	row("Viscosity", "nu = "+to_string(transport.nu, 8u)+", tau = "+to_string(transport.tau(), 8u));
+	const float tau_report = f.is_kbc_compressible()
+		? (transport.nu / f.kbc.reference_temperature + 0.5f)
+		: transport.tau();
+	row("Viscosity", "nu = "+to_string(transport.nu, 8u)+", tau = "+to_string(tau_report, 8u));
 	TRT_Relaxation_Diagnostic trt{};
 	if(f.collision==Collision_Operator::TRT) {
 		trt = get_trt_relaxation_diagnostic(transport.tau());
@@ -189,17 +193,39 @@ void print_run_report(const Solver& solver, const std::uint64_t last_step) {
 			", s_q = "+to_string(f.mrt_rates.s_q, 4u)+
 			", s_pi = "+to_string(f.mrt_rates.s_pi, 4u)+
 			", s_m = "+to_string(f.mrt_rates.s_m, 4u));
+	} else if(f.collision==Collision_Operator::KBC) {
+		row("KBC model", string(f.kbc.compressible ? "Compressible KBC-" : "KBC-")+get_kbc_variant_name(f.kbc.resolved_variant())+
+			", eq = "+get_kbc_equilibrium_name(f.kbc.equilibrium)+
+			", fallback = "+get_kbc_fallback_name(f.kbc.fallback)+
+			", omega_h in ["+to_string(f.kbc.omega_h_min, 3u)+", "+to_string(f.kbc.omega_h_max, 3u)+"]"+
+			", newton = "+to_string(f.kbc.newton_iters)+
+			(f.kbc.positivity_guard ? ", pos_guard = on" : ""));
+		if(f.kbc.compressible) {
+			const float cs0 = std::sqrt(f.kbc.adiabatic_gamma * f.kbc.reference_temperature);
+			row("KBC thermo", "gamma = "+to_string(f.kbc.adiabatic_gamma, 4u)+
+				", Pr = "+to_string(f.kbc.prandtl, 4u)+
+				", T0 = "+to_string(f.kbc.reference_temperature, 4u)+
+				", cs0 = "+to_string(cs0, 5u)+
+				", cubic_corr = "+(f.kbc.cubic_correction ? string("on") : string("off"))+
+				", g_ghost = "+get_kbc_energy_ghost_name(f.kbc.energy_ghost)+
+				(f.kbc.energy_ghost == KBC_Energy_Ghost_Mode::Hybrid ? ("("+to_string(f.kbc.energy_ghost_blend, 2u)+")") : string(""))+
+				(f.kbc.viscosity_temp_exponent > 0.0f ? (", mu_exp = "+to_string(f.kbc.viscosity_temp_exponent, 3u)) : string(""))+
+				(f.kbc.entropic_thermal_coeff > 0.0f ? (", alpha_H = "+to_string(f.kbc.entropic_thermal_coeff, 3u)) : string("")));
+		}
 	}
 	// Lattice speed of sound times the box diagonal over nu.
 	const double diagonal = std::sqrt((double)grid.size(0u)*grid.size(0u)+(double)grid.size(1u)*grid.size(1u)+
 		(double)grid.size(2u)*grid.size(2u));
-	const float reynolds = (float)(0.57735027*diagonal/(double)transport.nu);
+	const double cs_bound = f.is_kbc_compressible()
+		? std::sqrt((double)f.kbc.adiabatic_gamma * (double)f.kbc.reference_temperature)
+		: 0.57735027;
+	const float reynolds = (float)(cs_bound*diagonal/(double)transport.nu);
 	row("Reynolds bound", "Re < "+(reynolds>=100.0f ? to_string(to_uint(reynolds)) : to_string(reynolds, 6u)));
 	const coollbm::solver::BodyForces& forces = physics.forces;
 	row("Coriolis omega", triple(forces.omega_x, forces.omega_y, forces.omega_z));
 #ifdef TEMPERATURE
 	Relaxation_Branch_Diagnostic thermal{};
-	if(f.temperature_enabled) {
+	if(f.temperature_enabled && !f.is_kbc_compressible()) {
 		const float thermal_tau = 0.5f+transport.alpha/f.temperature_cs2;
 		thermal = get_relaxation_branch_diagnostic(thermal_tau);
 		row("Thermal", "D3Q"+to_string(f.temperature_set)+", alpha = "+to_string(transport.alpha, 8u)+
@@ -208,6 +234,11 @@ void print_run_report(const Solver& solver, const std::uint64_t last_step) {
 			", abs(1-omega) = "+to_string(thermal.eigenvalue_magnitude, 8u));
 		row("Buoyancy g", triple(forces.gx, forces.gy, forces.gz));
 		row("Thermal outlet", thermal_outlet_name(physics.temperature_outlet_face));
+	} else if(f.is_kbc_compressible()) {
+		const float thermal_tau = 0.5f + transport.nu / (f.kbc.prandtl * f.kbc.reference_temperature);
+		thermal = get_relaxation_branch_diagnostic(thermal_tau);
+		row("Energy DDF", "D3Q27 total-energy g_i, tau_g = "+to_string(thermal_tau, 8u)+
+			", omega_g = "+to_string(thermal.omega, 8u));
 	}
 #endif
 	const string threshold = to_string(collision_eigenvalue_warning_threshold, 2u);

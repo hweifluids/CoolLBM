@@ -79,6 +79,7 @@ Collision_Operator collision_operator = Collision_Operator::SRT;
 #endif
 float trt_magic_setting = trt_magic_parameter;
 MRT_Relaxation_Rates mrt_relaxation_rates;
+KBC_Configuration kbc_configuration;
 #ifdef COOLLBM_DISABLE_FP16C
 DDF_Storage ddf_storage = DDF_Storage::FP32;
 #else
@@ -268,7 +269,8 @@ bool get_wall_model_level_has_ground() {
 
 bool set_temperature_lattice(const Temperature_Lattice lattice) {
 	if(lattice!=Temperature_Lattice::Q7 &&
-	   lattice!=Temperature_Lattice::Q19) return false;
+	   lattice!=Temperature_Lattice::Q19 &&
+	   lattice!=Temperature_Lattice::Q27) return false;
 	if(selections_locked() && lattice!=temperature_lattice) return false;
 	temperature_lattice = lattice;
 	return true;
@@ -295,16 +297,19 @@ uint get_temperature_set() {
 	return static_cast<uint>(temperature_lattice);
 }
 uint get_temperature_transfers() {
+	if(temperature_lattice==Temperature_Lattice::Q27) return 9u;
 	return temperature_lattice==Temperature_Lattice::Q19 ? 5u : 1u;
 }
 float get_temperature_lattice_cs2() {
-	return temperature_lattice==Temperature_Lattice::Q19
+	return (temperature_lattice==Temperature_Lattice::Q19 ||
+	        temperature_lattice==Temperature_Lattice::Q27)
 		? 1.0f/3.0f : 1.0f/4.0f;
 }
 float get_temperature_tau(const float alpha) {
 	return 0.5f+alpha/get_temperature_lattice_cs2();
 }
 const char* get_temperature_lattice_name() {
+	if(temperature_lattice==Temperature_Lattice::Q27) return "D3Q27";
 	return temperature_lattice==Temperature_Lattice::Q19
 		? "D3Q19" : "D3Q7";
 }
@@ -321,7 +326,8 @@ const char* get_momentum_lattice_name() {
 	return momentum_lattice==Momentum_Lattice::Q27 ? "D3Q27" : "D3Q19";
 }
 bool set_collision_operator(const Collision_Operator op) {
-	if(op!=Collision_Operator::SRT && op!=Collision_Operator::TRT && op!=Collision_Operator::MRT) return false;
+	if(op!=Collision_Operator::SRT && op!=Collision_Operator::TRT &&
+	   op!=Collision_Operator::MRT && op!=Collision_Operator::KBC) return false;
 	if(selections_locked() && op!=collision_operator) return false;
 	collision_operator = op;
 	return true;
@@ -333,6 +339,7 @@ const char* get_collision_operator_name() {
 	switch(collision_operator) {
 	case Collision_Operator::TRT: return "TRT";
 	case Collision_Operator::MRT: return "MRT";
+	case Collision_Operator::KBC: return "KBC";
 	default: return "SRT";
 	}
 }
@@ -364,6 +371,97 @@ bool set_mrt_relaxation_rates(const MRT_Relaxation_Rates& rates) {
 }
 MRT_Relaxation_Rates get_mrt_relaxation_rates() {
 	return mrt_relaxation_rates;
+}
+const char* get_kbc_variant_name(const KBC_Variant variant) {
+	switch(variant) {
+	case KBC_Variant::N1: return "N1";
+	case KBC_Variant::N2: return "N2";
+	case KBC_Variant::N3: return "N3";
+	case KBC_Variant::N4: return "N4";
+	case KBC_Variant::C1: return "C1";
+	case KBC_Variant::C2: return "C2";
+	case KBC_Variant::C3: return "C3";
+	case KBC_Variant::C4: return "C4";
+	case KBC_Variant::Auto: return "auto";
+	default: return "N4";
+	}
+}
+const char* get_kbc_equilibrium_name(const KBC_Equilibrium equilibrium) {
+	switch(equilibrium) {
+	case KBC_Equilibrium::Entropic: return "entropic";
+	case KBC_Equilibrium::Polynomial: return "polynomial";
+	default: return "product";
+	}
+}
+const char* get_kbc_fallback_name(const KBC_Fallback_Mode fallback) {
+	switch(fallback) {
+	case KBC_Fallback_Mode::BGK: return "bgk";
+	default: return "regularized";
+	}
+}
+const char* get_kbc_energy_ghost_name(const KBC_Energy_Ghost_Mode mode) {
+	switch(mode) {
+	case KBC_Energy_Ghost_Mode::BGK: return "bgk";
+	case KBC_Energy_Ghost_Mode::Entropic: return "entropic";
+	case KBC_Energy_Ghost_Mode::Regularized: return "regularized";
+	default: return "hybrid";
+	}
+}
+bool set_kbc_configuration(const KBC_Configuration& configuration) {
+	const uint v = static_cast<uint>(configuration.variant);
+	const uint e = static_cast<uint>(configuration.equilibrium);
+	const uint fb = static_cast<uint>(configuration.fallback);
+	const uint eg = static_cast<uint>(configuration.energy_ghost);
+	if(v > static_cast<uint>(KBC_Variant::Auto) ||
+	   e > static_cast<uint>(KBC_Equilibrium::Polynomial) ||
+	   fb > static_cast<uint>(KBC_Fallback_Mode::Regularized) ||
+	   eg > static_cast<uint>(KBC_Energy_Ghost_Mode::Hybrid)) return false;
+	if(!std::isfinite(configuration.omega_h_min) || !std::isfinite(configuration.omega_h_max) ||
+	   configuration.omega_h_min < 0.0f || configuration.omega_h_max > 2.0f ||
+	   configuration.omega_h_min > configuration.omega_h_max) return false;
+	if(!std::isfinite(configuration.denom_eps) || configuration.denom_eps <= 0.0f) return false;
+	if(configuration.newton_iters > 16u) return false;
+	if(!std::isfinite(configuration.adiabatic_gamma) ||
+	   configuration.adiabatic_gamma <= 1.001f || configuration.adiabatic_gamma > 2.5f) return false;
+	if(!std::isfinite(configuration.prandtl) ||
+	   configuration.prandtl < 0.05f || configuration.prandtl > 10.0f) return false;
+	if(!std::isfinite(configuration.reference_temperature) ||
+	   configuration.reference_temperature < 0.08f || configuration.reference_temperature > 0.45f) return false;
+	if(!std::isfinite(configuration.energy_ghost_blend) ||
+	   configuration.energy_ghost_blend < 0.0f || configuration.energy_ghost_blend > 1.0f) return false;
+	if(!std::isfinite(configuration.viscosity_temp_exponent) ||
+	   configuration.viscosity_temp_exponent < 0.0f || configuration.viscosity_temp_exponent > 1.5f) return false;
+	if(!std::isfinite(configuration.entropic_thermal_coeff) ||
+	   configuration.entropic_thermal_coeff < 0.0f || configuration.entropic_thermal_coeff > 5.0f) return false;
+	if(!std::isfinite(configuration.specific_gas_constant) ||
+	   configuration.specific_gas_constant <= 0.0f) return false;
+	const bool changes =
+		configuration.variant != kbc_configuration.variant ||
+		configuration.equilibrium != kbc_configuration.equilibrium ||
+		configuration.fallback != kbc_configuration.fallback ||
+		configuration.omega_h_min != kbc_configuration.omega_h_min ||
+		configuration.omega_h_max != kbc_configuration.omega_h_max ||
+		configuration.denom_eps != kbc_configuration.denom_eps ||
+		configuration.newton_iters != kbc_configuration.newton_iters ||
+		configuration.positivity_guard != kbc_configuration.positivity_guard ||
+		configuration.compressible != kbc_configuration.compressible ||
+		configuration.adiabatic_gamma != kbc_configuration.adiabatic_gamma ||
+		configuration.prandtl != kbc_configuration.prandtl ||
+		configuration.reference_temperature != kbc_configuration.reference_temperature ||
+		configuration.cubic_correction != kbc_configuration.cubic_correction ||
+		configuration.energy_ghost != kbc_configuration.energy_ghost ||
+		configuration.energy_ghost_blend != kbc_configuration.energy_ghost_blend ||
+		configuration.viscosity_temp_exponent != kbc_configuration.viscosity_temp_exponent ||
+		configuration.entropic_thermal_coeff != kbc_configuration.entropic_thermal_coeff ||
+		configuration.match_physical_mach != kbc_configuration.match_physical_mach ||
+		configuration.specific_gas_constant != kbc_configuration.specific_gas_constant;
+	if(!changes) return true;
+	if(selections_locked()) return false;
+	kbc_configuration = configuration;
+	return true;
+}
+KBC_Configuration get_kbc_configuration() {
+	return kbc_configuration;
 }
 bool set_ddf_storage(const DDF_Storage storage) {
 	if(storage!=DDF_Storage::FP16C && storage!=DDF_Storage::FP16S && storage!=DDF_Storage::FP32) return false;
@@ -489,6 +587,7 @@ FeatureSet FeatureSet::current() {
 	f.collision = collision_operator;
 	f.trt_magic = trt_magic_setting;
 	f.mrt_rates = mrt_relaxation_rates;
+	f.kbc = kbc_configuration;
 	f.storage = ddf_storage;
 	f.ddf_bytes = get_ddf_bytes();
 	f.temperature_enabled = get_thermal_lattice_enabled();
@@ -496,6 +595,14 @@ FeatureSet FeatureSet::current() {
 	f.temperature_set = get_temperature_set();
 	f.temperature_face_ddfs = get_temperature_transfers();
 	f.temperature_cs2 = get_temperature_lattice_cs2();
+	if(f.is_kbc_compressible()) {
+		// Fully compressible DDF-KBC requires D3Q27 momentum and D3Q27 total-energy g_i.
+		f.temperature_enabled = true;
+		f.temperature = Temperature_Lattice::Q27;
+		f.temperature_set = 27u;
+		f.temperature_face_ddfs = 9u;
+		f.temperature_cs2 = f.kbc.reference_temperature;
+	}
 	f.subgrid = subgrid_configuration;
 	f.surface_ibm = surface_ibm::get_config();
 	// The wall model scales with the nesting level the solver is built for.

@@ -571,7 +571,9 @@ private:
             mode.kx = kx;
             mode.ky = ky;
             mode.kz = kz;
-            mode.omega = u_ref * (kx * conv_dir.x + ky * conv_dir.y + kz * conv_dir.z);
+            // Kernel evaluates A*cos(k.x + omega*t + phi); negative sign convects
+            // the frozen turbulence pattern downstream as f0(x - u_ref*conv_dir*t).
+            mode.omega = -u_ref * (kx * conv_dir.x + ky * conv_dir.y + kz * conv_dir.z);
             mode.phix = 2.0f * pif * uni01(rng);
             mode.phiy = 2.0f * pif * uni01(rng);
             mode.phiz = 2.0f * pif * uni01(rng);

@@ -6,6 +6,7 @@
 #include "coollbm_mpi.hpp"
 #include "core/core.hpp"
 
+#include <charconv>
 #include <condition_variable>
 #include <csignal>
 #include <cstdlib>
@@ -49,7 +50,7 @@ std::string solver_info_text() {
     info += "vtkhdf=0\n";
 #endif
     info += "deck_format=toml(.coollbm)\n";
-    info += "mesh_features=d3q19,d3q27,thermal_d3q7,thermal_d3q19,fp16c,fp16s,fp32,sgs_les,wale_sgs,vreman_sgs,wall_model,curved_wall,surface_ibm,vertical_nesting,box_nesting,gpu_particles,ipc_control,checkpoint_resume,pull_insitu,manifest_v2,rotating_machinery\n";
+    info += "mesh_features=d3q19,d3q27,kbc,kbc_compressible,thermal_d3q7,thermal_d3q19,thermal_d3q27,fp16c,fp16s,fp32,sgs_les,wale_sgs,vreman_sgs,wall_model,curved_wall,surface_ibm,vertical_nesting,box_nesting,gpu_particles,ipc_control,checkpoint_resume,pull_insitu,manifest_v2,rotating_machinery\n";
     return info;
 }
 
@@ -72,6 +73,7 @@ std::string usage_text() {
         "  --control-dir <dir>         cooperative IPC control directory (pause/resume/snapshot/pull_field/checkpoint/stop_save)\n"
         "  --telemetry                 emit live [[COOLLBM_TELEMETRY]] JSON monitor records\n"
         "  --telemetry-interval <ms>   telemetry emit interval in milliseconds (default: 500)\n"
+        "  --telemetry-steps <n>       sample loads every n solver steps and at the final step\n"
         "  --live-field-interval <ms>  async in-situ live field preview interval in ms (0 = off / pull-only)\n"
         "  --live-field-stride <n>     live preview downsampling stride (0 = auto)\n"
         "  --resume <checkpoint>       resume simulation bit-for-bit from a saved .clbmchk checkpoint\n"
@@ -100,6 +102,8 @@ CliOptions parse_cli(int argc, char* argv[]) {
     const std::string dump_prefix = "--dump-config=";
     const std::string ctrl_prefix = "--control-dir=";
     const std::string tel_prefix = "--telemetry-interval=";
+    const std::string tel_steps_prefix = "--telemetry-steps=";
+    bool telemetry_ms_given = false;
     const std::string live_prefix = "--live-field-interval=";
     const std::string live_stride_prefix = "--live-field-stride=";
     const std::string resume_prefix = "--resume=";
@@ -149,7 +153,21 @@ CliOptions parse_cli(int argc, char* argv[]) {
                 return opt;
             }
             opt.control.control_dir = argv[++i];
+        } else if (arg == "--telemetry-steps" || arg.compare(0u, tel_steps_prefix.size(), tel_steps_prefix) == 0) {
+            if (arg == "--telemetry-steps" && i + 1 >= argc) {
+                opt.error = "--telemetry-steps requires a positive integer";
+                return opt;
+            }
+            const std::string value = arg == "--telemetry-steps" ? argv[++i] : arg.substr(tel_steps_prefix.size());
+            const char* end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, opt.control.telemetry_steps);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || opt.control.telemetry_steps == 0u) {
+                opt.error = "--telemetry-steps requires a positive integer";
+                return opt;
+            }
+            opt.control.emit_telemetry = true;
         } else if (arg.compare(0u, tel_prefix.size(), tel_prefix) == 0) {
+            telemetry_ms_given = true;
             try {
                 opt.control.telemetry_interval_ms = std::stoull(arg.substr(tel_prefix.size()));
                 opt.control.emit_telemetry = true;
@@ -158,6 +176,7 @@ CliOptions parse_cli(int argc, char* argv[]) {
                 return opt;
             }
         } else if (arg == "--telemetry-interval") {
+            telemetry_ms_given = true;
             if (i + 1 >= argc) {
                 opt.error = "--telemetry-interval requires milliseconds";
                 return opt;
@@ -250,6 +269,9 @@ CliOptions parse_cli(int argc, char* argv[]) {
             opt.error = "unexpected positional argument '" + arg + "'";
             return opt;
         }
+    }
+    if (telemetry_ms_given && opt.control.telemetry_steps != 0u) {
+        opt.error = "--telemetry-interval and --telemetry-steps are mutually exclusive";
     }
     return opt;
 }

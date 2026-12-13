@@ -853,24 +853,31 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
     if (nodeKey == QStringLiteral("continua.models") || nodeKey == QStringLiteral("continua.physics_root")) {
         resetGrid(QStringLiteral("Physics 1 - Models"));
         addSection(QStringLiteral("Model Selection"));
+        const QString collDisplay =
+            model_.deck.collision == Collision_Operator::TRT ? QStringLiteral("TRT")
+            : (model_.deck.collision == Collision_Operator::MRT ? QStringLiteral("MRT")
+               : (model_.deck.collision == Collision_Operator::KBC
+                      ? QStringLiteral("%1KBC-%2")
+                            .arg(model_.deck.kbc.compressible ? QStringLiteral("Compressible ") : QString(),
+                                 QString::fromLatin1(get_kbc_variant_name(model_.deck.kbc.resolved_variant())))
+                      : QStringLiteral("SRT")));
         const QString modelSummary = QStringLiteral("%1, %2, %3")
             .arg(model_.deck.velocity_set == Momentum_Lattice::Q27 ? QStringLiteral("D3Q27") : QStringLiteral("D3Q19"),
-                 model_.deck.collision == Collision_Operator::TRT ? QStringLiteral("TRT")
-                     : (model_.deck.collision == Collision_Operator::MRT ? QStringLiteral("MRT") : QStringLiteral("SRT")),
-                 model_.deck.sgs.enabled ? QStringLiteral("LES") : QStringLiteral("Laminar"));
+                 collDisplay,
+                 model_.deck.sgs.enabled ? QStringLiteral("LES")
+                     : (model_.deck.collision == Collision_Operator::KBC ? QStringLiteral("Entropic ILES") : QStringLiteral("Laminar")));
         addPicker(QStringLiteral("Physics Models"), modelSummary, QStringLiteral("Select Physics Models..."),
                   [this]() { emit selectModelsRequested(); });
         addSection(QStringLiteral("Active Models"));
         addReadOnly(QStringLiteral("Space"), QStringLiteral("Three Dimensional"));
         addReadOnly(QStringLiteral("Time"), QStringLiteral("Explicit Unsteady LBM"));
         addReadOnly(QStringLiteral("Momentum Lattice"), model_.deck.velocity_set == Momentum_Lattice::Q27 ? QStringLiteral("D3Q27") : QStringLiteral("D3Q19"));
-        addReadOnly(QStringLiteral("Collision Operator"),
-                    model_.deck.collision == Collision_Operator::TRT ? QStringLiteral("TRT")
-                    : (model_.deck.collision == Collision_Operator::MRT ? QStringLiteral("MRT") : QStringLiteral("SRT")));
+        addReadOnly(QStringLiteral("Collision Operator"), collDisplay);
         addReadOnly(QStringLiteral("DDF Storage"), model_.deck.ddf_storage == DDF_Storage::FP32 ? QStringLiteral("FP32") : (model_.deck.ddf_storage == DDF_Storage::FP16S ? QStringLiteral("FP16S") : QStringLiteral("FP16C")));
         addReadOnly(QStringLiteral("Unit System"), si ? QStringLiteral("SI (Metric)") : QStringLiteral("Lattice"));
         const auto sgsName = [&]() -> QString {
-            if (!model_.deck.sgs.enabled) return QStringLiteral("Laminar");
+            if (!model_.deck.sgs.enabled)
+                return model_.deck.collision == Collision_Operator::KBC ? QStringLiteral("Entropic ILES (KBC)") : QStringLiteral("Laminar");
             if (model_.deck.sgs.model == Subgrid_Model::WALE) return QStringLiteral("WALE LES");
             if (model_.deck.sgs.model == Subgrid_Model::Vreman) return QStringLiteral("Vreman LES");
             return QStringLiteral("Smagorinsky-Lilly LES");
@@ -885,7 +892,14 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addReadOnly(QStringLiteral("Wall Treatment"), model_.deck.wall_model.enabled ? QStringLiteral("Equilibrium Wall Model") : QStringLiteral("No-Slip"));
         addReadOnly(QStringLiteral("Curved Wall Boundary"), cwName);
         addReadOnly(QStringLiteral("Immersed Boundary"), model_.deck.surface_ibm.enabled ? QStringLiteral("SurfaceIBM") : QStringLiteral("Voxelized"));
-        addReadOnly(QStringLiteral("Thermal Energy"), model_.deck.thermal_enabled ? (model_.deck.thermal_lattice == Temperature_Lattice::Q19 ? QStringLiteral("D3Q19") : QStringLiteral("D3Q7")) : QStringLiteral("Disabled"));
+        addReadOnly(QStringLiteral("Thermal Energy"),
+                    model_.deck.thermal_enabled
+                        ? (model_.deck.thermal_lattice == Temperature_Lattice::Q27
+                               ? QStringLiteral("D3Q27 (Compressible Total Energy)")
+                               : (model_.deck.thermal_lattice == Temperature_Lattice::Q19
+                                      ? QStringLiteral("D3Q19")
+                                      : QStringLiteral("D3Q7")))
+                        : QStringLiteral("Disabled"));
         addReadOnly(QStringLiteral("Lagrangian Particles"), model_.deck.particles.enabled ? QStringLiteral("Enabled") : QStringLiteral("Disabled"));
         return;
     }
@@ -901,7 +915,8 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addDouble(QStringLiteral("Reference Velocity"), model_.deck.reference_velocity, 1e-6, 1e6, 5, 0.1, QStringLiteral("m/s"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.reference_velocity = v; commit(next, QStringLiteral("Edit Reference Velocity"), false);
         });
-        addDouble(QStringLiteral("LBM Reference Velocity"), model_.deck.lbm_reference_velocity, 1e-4, 0.30, 5, 0.01, QStringLiteral("lu/ts"), [this, commit](double v) {
+        const double maxULbm = model_.deck.is_kbc_compressible() ? 0.85 : 0.30;
+        addDouble(QStringLiteral("LBM Reference Velocity"), model_.deck.lbm_reference_velocity, 1e-4, maxULbm, 5, 0.01, QStringLiteral("lu/ts"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.lbm_reference_velocity = v; commit(next, QStringLiteral("Edit LBM Reference Velocity"), false);
         });
         addDouble(QStringLiteral("Reference Density"), model_.deck.density, 1e-5, 1e5, 5, 0.1, si ? QStringLiteral("kg/m^3") : QStringLiteral("lbm"), [this, commit](double v) {
@@ -925,12 +940,16 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                      next.deck.velocity_set = (idx == 1) ? Momentum_Lattice::Q27 : Momentum_Lattice::Q19;
                      commit(next, QStringLiteral("Change Velocity Set"), false);
                  });
-        addCombo(QStringLiteral("Collision Operator"), {QStringLiteral("SRT"), QStringLiteral("TRT"), QStringLiteral("MRT")},
-                 model_.deck.collision == Collision_Operator::TRT ? 1 : (model_.deck.collision == Collision_Operator::MRT ? 2 : 0),
+        addCombo(QStringLiteral("Collision Operator"),
+                 {QStringLiteral("SRT"), QStringLiteral("TRT"), QStringLiteral("MRT"), QStringLiteral("KBC")},
+                 model_.deck.collision == Collision_Operator::TRT ? 1
+                     : (model_.deck.collision == Collision_Operator::MRT ? 2
+                        : (model_.deck.collision == Collision_Operator::KBC ? 3 : 0)),
                  [this, commit](int idx) {
                      SimulationModel next = model_;
                      next.deck.collision = (idx == 1) ? Collision_Operator::TRT
-                                                      : (idx == 2 ? Collision_Operator::MRT : Collision_Operator::SRT);
+                                         : (idx == 2 ? Collision_Operator::MRT
+                                            : (idx == 3 ? Collision_Operator::KBC : Collision_Operator::SRT));
                      commit(next, QStringLiteral("Change Collision Operator"), true);
                  });
         if (model_.deck.collision == Collision_Operator::TRT) {
@@ -954,6 +973,145 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
             addDouble(QStringLiteral("High-Order Ghost (s_m)"), model_.deck.mrt_rates.s_m, 0.05, 1.99, 4, 0.05, QString(), [this, commit](double v) {
                 SimulationModel next = model_; next.deck.mrt_rates.s_m = static_cast<float>(v); commit(next, QStringLiteral("Edit MRT s_m"), false);
             });
+        } else if (model_.deck.collision == Collision_Operator::KBC) {
+            addSection(QStringLiteral("KBC Entropic Multi-Relaxation Parameters"));
+            addCombo(QStringLiteral("KBC Variant"),
+                     {QStringLiteral("N1 (Natural: Shear)"),
+                      QStringLiteral("N2 (Natural: Shear + Trace)"),
+                      QStringLiteral("N3 (Natural: Shear + 3rd-Order)"),
+                      QStringLiteral("N4 (Natural: Shear + Trace + 3rd-Order)"),
+                      QStringLiteral("C1 (Central: Shear)"),
+                      QStringLiteral("C2 (Central: Shear + Trace)"),
+                      QStringLiteral("C3 (Central: Shear + 3rd-Order)"),
+                      QStringLiteral("C4 (Central: Shear + Trace + 3rd-Order)"),
+                      QStringLiteral("Auto (N1 compressible, N4 weakly compressible)")},
+                     static_cast<int>(model_.deck.kbc.variant),
+                     [this, commit](int idx) {
+                         SimulationModel next = model_;
+                         next.deck.kbc.variant = static_cast<KBC_Variant>(std::clamp(idx, 0, static_cast<int>(KBC_Variant::Auto)));
+                         commit(next, QStringLiteral("Change KBC Variant"), false);
+                     });
+            addCombo(QStringLiteral("Equilibrium Form"),
+                     {QStringLiteral("Product (Exact Tensor-Product)"),
+                      QStringLiteral("Entropic (Maximum-Entropy)"),
+                      QStringLiteral("Polynomial (2nd-Order Hermite)")},
+                     static_cast<int>(model_.deck.kbc.equilibrium),
+                     [this, commit](int idx) {
+                         SimulationModel next = model_;
+                         next.deck.kbc.equilibrium = static_cast<KBC_Equilibrium>(std::clamp(idx, 0, 2));
+                         commit(next, QStringLiteral("Change KBC Equilibrium"), false);
+                     });
+            addCombo(QStringLiteral("Equilibrium Fallback"),
+                     {QStringLiteral("BGK (omega_h = omega)"), QStringLiteral("Regularized (omega_h = 1)")},
+                     model_.deck.kbc.fallback == KBC_Fallback_Mode::BGK ? 0 : 1,
+                     [this, commit](int idx) {
+                         SimulationModel next = model_;
+                         next.deck.kbc.fallback = (idx == 0) ? KBC_Fallback_Mode::BGK : KBC_Fallback_Mode::Regularized;
+                         commit(next, QStringLiteral("Change KBC Fallback"), false);
+                     });
+            addDouble(QStringLiteral("Higher-Order Rate Min (omega_h)"), model_.deck.kbc.omega_h_min, 0.0, 2.0, 4, 0.05, QString(), [this, commit](double v) {
+                SimulationModel next = model_;
+                next.deck.kbc.omega_h_min = static_cast<float>(v);
+                if (next.deck.kbc.omega_h_max < next.deck.kbc.omega_h_min)
+                    next.deck.kbc.omega_h_max = next.deck.kbc.omega_h_min;
+                commit(next, QStringLiteral("Edit KBC omega_h_min"), false);
+            });
+            addDouble(QStringLiteral("Higher-Order Rate Max (omega_h)"), model_.deck.kbc.omega_h_max, 0.0, 2.0, 4, 0.05, QString(), [this, commit](double v) {
+                SimulationModel next = model_;
+                next.deck.kbc.omega_h_max = static_cast<float>(v);
+                if (next.deck.kbc.omega_h_min > next.deck.kbc.omega_h_max)
+                    next.deck.kbc.omega_h_min = next.deck.kbc.omega_h_max;
+                commit(next, QStringLiteral("Edit KBC omega_h_max"), false);
+            });
+            addText(QStringLiteral("Inner-Product Epsilon"), QString::number(model_.deck.kbc.denom_eps, 'g', 4), [this, commit](const QString& text) {
+                bool ok = false;
+                const double v = text.trimmed().toDouble(&ok);
+                if (!ok || !std::isfinite(v) || v <= 0.0) return;
+                SimulationModel next = model_;
+                next.deck.kbc.denom_eps = static_cast<float>(v);
+                commit(next, QStringLiteral("Edit KBC Epsilon"), false);
+            });
+            addInt(QStringLiteral("Entropy Newton Iterations"), static_cast<int>(model_.deck.kbc.newton_iters), 0, 16, QStringLiteral("iters"), [this, commit](int v) {
+                SimulationModel next = model_;
+                next.deck.kbc.newton_iters = static_cast<uint>(std::clamp(v, 0, 16));
+                commit(next, QStringLiteral("Edit KBC Newton Iters"), false);
+            });
+            addBool(QStringLiteral("Positivity Safety Guard"), model_.deck.kbc.positivity_guard, [this, commit](bool on) {
+                SimulationModel next = model_;
+                next.deck.kbc.positivity_guard = on;
+                commit(next, QStringLiteral("Toggle KBC Positivity Guard"), false);
+            });
+            addSection(QStringLiteral("Compressible Ideal-Gas DDF-KBC (D3Q27)"));
+            addBool(QStringLiteral("Fully Compressible Mode"), model_.deck.kbc.compressible, [this, commit](bool on) {
+                SimulationModel next = model_;
+                next.deck.kbc.compressible = on;
+                if (on) {
+                    next.deck.velocity_set = Momentum_Lattice::Q27;
+                    next.deck.thermal_enabled = true;
+                    next.deck.thermal_lattice = Temperature_Lattice::Q27;
+                } else if (next.deck.thermal_lattice == Temperature_Lattice::Q27) {
+                    next.deck.thermal_lattice = Temperature_Lattice::Q7;
+                }
+                commit(next, QStringLiteral("Toggle Compressible KBC"), true);
+            });
+            if (model_.deck.kbc.compressible) {
+                addDouble(QStringLiteral("Adiabatic Index (gamma)"), model_.deck.kbc.adiabatic_gamma, 1.01, 2.50, 4, 0.05, QString(), [this, commit](double v) {
+                    SimulationModel next = model_;
+                    next.deck.kbc.adiabatic_gamma = static_cast<float>(v);
+                    commit(next, QStringLiteral("Edit KBC gamma"), false);
+                });
+                addDouble(QStringLiteral("Prandtl Number (Pr)"), model_.deck.kbc.prandtl, 0.05, 10.0, 4, 0.05, QString(), [this, commit](double v) {
+                    SimulationModel next = model_;
+                    next.deck.kbc.prandtl = static_cast<float>(v);
+                    commit(next, QStringLiteral("Edit KBC Prandtl"), false);
+                });
+                addDouble(QStringLiteral("Reference Temp (T0, lu)"), model_.deck.kbc.reference_temperature, 0.08, 0.45, 4, 0.02, QStringLiteral("lu"), [this, commit](double v) {
+                    SimulationModel next = model_;
+                    next.deck.kbc.reference_temperature = static_cast<float>(v);
+                    commit(next, QStringLiteral("Edit KBC Reference Temp T0"), false);
+                });
+                addBool(QStringLiteral("Cubic-Moment Stress Correction"), model_.deck.kbc.cubic_correction, [this, commit](bool on) {
+                    SimulationModel next = model_;
+                    next.deck.kbc.cubic_correction = on;
+                    commit(next, QStringLiteral("Toggle KBC Cubic Correction"), false);
+                });
+                addCombo(QStringLiteral("Energy Ghost Relaxation"),
+                         {QStringLiteral("BGK (omega_1)"), QStringLiteral("Entropic (omega_h)"),
+                          QStringLiteral("Regularized (Projection)"), QStringLiteral("Hybrid (HRR Blend)")},
+                         static_cast<int>(model_.deck.kbc.energy_ghost),
+                         [this, commit](int idx) {
+                             SimulationModel next = model_;
+                             next.deck.kbc.energy_ghost = static_cast<KBC_Energy_Ghost_Mode>(std::clamp(idx, 0, 3));
+                             commit(next, QStringLiteral("Change KBC Energy Ghost Mode"), false);
+                         });
+                if (model_.deck.kbc.energy_ghost == KBC_Energy_Ghost_Mode::Hybrid) {
+                    addDouble(QStringLiteral("Energy Ghost Blend"), model_.deck.kbc.energy_ghost_blend, 0.0, 1.0, 3, 0.05, QString(), [this, commit](double v) {
+                        SimulationModel next = model_;
+                        next.deck.kbc.energy_ghost_blend = static_cast<float>(v);
+                        commit(next, QStringLiteral("Edit KBC Energy Ghost Blend"), false);
+                    });
+                }
+                addDouble(QStringLiteral("Viscosity Temp Exponent"), model_.deck.kbc.viscosity_temp_exponent, 0.0, 1.5, 4, 0.1, QString(), [this, commit](double v) {
+                    SimulationModel next = model_;
+                    next.deck.kbc.viscosity_temp_exponent = static_cast<float>(v);
+                    commit(next, QStringLiteral("Edit KBC Viscosity Exponent"), false);
+                });
+                addDouble(QStringLiteral("Entropic Thermal Coupling"), model_.deck.kbc.entropic_thermal_coeff, 0.0, 5.0, 4, 0.1, QString(), [this, commit](double v) {
+                    SimulationModel next = model_;
+                    next.deck.kbc.entropic_thermal_coeff = static_cast<float>(v);
+                    commit(next, QStringLiteral("Edit KBC Entropic Thermal Coupling"), false);
+                });
+                addBool(QStringLiteral("Auto-Match Physical Mach (SI)"), model_.deck.kbc.match_physical_mach, [this, commit](bool on) {
+                    SimulationModel next = model_;
+                    next.deck.kbc.match_physical_mach = on;
+                    commit(next, QStringLiteral("Toggle KBC Match Physical Mach"), false);
+                });
+                addDouble(QStringLiteral("Specific Gas Constant (R)"), model_.deck.kbc.specific_gas_constant, 10.0, 10000.0, 3, 10.0, QStringLiteral("J/(kg*K)"), [this, commit](double v) {
+                    SimulationModel next = model_;
+                    next.deck.kbc.specific_gas_constant = static_cast<float>(v);
+                    commit(next, QStringLiteral("Edit KBC Gas Constant"), false);
+                });
+            }
         }
         addCombo(QStringLiteral("DDF Storage"), {QStringLiteral("FP16C"), QStringLiteral("FP16S"), QStringLiteral("FP32")},
                  model_.deck.ddf_storage == DDF_Storage::FP16C ? 0 : (model_.deck.ddf_storage == DDF_Storage::FP16S ? 1 : 2),
@@ -965,10 +1123,13 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         addBool(QStringLiteral("Thermal Transport"), model_.deck.thermal_enabled, [this, commit](bool on) {
             SimulationModel next = model_; next.deck.thermal_enabled = on; commit(next, QStringLiteral("Toggle Thermal"), false);
         });
-        addCombo(QStringLiteral("Thermal Lattice"), {QStringLiteral("D3Q7"), QStringLiteral("D3Q19")},
-                 model_.deck.thermal_lattice == Temperature_Lattice::Q19 ? 1 : 0, [this, commit](int idx) {
+        addCombo(QStringLiteral("Thermal Lattice"), {QStringLiteral("D3Q7"), QStringLiteral("D3Q19"), QStringLiteral("D3Q27")},
+                 model_.deck.thermal_lattice == Temperature_Lattice::Q27 ? 2
+                     : (model_.deck.thermal_lattice == Temperature_Lattice::Q19 ? 1 : 0),
+                 [this, commit](int idx) {
                      SimulationModel next = model_;
-                     next.deck.thermal_lattice = (idx == 1) ? Temperature_Lattice::Q19 : Temperature_Lattice::Q7;
+                     next.deck.thermal_lattice = (idx == 2) ? Temperature_Lattice::Q27
+                                                            : (idx == 1 ? Temperature_Lattice::Q19 : Temperature_Lattice::Q7);
                      commit(next, QStringLiteral("Change Thermal Lattice"), false);
                  });
         return;
@@ -1318,6 +1479,32 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                                                              : (idx == 2 ? coollbm::solver::Curved_Wall_Mode::WallModel : coollbm::solver::Curved_Wall_Mode::Auto);
                      commit(next, QStringLiteral("Change Curved Wall Mode"), false);
                  });
+        using PressureIntegration = coollbm::solver::Curved_Wall_Pressure_Integration;
+        addCombo(QStringLiteral("Curved Wall Load Method"),
+                 {QStringLiteral("Gauss Links"), QStringLiteral("STL Surface Moments"), QStringLiteral("STL Tangential Correction"),
+                  QStringLiteral("Momentum Balance (Link Impulse)")},
+                 static_cast<int>(model_.deck.curved_wall.pressure_integration),
+                 [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.curved_wall.pressure_integration = static_cast<PressureIntegration>(idx);
+                     commit(next, QStringLiteral("Change Wall Pressure Integration"), false);
+                 });
+        addBool(QStringLiteral("Confined Gap Bounce-Back (Compressible KBC)"), model_.deck.curved_wall.confined_bounce_back,
+                [this, commit](bool on) {
+                    SimulationModel next = model_;
+                    next.deck.curved_wall.confined_bounce_back = on;
+                    commit(next, QStringLiteral("Toggle Confined Gap Bounce-Back"), false);
+                });
+        addDouble(QStringLiteral("Friction Reference Length (0 = Off)"), model_.deck.curved_wall.friction_length_m, 0.0, 1.e6, 6, 0.01, QStringLiteral("m"), [this, commit](double v) {
+            SimulationModel next = model_;
+            next.deck.curved_wall.friction_length_m = static_cast<float>(v);
+            commit(next, QStringLiteral("Edit Friction Reference Length"), false);
+        });
+        addDouble(QStringLiteral("Transition Reynolds Number (Stress Estimate)"), model_.deck.curved_wall.transition_re, 1.0, 1.e10, 1, 1.e4, QString(), [this, commit](double v) {
+            SimulationModel next = model_;
+            next.deck.curved_wall.transition_re = static_cast<float>(v);
+            commit(next, QStringLiteral("Edit Transition Reynolds Number"), false);
+        });
         addDouble(QStringLiteral("Exchange Distance"), model_.deck.curved_wall.exchange_distance_lu, 1.0, 4.0, 3, 0.1, QStringLiteral("lu"), [this, commit](double v) {
             SimulationModel next = model_; next.deck.curved_wall.exchange_distance_lu = static_cast<float>(v); commit(next, QStringLiteral("Edit Exchange Distance"), false);
         });

@@ -5,8 +5,7 @@
 //     bounce-back with Galilean-invariant moving/tangential wall velocity.
 //   - Mode B (High-Re Wall-Modelled): off-lattice fluid-only trilinear probe,
 //     C^inf-smooth Reichardt (1951) universal wall law (or rough log law),
-//     exact local mass-conserving regularized population reconstruction, and
-//     exact Newton's-3rd-law momentum-exchange (MEM) force & torque.
+//     momentum exchange (MEM) with an independent wall-stress estimate.
 //
 // Runs as a sparse pre-stream_collide stage on boundary cells only (~0.1% of
 // grid), writing directly into exclusive Esoteric-Pull incoming solid-link
@@ -16,6 +15,7 @@
 #include "../core/core.hpp"
 #include "../core/mesh.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -30,6 +30,13 @@ enum class Curved_Wall_Mode : uint {
 	WallModel = 2u  // off-lattice Reichardt / rough log-law curved wall model
 };
 
+enum class Curved_Wall_Pressure_Integration : uint {
+	GaussLinks = 0u,
+	StlExact = 1u, // exact facet area and first moments, interpolated fluid pressure
+	StlTangent = 2u, // also correct the tangential centroid of the pressure stencil
+	MomentumBalance = 3u // total from reflected links, Gauss pressure for comparison
+};
+
 struct Curved_Wall_Configuration {
 	bool enabled = false;
 	Curved_Wall_Mode mode = Curved_Wall_Mode::Auto;
@@ -37,6 +44,12 @@ struct Curved_Wall_Configuration {
 	float kappa = 0.41f;               // von Karman constant
 	float smooth_wall_B = 5.2f;        // smooth log-law intercept (matches Reichardt C_R)
 	float z0_m = 0.0f;                 // optional roughness length in SI metres (0 = smooth)
+	Curved_Wall_Pressure_Integration pressure_integration = Curved_Wall_Pressure_Integration::MomentumBalance;
+	bool confined_bounce_back = false; // preserve mass and energy in unresolved stationary gaps
+	float friction_length_m = 0.0f; // positive enables smooth flat-plate transition estimate for reported loads
+	float transition_re = 5.e5f;
+	// Set by the caller from the active level, including full-span refinements.
+	std::array<bool, 3> periodic_axes{};
 };
 
 // Binary-compatible POD descriptor for per-body tangential surface velocity
@@ -48,7 +61,7 @@ struct CurvedWallBodyDeviceState {
 	float z0_lu = 0.0f;
 	uint use_wall_model = 0u;
 	uint flags = 0u; // bit 0: has_motion
-	float pad0 = 0.0f, pad1 = 0.0f, pad2 = 0.0f, pad3 = 0.0f;
+	float friction_length_lu = 0.0f, transition_re = 0.0f, pad2 = 0.0f, pad3 = 0.0f;
 };
 static_assert(sizeof(CurvedWallBodyDeviceState) == 64u, "CurvedWallBodyDeviceState layout mismatch");
 
@@ -64,7 +77,7 @@ struct CurvedWallCellDeviceDesc {
 	ushort link_count = 0u;
 	ushort body_index = 0u;
 	uint probe_count = 0u;
-	uint flags = 0u; // bit 0: use_wall_model
+	uint flags = 0u; // bit 0: use_wall_model, bit 1: stationary confined bounce-back, bit 2: body balance
 	float probe_weights[8] = {};
 	coollbm::core::ulong probe_cells[8] = {};
 };
@@ -80,9 +93,27 @@ struct CurvedWallBodyInput {
 };
 
 struct CurvedWallReaction {
+	// Preserve precision until the global moment is shifted to its reference point.
+	struct Vector { double x, y, z; };
 	bool valid = false;
-	float3 force_lu{};
-	float3 torque_lu{}; // about global lattice origin (0,0,0), matching SurfaceIBM & RotatingVoxel convention
+	Vector force_lu{};
+	Vector torque_lu{}; // about global lattice origin (0,0,0), matching SurfaceIBM & RotatingVoxel convention
+	bool has_breakdown = false;
+	Vector force_pressure_lu{};
+	Vector torque_pressure_lu{};
+	Vector force_friction_lu{};
+	Vector torque_friction_lu{};
+	Vector force_mem_lu{};
+	Vector torque_mem_lu{};
+	// Link impulse minus the independent pressure + shear + sublayer estimate.
+	Vector force_gap_lu{};
+	Vector torque_gap_lu{};
+	double wm_alpha_sum = 0.0;
+	double wm_cell_count = 0.0;
+	double wm_yplus_sum = 0.0;
+	double wm_area_lu = 0.0;
+	Vector force_friction_raw_lu{};
+	Vector torque_friction_raw_lu{};
 };
 
 struct CurvedWallStatistics {
@@ -121,7 +152,7 @@ public:
 	// Re-apply curved-wall runtime flag hints after any post-init bake_flag_hints().
 	void reapply_flag_hints();
 
-	// Exact Newton's-3rd-law momentum-exchange force & torque from the latest step.
+	// Hydrodynamic reaction from the latest step and its wall-stress audit.
 	CurvedWallReaction reaction() const;
 
 	CurvedWallStatistics statistics() const;

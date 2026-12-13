@@ -719,6 +719,32 @@ if(BUILD_TESTING AND COOLLBM_BUILD_TESTS)
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${COOLLBM_HDF5_RUNTIME_TARGET}>")
     endif()
 
+    add_executable(CoolLBM-kbc-gpu-test
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_kbc_gpu.cpp")
+    coollbm_apply_compiler_flags(CoolLBM-kbc-gpu-test)
+    coollbm_apply_exe_link_flags(CoolLBM-kbc-gpu-test)
+    target_link_libraries(CoolLBM-kbc-gpu-test PRIVATE coollbm_generic)
+    add_test(NAME CoolLBM.KbcGPU COMMAND CoolLBM-kbc-gpu-test)
+    set_tests_properties(CoolLBM.KbcGPU PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE LABELS "gpu;collision;kbc;entropic")
+    if(WIN32 AND COOLLBM_HDF5_RUNTIME_TARGET)
+        set_tests_properties(CoolLBM.KbcGPU PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${COOLLBM_HDF5_RUNTIME_TARGET}>")
+    endif()
+
+    add_executable(CoolLBM-compressible-kbc-gpu-test
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_compressible_kbc_gpu.cpp")
+    coollbm_apply_compiler_flags(CoolLBM-compressible-kbc-gpu-test)
+    coollbm_apply_exe_link_flags(CoolLBM-compressible-kbc-gpu-test)
+    target_link_libraries(CoolLBM-compressible-kbc-gpu-test PRIVATE coollbm_generic)
+    add_test(NAME CoolLBM.CompressibleKbcGPU COMMAND CoolLBM-compressible-kbc-gpu-test)
+    set_tests_properties(CoolLBM.CompressibleKbcGPU PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE LABELS "gpu;collision;kbc;compressible;entropic")
+    if(WIN32 AND COOLLBM_HDF5_RUNTIME_TARGET)
+        set_tests_properties(CoolLBM.CompressibleKbcGPU PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${COOLLBM_HDF5_RUNTIME_TARGET}>")
+    endif()
+
     add_executable(CoolLBM-rotating-machinery-gpu-test
         "${CMAKE_CURRENT_LIST_DIR}/tests/test_rotating_machinery_gpu.cpp")
     coollbm_apply_compiler_flags(CoolLBM-rotating-machinery-gpu-test)

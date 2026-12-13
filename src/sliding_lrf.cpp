@@ -1296,8 +1296,13 @@ bool SlidingLrfBridge::initialize(
     }
 
     // Dupuis-Chopard post-collision non-equilibrium stress scaling factors.
-    const double tau_p = static_cast<double>(parent.physics().transport.tau());
-    const double tau_c = static_cast<double>(child.physics().transport.tau());
+    const bool kbc_comp = parent.features().is_kbc_compressible();
+    const double tau_p = kbc_comp
+        ? (0.5 + static_cast<double>(parent.physics().transport.nu) / static_cast<double>(parent.features().kbc.reference_temperature))
+        : static_cast<double>(parent.physics().transport.tau());
+    const double tau_c = kbc_comp
+        ? (0.5 + static_cast<double>(child.physics().transport.nu) / static_cast<double>(child.features().kbc.reference_temperature))
+        : static_cast<double>(child.physics().transport.tau());
     if (std::fabs(tau_p - 1.0) > 0.05 && std::fabs(tau_c - 1.0) > 0.05) {
         impl->pi_scale_p2c = static_cast<float>(std::clamp((tau_c - 1.0) / (2.0 * (tau_p - 1.0)), -4.0, 4.0));
         impl->pi_scale_c2p = static_cast<float>(std::clamp((2.0 * (tau_p - 1.0)) / (tau_c - 1.0), -4.0, 4.0));

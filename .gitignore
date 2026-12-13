@@ -15,6 +15,7 @@
 *.pyo
 
 # Local validation run results
+/codexlog/
 /validation/gea/results/
 
 # IDE and CMake user presets

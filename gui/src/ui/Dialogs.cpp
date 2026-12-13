@@ -267,10 +267,41 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     collCombo->addItems({
         QStringLiteral("SRT (BGK Single-Relaxation)"),
         QStringLiteral("TRT (Two-Relaxation-Time)"),
-        QStringLiteral("MRT (Multi-Relaxation-Time)")
+        QStringLiteral("MRT (Multi-Relaxation-Time)"),
+        QStringLiteral("KBC (Entropic Multi-Relaxation)")
     });
-    collCombo->setCurrentIndex(working_.collision == Collision_Operator::TRT ? 1
-                                 : (working_.collision == Collision_Operator::MRT ? 2 : 0));
+    collCombo->setCurrentIndex(
+        working_.collision == Collision_Operator::TRT ? 1
+        : (working_.collision == Collision_Operator::MRT ? 2
+           : (working_.collision == Collision_Operator::KBC ? 3 : 0)));
+
+    auto* kbcVarCombo = new QComboBox(discBox);
+    kbcVarCombo->addItems({
+        QStringLiteral("KBC-N1 (Natural: Shear)"),
+        QStringLiteral("KBC-N2 (Natural: Shear + Trace)"),
+        QStringLiteral("KBC-N3 (Natural: Shear + 3rd-Order)"),
+        QStringLiteral("KBC-N4 (Natural: Shear + Trace + 3rd-Order)"),
+        QStringLiteral("KBC-C1 (Central: Shear)"),
+        QStringLiteral("KBC-C2 (Central: Shear + Trace)"),
+        QStringLiteral("KBC-C3 (Central: Shear + 3rd-Order)"),
+        QStringLiteral("KBC-C4 (Central: Shear + Trace + 3rd-Order)"),
+        QStringLiteral("Auto (N1 compressible, N4 weakly compressible)")
+    });
+    kbcVarCombo->setCurrentIndex(static_cast<int>(working_.kbc.variant));
+    kbcVarCombo->setEnabled(working_.collision == Collision_Operator::KBC);
+
+    auto* kbcEqCombo = new QComboBox(discBox);
+    kbcEqCombo->addItems({
+        QStringLiteral("Product (Exact Tensor-Product)"),
+        QStringLiteral("Entropic (Maximum-Entropy)"),
+        QStringLiteral("Polynomial (2nd-Order Hermite)")
+    });
+    kbcEqCombo->setCurrentIndex(static_cast<int>(working_.kbc.equilibrium));
+    kbcEqCombo->setEnabled(working_.collision == Collision_Operator::KBC && !working_.kbc.compressible);
+
+    auto* chkKbcComp = new QCheckBox(QStringLiteral("Fully Compressible Ideal-Gas DDF-KBC (D3Q27)"), discBox);
+    chkKbcComp->setChecked(working_.kbc.compressible);
+    chkKbcComp->setEnabled(working_.collision == Collision_Operator::KBC);
 
     auto* ddfCombo = new QComboBox(discBox);
     ddfCombo->addItems({QStringLiteral("FP16C (Compressed 16-bit)"), QStringLiteral("FP16S (IEEE Half 16-bit)"), QStringLiteral("FP32 (Single Precision)")});
@@ -285,6 +316,9 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     discForm->addRow(QStringLiteral("Time"), timeLbl);
     discForm->addRow(QStringLiteral("Momentum Set"), velCombo);
     discForm->addRow(QStringLiteral("Collision"), collCombo);
+    discForm->addRow(QStringLiteral("KBC Variant"), kbcVarCombo);
+    discForm->addRow(QStringLiteral("KBC Equilibrium"), kbcEqCombo);
+    discForm->addRow(QStringLiteral("KBC Compressible"), chkKbcComp);
     discForm->addRow(QStringLiteral("DDF Storage"), ddfCombo);
     discForm->addRow(QStringLiteral("Unit System"), unitCombo);
     col1->addWidget(discBox);
@@ -330,8 +364,13 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     auto* chkThermal = new QCheckBox(QStringLiteral("Thermal Energy Transport"), optBox);
     chkThermal->setChecked(working_.thermal_enabled);
     auto* thLatCombo = new QComboBox(optBox);
-    thLatCombo->addItems({QStringLiteral("D3Q7 Thermal Lattice"), QStringLiteral("D3Q19 Thermal Lattice")});
-    thLatCombo->setCurrentIndex(working_.thermal_lattice == Temperature_Lattice::Q19 ? 1 : 0);
+    thLatCombo->addItems({
+        QStringLiteral("D3Q7 Thermal Lattice"),
+        QStringLiteral("D3Q19 Thermal Lattice"),
+        QStringLiteral("D3Q27 Total-Energy Lattice (Compressible KBC)")
+    });
+    thLatCombo->setCurrentIndex(working_.thermal_lattice == Temperature_Lattice::Q27 ? 2
+                                : (working_.thermal_lattice == Temperature_Lattice::Q19 ? 1 : 0));
     thLatCombo->setEnabled(working_.thermal_enabled);
 
     auto* chkBuoy = new QCheckBox(QStringLiteral("Boussinesq Buoyancy"), optBox);
@@ -381,7 +420,11 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
             QStringLiteral("Explicit Unsteady LBM"),
             velCombo->currentIndex() == 1 ? QStringLiteral("Lattice Boltzmann (D3Q27)") : QStringLiteral("Lattice Boltzmann (D3Q19)"),
             collCombo->currentIndex() == 1 ? QStringLiteral("Collision Operator (TRT)")
-                                           : (collCombo->currentIndex() == 2 ? QStringLiteral("Collision Operator (MRT)") : QStringLiteral("Collision Operator (SRT)")),
+                : (collCombo->currentIndex() == 2 ? QStringLiteral("Collision Operator (MRT)")
+                   : (collCombo->currentIndex() == 3
+                          ? (chkKbcComp->isChecked() ? QStringLiteral("Collision Operator (Compressible KBC)")
+                                                     : QStringLiteral("Collision Operator (KBC)"))
+                          : QStringLiteral("Collision Operator (SRT)"))),
             ddfCombo->currentIndex() == 0 ? QStringLiteral("DDF Storage (FP16C)")
                                           : (ddfCombo->currentIndex() == 1 ? QStringLiteral("DDF Storage (FP16S)") : QStringLiteral("DDF Storage (FP32)")),
             unitCombo->currentIndex() == 0 ? QStringLiteral("Physical Units (SI)") : QStringLiteral("Lattice Units"),
@@ -394,7 +437,9 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
         }
         if (chkIbm->isChecked()) active << QStringLiteral("SurfaceIBM");
         if (chkThermal->isChecked()) {
-            active << (thLatCombo->currentIndex() == 1 ? QStringLiteral("Thermal Energy (D3Q19)") : QStringLiteral("Thermal Energy (D3Q7)"));
+            active << (thLatCombo->currentIndex() == 2 ? QStringLiteral("Total Energy (D3Q27 Compressible)")
+                       : (thLatCombo->currentIndex() == 1 ? QStringLiteral("Thermal Energy (D3Q19)")
+                                                          : QStringLiteral("Thermal Energy (D3Q7)")));
         }
         if (chkBuoy->isChecked()) active << QStringLiteral("Boussinesq Buoyancy");
         if (chkParticles->isChecked()) active << QStringLiteral("Lagrangian Multiphase");
@@ -405,7 +450,24 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     refreshEnabledSummary();
 
     connect(velCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
-    connect(collCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
+    connect(collCombo, &QComboBox::currentIndexChanged, this, [=](int idx) {
+        const bool isKbc = (idx == 3);
+        kbcVarCombo->setEnabled(isKbc);
+        chkKbcComp->setEnabled(isKbc);
+        kbcEqCombo->setEnabled(isKbc && !chkKbcComp->isChecked());
+        refreshEnabledSummary();
+    });
+    connect(chkKbcComp, &QCheckBox::toggled, this, [=](bool on) {
+        kbcEqCombo->setEnabled(collCombo->currentIndex() == 3 && !on);
+        if (on) {
+            velCombo->setCurrentIndex(1);
+            chkThermal->setChecked(true);
+            thLatCombo->setCurrentIndex(2);
+        } else if (thLatCombo->currentIndex() == 2) {
+            thLatCombo->setCurrentIndex(0);
+        }
+        refreshEnabledSummary();
+    });
     connect(ddfCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
     connect(unitCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
     connect(sgsCombo, &QComboBox::currentIndexChanged, this, [=](int) { refreshEnabledSummary(); });
@@ -446,7 +508,11 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     connect(buttons, &QDialogButtonBox::accepted, this, [=]() {
         working_.velocity_set = (velCombo->currentIndex() == 1) ? Momentum_Lattice::Q27 : Momentum_Lattice::Q19;
         working_.collision = (collCombo->currentIndex() == 1) ? Collision_Operator::TRT
-                                                              : (collCombo->currentIndex() == 2 ? Collision_Operator::MRT : Collision_Operator::SRT);
+                             : (collCombo->currentIndex() == 2 ? Collision_Operator::MRT
+                                : (collCombo->currentIndex() == 3 ? Collision_Operator::KBC : Collision_Operator::SRT));
+        working_.kbc.variant = static_cast<KBC_Variant>(std::clamp(kbcVarCombo->currentIndex(), 0, static_cast<int>(KBC_Variant::Auto)));
+        working_.kbc.equilibrium = static_cast<KBC_Equilibrium>(std::clamp(kbcEqCombo->currentIndex(), 0, 2));
+        working_.kbc.compressible = (working_.collision == Collision_Operator::KBC) && chkKbcComp->isChecked();
         working_.ddf_storage = (ddfCombo->currentIndex() == 0) ? DDF_Storage::FP16C
                                                                : (ddfCombo->currentIndex() == 1 ? DDF_Storage::FP16S : DDF_Storage::FP32);
         working_.unit_mode = (unitCombo->currentIndex() == 0) ? coollbm::generic::UnitMode::SI : coollbm::generic::UnitMode::Lattice;
@@ -458,8 +524,14 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
         working_.curved_wall.mode = (cwModeCombo->currentIndex() == 1) ? coollbm::solver::Curved_Wall_Mode::Bouzidi
                                     : (cwModeCombo->currentIndex() == 2 ? coollbm::solver::Curved_Wall_Mode::WallModel : coollbm::solver::Curved_Wall_Mode::Auto);
         working_.surface_ibm.enabled = chkIbm->isChecked();
-        working_.thermal_enabled = chkThermal->isChecked();
-        working_.thermal_lattice = (thLatCombo->currentIndex() == 1) ? Temperature_Lattice::Q19 : Temperature_Lattice::Q7;
+        working_.thermal_enabled = working_.kbc.compressible ? true : chkThermal->isChecked();
+        working_.thermal_lattice = working_.kbc.compressible
+            ? Temperature_Lattice::Q27
+            : ((thLatCombo->currentIndex() == 2) ? Temperature_Lattice::Q27
+               : ((thLatCombo->currentIndex() == 1) ? Temperature_Lattice::Q19 : Temperature_Lattice::Q7));
+        if (working_.kbc.compressible) {
+            working_.velocity_set = Momentum_Lattice::Q27;
+        }
         working_.buoyancy = chkBuoy->isChecked();
         working_.particles.enabled = chkParticles->isChecked();
         working_.nesting_enabled = chkNesting->isChecked();

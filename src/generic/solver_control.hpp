@@ -12,6 +12,7 @@ namespace coollbm::generic {
 struct RunControlOptions {
     std::filesystem::path control_dir;
     std::uint64_t telemetry_interval_ms = 500u;
+    std::uint64_t telemetry_steps = 0u; // nonzero selects solver steps instead of wall-clock time
     bool emit_telemetry = false;
     std::uint64_t live_field_interval_ms = 0u; // 0 = disabled (pull-on-demand only)
     std::uint32_t live_field_stride = 0u;      // 0 = auto stride by cell count
@@ -76,6 +77,22 @@ struct LiveTelemetrySample {
     double ibm_rms_slip = 0.0;
     double ibm_max_slip = 0.0;
 
+    // Curved-wall aerodynamic force/torque breakdown (pressure vs skin-friction vs viscous-sublayer MEM)
+    bool has_force_breakdown = false;
+    double force_pressure_x = 0.0, force_pressure_y = 0.0, force_pressure_z = 0.0;
+    double torque_pressure_x = 0.0, torque_pressure_y = 0.0, torque_pressure_z = 0.0;
+    double force_friction_x = 0.0, force_friction_y = 0.0, force_friction_z = 0.0;
+    double torque_friction_x = 0.0, torque_friction_y = 0.0, torque_friction_z = 0.0;
+    double force_mem_x = 0.0, force_mem_y = 0.0, force_mem_z = 0.0;
+    double torque_mem_x = 0.0, torque_mem_y = 0.0, torque_mem_z = 0.0;
+    double wm_mean_alpha = 0.0;
+    double wm_mean_yplus = 0.0;
+    double wm_area_si = 0.0;
+    double wm_cell_count = 0.0;
+    bool has_raw_friction = false;
+    double raw_friction[6] = {}; // force and torque before transition correction
+    double wall_gap[6] = {}; // kinetic reaction minus the curved-wall stress estimate
+
     // SGS eddy viscosity diagnostics
     bool has_sgs = false;
     double mean_nu_t_ratio = 0.0;
@@ -121,7 +138,8 @@ public:
         const std::function<void(const CooperativePollResult&)>& on_paused_action = {});
 
     // Returns true if enough wall-clock time has elapsed since the previous telemetry line.
-    bool telemetry_due(bool force = false) const;
+    bool telemetry_step_due(std::uint64_t step) const;
+    bool telemetry_due(std::uint64_t step, bool force) const;
 
     // Returns true if in-situ live field streaming is enabled and due.
     bool live_field_due(bool force = false) const;

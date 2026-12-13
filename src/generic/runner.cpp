@@ -461,6 +461,14 @@ struct LiveMonitorHistoryState {
         "cd,cl,cs,cm_x,cm_y,cm_z,"
         "ibm_rms_slip,ibm_max_slip,mean_nu_t_ratio,max_nu_t_ratio";
 
+    static constexpr const char* kBreakdownCsvHeader =
+        "step,time_s,force_x,force_y,force_z,torque_x,torque_y,torque_z,"
+        "force_p_x,force_p_y,force_p_z,torque_p_x,torque_p_y,torque_p_z,"
+        "force_f_x,force_f_y,force_f_z,torque_f_x,torque_f_y,torque_f_z,"
+        "force_m_x,force_m_y,force_m_z,torque_m_x,torque_m_y,torque_m_z,"
+        "wm_mean_alpha,wm_mean_yplus,wm_area_si,wm_cell_count,"
+        "force_gap_x,force_gap_y,force_gap_z,torque_gap_x,torque_gap_y,torque_gap_z";
+
     double prev_mean_u = -1.0;
     double prev_mean_rho = -1.0;
     double prev_ke = -1.0;
@@ -468,6 +476,8 @@ struct LiveMonitorHistoryState {
     bool has_prev_temp = false;
     std::ofstream csv;
     std::filesystem::path csv_path;
+    std::ofstream breakdown_csv;
+    std::filesystem::path breakdown_path;
 
     void open(const std::filesystem::path& output_dir,
               const std::string& prefix,
@@ -478,6 +488,7 @@ struct LiveMonitorHistoryState {
         std::error_code ec;
         std::filesystem::create_directories(mdir, ec);
         csv_path = mdir / (prefix + "_monitors.csv");
+        breakdown_path = mdir / (prefix + "_force_breakdown.csv");
         const bool existing_nonempty =
             append_existing && std::filesystem::is_regular_file(csv_path, ec) && !ec &&
             std::filesystem::file_size(csv_path, ec) > 0u && !ec;
@@ -551,9 +562,41 @@ struct LiveMonitorHistoryState {
             << s.ibm_rms_slip << ',' << s.ibm_max_slip << ','
             << s.mean_nu_t_ratio << ',' << s.max_nu_t_ratio << '\n';
         csv.flush();
+        if (s.has_force_breakdown && coollbm::mpi_is_root() && !breakdown_path.empty()) {
+            if (!breakdown_csv.is_open()) {
+                breakdown_csv.open(breakdown_path, std::ios::out | std::ios::trunc);
+                if (breakdown_csv.is_open()) {
+                    breakdown_csv << std::setprecision(10);
+                    breakdown_csv << kBreakdownCsvHeader;
+                    if (s.has_raw_friction)
+                        breakdown_csv << ",force_f_raw_x,force_f_raw_y,force_f_raw_z,torque_f_raw_x,torque_f_raw_y,torque_f_raw_z";
+                    breakdown_csv << '\n';
+                }
+            }
+            if (breakdown_csv.is_open()) {
+                breakdown_csv << s.step << ',' << s.time_s << ','
+                              << s.force_x << ',' << s.force_y << ',' << s.force_z << ','
+                              << s.torque_x << ',' << s.torque_y << ',' << s.torque_z << ','
+                              << s.force_pressure_x << ',' << s.force_pressure_y << ',' << s.force_pressure_z << ','
+                              << s.torque_pressure_x << ',' << s.torque_pressure_y << ',' << s.torque_pressure_z << ','
+                              << s.force_friction_x << ',' << s.force_friction_y << ',' << s.force_friction_z << ','
+                              << s.torque_friction_x << ',' << s.torque_friction_y << ',' << s.torque_friction_z << ','
+                              << s.force_mem_x << ',' << s.force_mem_y << ',' << s.force_mem_z << ','
+                              << s.torque_mem_x << ',' << s.torque_mem_y << ',' << s.torque_mem_z << ','
+                              << s.wm_mean_alpha << ',' << s.wm_mean_yplus << ','
+                              << s.wm_area_si << ',' << s.wm_cell_count;
+                for (double value : s.wall_gap) breakdown_csv << ',' << value;
+                if (s.has_raw_friction) for (double value : s.raw_friction) breakdown_csv << ',' << value;
+                breakdown_csv << '\n';
+                breakdown_csv.flush();
+            }
+        }
     }
 
     void finalize(OutputManifestBuilder& manifest, const std::uint64_t step, const double time_s) {
+        if (breakdown_csv.is_open()) {
+            breakdown_csv.close();
+        }
         if (!csv.is_open()) return;
         csv.close();
         if (!coollbm::mpi_is_root() || csv_path.empty()) return;
@@ -797,19 +840,36 @@ bool broadcast_root_bool(const bool root_val) {
 
 void apply_global_solver_features(const CoolLBMDeck& deck) {
     vtk_origin_shift = float3(0.0f);
+    const bool comp_kbc = deck.is_kbc_compressible();
     if (deck.unit_mode == UnitMode::SI) {
-        units.set_m_kg_s_K(
-            static_cast<float>(deck.resolved_grid[1]),
-            static_cast<float>(deck.lbm_reference_velocity),
-            1.0f, 1.0f,
-            static_cast<float>(deck.resolved_grid[1] * deck.resolved_dx),
-            static_cast<float>(deck.reference_velocity),
-            static_cast<float>(deck.density),
-            static_cast<float>(deck.temperature_scale));
-        units.set_temperature_reference(1.0f, static_cast<float>(deck.reference_temperature));
+        if (comp_kbc) {
+            units.set_m_kg_s_K(
+                static_cast<float>(deck.resolved_grid[1]),
+                static_cast<float>(deck.lbm_reference_velocity),
+                1.0f,
+                static_cast<float>(deck.kbc.reference_temperature),
+                static_cast<float>(deck.resolved_grid[1] * deck.resolved_dx),
+                static_cast<float>(deck.reference_velocity),
+                static_cast<float>(deck.density),
+                static_cast<float>(deck.reference_temperature));
+            units.set_temperature_reference(
+                static_cast<float>(deck.kbc.reference_temperature),
+                static_cast<float>(deck.reference_temperature));
+        } else {
+            units.set_m_kg_s_K(
+                static_cast<float>(deck.resolved_grid[1]),
+                static_cast<float>(deck.lbm_reference_velocity),
+                1.0f, 1.0f,
+                static_cast<float>(deck.resolved_grid[1] * deck.resolved_dx),
+                static_cast<float>(deck.reference_velocity),
+                static_cast<float>(deck.density),
+                static_cast<float>(deck.temperature_scale));
+            units.set_temperature_reference(1.0f, static_cast<float>(deck.reference_temperature));
+        }
     } else {
         units.set_m_kg_s_K(1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f);
-        units.set_temperature_reference(1.0f, 1.0f);
+        const float amb_T = static_cast<float>(deck.ambient_temperature_lbm());
+        units.set_temperature_reference(amb_T, amb_T);
     }
 
     if (!set_momentum_lattice(deck.velocity_set)) {
@@ -823,6 +883,9 @@ void apply_global_solver_features(const CoolLBMDeck& deck) {
     }
     if (!set_mrt_relaxation_rates(deck.mrt_rates)) {
         throw std::runtime_error("invalid MRT relaxation rates");
+    }
+    if (!set_kbc_configuration(deck.kbc)) {
+        throw std::runtime_error("invalid KBC configuration");
     }
     if (!set_ddf_storage(deck.ddf_storage)) {
         throw std::runtime_error("failed to select DDF storage format");
@@ -1057,6 +1120,10 @@ bool run_uniform_case(const CoolLBMDeck& deck,
         if (!cw_inputs.empty()) {
             coollbm::solver::Curved_Wall_Configuration cw_cfg = deck.curved_wall;
             cw_cfg.enabled = true;
+            for (int axis = 0; axis < 3; ++axis) {
+                cw_cfg.periodic_axes[axis] = deck.faces[2*axis].type == BoundaryType::Periodic &&
+                                             deck.faces[2*axis+1].type == BoundaryType::Periodic;
+            }
             auto cw = std::make_unique<coollbm::solver::CurvedWallRuntime>(
                 solver, cw_cfg, cw_inputs, nu_lbm, static_cast<float>(deck.resolved_dx));
             solver.attach_curved_walls(std::move(cw));
@@ -1125,9 +1192,8 @@ bool run_uniform_case(const CoolLBMDeck& deck,
             pview.density_scale = deck.density;
             if (deck.thermal_enabled && !temp.empty()) {
                 pview.temperature = temp.data();
-                pview.temperature_scale = (deck.unit_mode == UnitMode::SI) ? deck.temperature_scale : 1.0;
-                pview.temperature_offset = (deck.unit_mode == UnitMode::SI)
-                    ? (deck.reference_temperature - deck.temperature_scale) : 0.0;
+                pview.temperature_scale = deck.resolved_temp_scale();
+                pview.temperature_offset = deck.resolved_temp_offset();
             }
 
             std::error_code ec;
@@ -1233,9 +1299,10 @@ bool run_uniform_case(const CoolLBMDeck& deck,
     const double force_scale = (deck.unit_mode == UnitMode::SI)
         ? (rho_si_factor * deck.resolved_dx * deck.resolved_dx * u_si_factor * u_si_factor) : 1.0;
     const double torque_scale = force_scale * ((deck.unit_mode == UnitMode::SI) ? deck.resolved_dx : 1.0);
-    const double temp_scale = (deck.unit_mode == UnitMode::SI) ? deck.temperature_scale : 1.0;
-    const double temp_offset = (deck.unit_mode == UnitMode::SI)
-        ? (deck.reference_temperature - deck.temperature_scale) : 0.0;
+    const double temp_scale = deck.resolved_temp_scale();
+    const double temp_offset = deck.resolved_temp_offset();
+    const double inv_sound_speed = 1.0 / deck.sound_speed_lbm();
+    const double ambient_T_lu = deck.ambient_temperature_lbm();
     std::uint64_t avg_count = 0u;
     std::uint64_t completed_steps = start_step;
     LiveMonitorHistoryState mon_state;
@@ -1456,12 +1523,12 @@ bool run_uniform_case(const CoolLBMDeck& deck,
             (next_step == deck.resolved_steps || (next_step % stopping_stride) == 0u);
         const bool sync_decision_now = (decision_stride <= 1u) ||
             (next_step == 1u) || (next_step == deck.resolved_steps) ||
-            ((next_step % decision_stride) == 0u) || stop_due ||
+            ((next_step % decision_stride) == 0u) || stop_due || controller.telemetry_step_due(next_step) ||
             pending_snapshot || pending_live_preview;
         StepSyncDecision step_dec;
         if (sync_decision_now) {
             if (coollbm::mpi_is_root()) {
-                const bool t_due = controller.telemetry_due(next_step == deck.resolved_steps);
+                const bool t_due = controller.telemetry_due(next_step, next_step == deck.resolved_steps);
                 const bool lp_due = !need_unsteady && !pending_snapshot &&
                     (pending_live_preview || (controller.live_field_due(false) && !io_worker.is_busy()));
                 step_dec.telemetry_now = t_due ? 1u : 0u;
@@ -1597,7 +1664,7 @@ bool run_uniform_case(const CoolLBMDeck& deck,
                 sample.max_u = lm.max_u * u_si_factor;
                 sample.mean_u = mean_u_lu * u_si_factor;
                 sample.rms_u = rms_u_lu * u_si_factor;
-                sample.max_mach = lm.max_u * std::sqrt(3.0);
+                sample.max_mach = lm.max_u * inv_sound_speed;
                 sample.kinetic_energy = ke_phys;
                 sample.mean_kinetic_energy = (mass_phys > 0.0) ? (ke_phys / mass_phys) : 0.0;
                 sample.fluid_mass = mass_phys;
@@ -1624,7 +1691,7 @@ bool run_uniform_case(const CoolLBMDeck& deck,
                     sample.min_temp = lm.min_T * temp_scale + temp_offset;
                     sample.max_temp = lm.max_T * temp_scale + temp_offset;
                     // Normalized thermal energy integral: sum(rho * (T - T_ref)) * dV
-                    sample.thermal_energy = (lm.sum_rho_T - lm.sum_rho) * temp_scale * mass_scale;
+                    sample.thermal_energy = (lm.sum_rho_T - ambient_T_lu * lm.sum_rho) * temp_scale * mass_scale;
                     if (mon_state.has_prev_temp) {
                         sample.residual_temp = std::fabs(sample.mean_temp - mon_state.prev_mean_temp) /
                                                std::max(std::fabs(sample.mean_temp), 1.0e-12);
@@ -1676,6 +1743,44 @@ bool run_uniform_case(const CoolLBMDeck& deck,
                             sum_tx_lu += static_cast<double>(cw.torque_lu.x);
                             sum_ty_lu += static_cast<double>(cw.torque_lu.y);
                             sum_tz_lu += static_cast<double>(cw.torque_lu.z);
+                            if (cw.has_breakdown) {
+                                const double rx = aero_basis.moment_center[0] - (deck.origin[0] + 0.5 * deck.resolved_dx);
+                                const double ry = aero_basis.moment_center[1] - (deck.origin[1] + 0.5 * deck.resolved_dx);
+                                const double rz = aero_basis.moment_center[2] - (deck.origin[2] + 0.5 * deck.resolved_dx);
+                                auto cvt = [&](const auto& f_lu, const auto& t_lu,
+                                               double& fx, double& fy, double& fz,
+                                               double& mx, double& my, double& mz) {
+                                    fx = static_cast<double>(f_lu.x) * force_scale;
+                                    fy = static_cast<double>(f_lu.y) * force_scale;
+                                    fz = static_cast<double>(f_lu.z) * force_scale;
+                                    mx = static_cast<double>(t_lu.x) * torque_scale - (ry * fz - rz * fy);
+                                    my = static_cast<double>(t_lu.y) * torque_scale - (rz * fx - rx * fz);
+                                    mz = static_cast<double>(t_lu.z) * torque_scale - (rx * fy - ry * fx);
+                                };
+                                sample.has_force_breakdown = true;
+                                cvt(cw.force_pressure_lu, cw.torque_pressure_lu,
+                                    sample.force_pressure_x, sample.force_pressure_y, sample.force_pressure_z,
+                                    sample.torque_pressure_x, sample.torque_pressure_y, sample.torque_pressure_z);
+                                cvt(cw.force_friction_lu, cw.torque_friction_lu,
+                                    sample.force_friction_x, sample.force_friction_y, sample.force_friction_z,
+                                    sample.torque_friction_x, sample.torque_friction_y, sample.torque_friction_z);
+                                if (deck.curved_wall.friction_length_m > 0.0f) {
+                                    sample.has_raw_friction = true;
+                                    auto& raw = sample.raw_friction;
+                                    cvt(cw.force_friction_raw_lu, cw.torque_friction_raw_lu,
+                                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]);
+                                }
+                                cvt(cw.force_mem_lu, cw.torque_mem_lu,
+                                    sample.force_mem_x, sample.force_mem_y, sample.force_mem_z,
+                                    sample.torque_mem_x, sample.torque_mem_y, sample.torque_mem_z);
+                                auto& gap = sample.wall_gap;
+                                cvt(cw.force_gap_lu, cw.torque_gap_lu,
+                                    gap[0], gap[1], gap[2], gap[3], gap[4], gap[5]);
+                                sample.wm_cell_count = cw.wm_cell_count;
+                                sample.wm_mean_alpha = (cw.wm_cell_count > 0.0) ? (cw.wm_alpha_sum / cw.wm_cell_count) : 0.0;
+                                sample.wm_mean_yplus = (cw.wm_cell_count > 0.0) ? (cw.wm_yplus_sum / cw.wm_cell_count) : 0.0;
+                                sample.wm_area_si = cw.wm_area_lu * (deck.resolved_dx * deck.resolved_dx);
+                            }
                         }
                     }
                     if (any_reaction) {
@@ -2187,9 +2292,8 @@ bool run_nested_case(const CoolLBMDeck& deck,
             view.density_scale = deck.density;
             if (deck.thermal_enabled && !stitched_preview.temperature.empty()) {
                 view.temperature = stitched_preview.temperature.data();
-                view.temperature_scale = (deck.unit_mode == UnitMode::SI) ? deck.temperature_scale : 1.0;
-                view.temperature_offset = (deck.unit_mode == UnitMode::SI)
-                    ? (deck.reference_temperature - deck.temperature_scale) : 0.0;
+                view.temperature_scale = deck.resolved_temp_scale();
+                view.temperature_offset = deck.resolved_temp_offset();
             }
             std::string perr;
             if (!coollbm::write_global_structured_vtk(out_vtk.string(), view, perr)) {
@@ -2361,9 +2465,10 @@ bool run_nested_case(const CoolLBMDeck& deck,
         scheduler.get(), scheduler->levels(), start_step, deck.resolved_steps);
     const double u_si_factor = 1.0 / deck.resolved_u_scale;
     const double rho_si_factor = deck.density;
-    const double temp_scale = (deck.unit_mode == UnitMode::SI) ? deck.temperature_scale : 1.0;
-    const double temp_offset = (deck.unit_mode == UnitMode::SI)
-        ? (deck.reference_temperature - deck.temperature_scale) : 0.0;
+    const double temp_scale = deck.resolved_temp_scale();
+    const double temp_offset = deck.resolved_temp_offset();
+    const double inv_sound_speed = 1.0 / deck.sound_speed_lbm();
+    const double ambient_T_lu = deck.ambient_temperature_lbm();
     std::uint64_t avg_count = 0u;
     std::uint64_t completed_steps = start_step;
     LiveMonitorHistoryState mon_state;
@@ -2546,12 +2651,12 @@ bool run_nested_case(const CoolLBMDeck& deck,
             (next_step == deck.resolved_steps || (next_step % stopping_stride) == 0u);
         const bool sync_decision_now = (decision_stride <= 1u) ||
             (next_step == 1u) || (next_step == deck.resolved_steps) ||
-            ((next_step % decision_stride) == 0u) || stop_due ||
+            ((next_step % decision_stride) == 0u) || stop_due || controller.telemetry_step_due(next_step) ||
             pending_snapshot || pending_live_preview;
         StepSyncDecision step_dec;
         if (sync_decision_now) {
             if (coollbm::mpi_is_root()) {
-                const bool t_due = controller.telemetry_due(next_step == deck.resolved_steps);
+                const bool t_due = controller.telemetry_due(next_step, next_step == deck.resolved_steps);
                 const bool lp_due = !need_unsteady && !pending_snapshot &&
                     (pending_live_preview || (controller.live_field_due(false) && !io_worker.is_busy()));
                 step_dec.telemetry_now = t_due ? 1u : 0u;
@@ -2678,7 +2783,7 @@ bool run_nested_case(const CoolLBMDeck& deck,
                 if (lm.has_temperature) {
                     any_temp = true;
                     vol_T += lm.sum_T * dV;
-                    sum_rho_T_vol += (lm.sum_rho_T - lm.sum_rho) * temp_scale * rho_si_factor * dV;
+                    sum_rho_T_vol += (lm.sum_rho_T - ambient_T_lu * lm.sum_rho) * temp_scale * rho_si_factor * dV;
                     if (lm.min_T < min_T_lu) min_T_lu = lm.min_T;
                     if (lm.max_T > max_T_lu) max_T_lu = lm.max_T;
                 }
@@ -2692,7 +2797,7 @@ bool run_nested_case(const CoolLBMDeck& deck,
                 sample.max_u = max_u_lu * u_si_factor;
                 sample.mean_u = mean_u_lu * u_si_factor;
                 sample.rms_u = rms_u_lu * u_si_factor;
-                sample.max_mach = max_u_lu * std::sqrt(3.0);
+                sample.max_mach = max_u_lu * inv_sound_speed;
                 sample.kinetic_energy = sum_ke;
                 sample.mean_kinetic_energy = (sum_mass > 0.0) ? (sum_ke / sum_mass) : 0.0;
                 sample.fluid_mass = sum_mass;
@@ -2986,7 +3091,7 @@ bool run_nested_case(const CoolLBMDeck& deck,
         if (is_root) {
             avg_u.assign(static_cast<std::size_t>(3ull * cells), 0.0f);
             avg_rho.assign(static_cast<std::size_t>(cells), 1.0f);
-            if (deck.thermal_enabled) avg_T.assign(static_cast<std::size_t>(cells), 1.0f);
+            if (deck.thermal_enabled) avg_T.assign(static_cast<std::size_t>(cells), static_cast<float>(deck.ambient_temperature_lbm()));
             m2u.assign(static_cast<std::size_t>(cells), 0.0f);
             m2v.assign(static_cast<std::size_t>(cells), 0.0f);
             m2w.assign(static_cast<std::size_t>(cells), 0.0f);
@@ -3449,7 +3554,7 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
             if (!lv.plan.is_physical_face[f]) continue;
             if (lv.level_deck.faces[f].type == BoundaryType::FreeSlip) level_free_slip = true;
             if (lv.level_deck.faces[f].type == BoundaryType::Pressure) level_pressure_mask |= (1u << f);
-            if (f < 4 && level_temp_outlet_face == 0 &&
+            if (f < 4 && level_temp_outlet_face == 0 && !deck.is_kbc_compressible() &&
                 (lv.level_deck.faces[f].type == BoundaryType::Open ||
                  lv.level_deck.faces[f].type == BoundaryType::Pressure)) {
                 level_temp_outlet_face = f + 1;
@@ -3518,37 +3623,7 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
         }
 
         // Voxelize only geometries not completely covered by a finer child box.
-        if (li + 1u >= n_levels) {
-            voxelize_geometries(*lv.solver, lv.level_deck, lv.geoms);
-        } else {
-            const bool thermal = lv.solver->features().temperature_enabled;
-            const ulong total_cells = lv.solver->grid().cells();
-            for (const BuiltGeometryItem& item : lv.geoms.items) {
-                if (!item.mesh_lu || item_strictly_covered_by_child(item)) continue;
-                if (item.is_rotating && (item.needs_moving_voxels || item.use_surface_ibm)) continue;
-                if (item.use_surface_ibm && !lv.level_deck.wall_model.enabled && !item.use_curved_wall) continue;
-                const float3 vox_vel = item.use_curved_wall ? float3(0.0f) : item.velocity_lu;
-                const float3 vox_ang = item.use_curved_wall ? float3(0.0f) : item.angular_velocity_lu;
-                if (thermal && item.spec && item.spec->temperature.has_value()) {
-                    const float t_lbm = (deck.unit_mode == UnitMode::SI)
-                        ? units.T(static_cast<float>(*item.spec->temperature))
-                        : static_cast<float>(*item.spec->temperature);
-                    std::vector<uchar> before(static_cast<std::size_t>(total_cells));
-                    for (ulong c = 0u; c < total_cells; ++c) before[static_cast<std::size_t>(c)] = lv.solver->flags()[c];
-                    lv.solver->voxelize(*item.mesh_lu, item.cell_flag, item.center_lu, vox_vel, vox_ang);
-                    for (ulong c = 0u; c < total_cells; ++c) {
-                        const uchar f_now = lv.solver->flags()[c];
-                        if ((f_now & CELL_BOUNDARY_MASK) == item.cell_flag &&
-                            (before[static_cast<std::size_t>(c)] & CELL_BOUNDARY_MASK) != item.cell_flag) {
-                            lv.solver->temperature()[c] = t_lbm;
-                            lv.solver->flags()[c] = static_cast<uchar>(f_now | CELL_THERMAL);
-                        }
-                    }
-                } else {
-                    lv.solver->voxelize(*item.mesh_lu, item.cell_flag, item.center_lu, vox_vel, vox_ang);
-                }
-            }
-        }
+        voxelize_geometries(*lv.solver, lv.level_deck, lv.geoms, item_strictly_covered_by_child);
         std::string bc_err;
         if (!apply_initial_and_boundaries(*lv.solver, lv.level_deck, lv.bsummary, bc_err)) {
             set_damping_configuration(root_damping);
@@ -3694,6 +3769,7 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
             if (!cw_inputs.empty()) {
                 coollbm::solver::Curved_Wall_Configuration cw_cfg = deck.curved_wall;
                 cw_cfg.enabled = true;
+                cw_cfg.periodic_axes = lv.plan.is_periodic_axis;
                 auto cw = std::make_unique<coollbm::solver::CurvedWallRuntime>(
                     *lv.solver, cw_cfg, cw_inputs, nu_lbm, static_cast<float>(lv.plan.dx_si));
                 lv.solver->attach_curved_walls(std::move(cw));
@@ -3761,9 +3837,10 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
 
     const double u_si_factor = 1.0 / deck.resolved_u_scale;
     const double rho_si_factor = deck.density;
-    const double temp_scale = (deck.unit_mode == UnitMode::SI) ? deck.temperature_scale : 1.0;
-    const double temp_offset = (deck.unit_mode == UnitMode::SI)
-        ? (deck.reference_temperature - deck.temperature_scale) : 0.0;
+    const double temp_scale = deck.resolved_temp_scale();
+    const double temp_offset = deck.resolved_temp_offset();
+    const double inv_sound_speed = 1.0 / deck.sound_speed_lbm();
+    const double ambient_T_lu = deck.ambient_temperature_lbm();
 
     // Preprocess-only grid/voxelization preview mode (--preview-grid)
     if (!controller.preview_grid_output().empty()) {
@@ -4163,12 +4240,12 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
             (next_step == deck.resolved_steps || (next_step % stopping_stride) == 0u);
         const bool sync_decision_now = (decision_stride <= 1u) ||
             (next_step == 1u) || (next_step == deck.resolved_steps) ||
-            ((next_step % decision_stride) == 0u) || stop_due ||
+            ((next_step % decision_stride) == 0u) || stop_due || controller.telemetry_step_due(next_step) ||
             pending_snapshot || pending_live_preview;
         StepSyncDecision step_dec;
         if (sync_decision_now) {
             if (coollbm::mpi_is_root()) {
-                const bool t_due = controller.telemetry_due(next_step == deck.resolved_steps);
+                const bool t_due = controller.telemetry_due(next_step, next_step == deck.resolved_steps);
                 const bool lp_due = !need_unsteady && !pending_snapshot &&
                     (pending_live_preview || (controller.live_field_due(false) && !io_worker.is_busy()));
                 step_dec.telemetry_now = t_due ? 1u : 0u;
@@ -4288,6 +4365,13 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
             bool any_reaction = false;
             double fx_si = 0.0, fy_si = 0.0, fz_si = 0.0;
             double mx_si = 0.0, my_si = 0.0, mz_si = 0.0;
+            bool any_breakdown = false;
+            double fx_p = 0.0, fy_p = 0.0, fz_p = 0.0, mx_p = 0.0, my_p = 0.0, mz_p = 0.0;
+            double fx_f = 0.0, fy_f = 0.0, fz_f = 0.0, mx_f = 0.0, my_f = 0.0, mz_f = 0.0;
+            double raw[6] = {};
+            double gap[6] = {};
+            double fx_m = 0.0, fy_m = 0.0, fz_m = 0.0, mx_m = 0.0, my_m = 0.0, mz_m = 0.0;
+            double wm_alpha_sum = 0.0, wm_cell_count = 0.0, wm_yplus_sum = 0.0, wm_area_si = 0.0;
 
             for (std::size_t li = 0u; li < levels.size(); ++li) {
                 auto& lv = levels[li];
@@ -4306,7 +4390,7 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
                     if (lm.has_temperature) {
                         any_temp = true;
                         sum_T_vol += lm.sum_T * dv;
-                        sum_rho_T_vol += (lm.sum_rho_T - lm.sum_rho) * temp_scale * rho_si_factor * dv;
+                        sum_rho_T_vol += (lm.sum_rho_T - ambient_T_lu * lm.sum_rho) * temp_scale * rho_si_factor * dv;
                         if (lm.min_T < min_T_lu) min_T_lu = lm.min_T;
                         if (lm.max_T > max_T_lu) max_T_lu = lm.max_T;
                     }
@@ -4316,8 +4400,9 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
                     const double torque_scale_l = force_scale_l * dx_l;
                     const coollbm::SlidingLrfBridge* sbr = (lv.plan.lrf.enabled && li > 0u)
                         ? scheduler.sliding_bridge(li - 1u) : nullptr;
-                    auto add_reaction = [&](const float3& f_lu, const float3& t_lu) {
-                        any_reaction = true;
+                    auto add_reaction_to = [&](const auto& f_lu, const auto& t_lu,
+                                               double& out_fx, double& out_fy, double& out_fz,
+                                               double& out_mx, double& out_my, double& out_mz) {
                         const double lf_x = static_cast<double>(f_lu.x) * force_scale_l;
                         const double lf_y = static_cast<double>(f_lu.y) * force_scale_l;
                         const double lf_z = static_cast<double>(f_lu.z) * force_scale_l;
@@ -4345,23 +4430,47 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
                             const double rx = aero_basis.moment_center[0] - cx;
                             const double ry = aero_basis.moment_center[1] - cy;
                             const double rz = aero_basis.moment_center[2] - cz;
-                            fx_si += flx; fy_si += fly; fz_si += flz;
-                            mx_si += tlx - (ry * flz - rz * fly);
-                            my_si += tly - (rz * flx - rx * flz);
-                            mz_si += tlz - (rx * fly - ry * flx);
+                            out_fx += flx; out_fy += fly; out_fz += flz;
+                            out_mx += tlx - (ry * flz - rz * fly);
+                            out_my += tly - (rz * flx - rx * flz);
+                            out_mz += tlz - (rx * fly - ry * flx);
                         } else {
                             const double rx = aero_basis.moment_center[0] - ox_l;
                             const double ry = aero_basis.moment_center[1] - oy_l;
                             const double rz = aero_basis.moment_center[2] - oz_l;
-                            fx_si += lf_x; fy_si += lf_y; fz_si += lf_z;
-                            mx_si += lt_x - (ry * lf_z - rz * lf_y);
-                            my_si += lt_y - (rz * lf_x - rx * lf_z);
-                            mz_si += lt_z - (rx * lf_y - ry * lf_x);
+                            out_fx += lf_x; out_fy += lf_y; out_fz += lf_z;
+                            out_mx += lt_x - (ry * lf_z - rz * lf_y);
+                            out_my += lt_y - (rz * lf_x - rx * lf_z);
+                            out_mz += lt_z - (rx * lf_y - ry * lf_x);
                         }
+                    };
+                    auto add_reaction = [&](const auto& f_lu, const auto& t_lu) {
+                        any_reaction = true;
+                        add_reaction_to(f_lu, t_lu, fx_si, fy_si, fz_si, mx_si, my_si, mz_si);
                     };
                     if (lv.solver->has_curved_walls()) {
                         const auto cw = lv.solver->curved_walls()->reaction();
-                        if (cw.valid) add_reaction(cw.force_lu, cw.torque_lu);
+                        if (cw.valid) {
+                            add_reaction(cw.force_lu, cw.torque_lu);
+                            if (cw.has_breakdown) {
+                                any_breakdown = true;
+                                add_reaction_to(cw.force_pressure_lu, cw.torque_pressure_lu,
+                                                fx_p, fy_p, fz_p, mx_p, my_p, mz_p);
+                                add_reaction_to(cw.force_friction_lu, cw.torque_friction_lu,
+                                                fx_f, fy_f, fz_f, mx_f, my_f, mz_f);
+                                if (deck.curved_wall.friction_length_m > 0.0f)
+                                    add_reaction_to(cw.force_friction_raw_lu, cw.torque_friction_raw_lu,
+                                                    raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]);
+                                add_reaction_to(cw.force_mem_lu, cw.torque_mem_lu,
+                                                fx_m, fy_m, fz_m, mx_m, my_m, mz_m);
+                                add_reaction_to(cw.force_gap_lu, cw.torque_gap_lu,
+                                                gap[0], gap[1], gap[2], gap[3], gap[4], gap[5]);
+                                wm_alpha_sum += cw.wm_alpha_sum;
+                                wm_cell_count += cw.wm_cell_count;
+                                wm_yplus_sum += cw.wm_yplus_sum;
+                                wm_area_si += cw.wm_area_lu * (dx_l * dx_l);
+                            }
+                        }
                     }
                     if (lv.solver->has_rotating_voxels()) {
                         const auto rv = lv.solver->rotating_voxels()->reaction();
@@ -4380,7 +4489,7 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
                 sample.max_u = max_u_lu * u_si_factor;
                 sample.mean_u = mean_u_lu * u_si_factor;
                 sample.rms_u = std::sqrt(std::max(0.0, sum_u2_vol / vol_sum)) * u_si_factor;
-                sample.max_mach = max_u_lu * std::sqrt(3.0);
+                sample.max_mach = max_u_lu * inv_sound_speed;
                 sample.fluid_mass = mass_sum;
                 sample.mean_rho = mass_sum / vol_sum;
                 sample.rho_dev_rms = std::sqrt(std::max(0.0, sum_rho_dev2_vol / vol_sum)) * rho_si_factor;
@@ -4429,6 +4538,22 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
                     sample.cm_x = mx_si / aero_basis.q_inf_area_len;
                     sample.cm_y = my_si / aero_basis.q_inf_area_len;
                     sample.cm_z = mz_si / aero_basis.q_inf_area_len;
+                    if (any_breakdown) {
+                        sample.has_force_breakdown = true;
+                        sample.force_pressure_x = fx_p; sample.force_pressure_y = fy_p; sample.force_pressure_z = fz_p;
+                        sample.torque_pressure_x = mx_p; sample.torque_pressure_y = my_p; sample.torque_pressure_z = mz_p;
+                        sample.force_friction_x = fx_f; sample.force_friction_y = fy_f; sample.force_friction_z = fz_f;
+                        sample.torque_friction_x = mx_f; sample.torque_friction_y = my_f; sample.torque_friction_z = mz_f;
+                        sample.has_raw_friction = deck.curved_wall.friction_length_m > 0.0f;
+                        if (sample.has_raw_friction) std::copy_n(raw, 6, sample.raw_friction);
+                        std::copy_n(gap, 6, sample.wall_gap);
+                        sample.force_mem_x = fx_m; sample.force_mem_y = fy_m; sample.force_mem_z = fz_m;
+                        sample.torque_mem_x = mx_m; sample.torque_mem_y = my_m; sample.torque_mem_z = mz_m;
+                        sample.wm_cell_count = wm_cell_count;
+                        sample.wm_mean_alpha = (wm_cell_count > 0.0) ? (wm_alpha_sum / wm_cell_count) : 0.0;
+                        sample.wm_mean_yplus = (wm_cell_count > 0.0) ? (wm_yplus_sum / wm_cell_count) : 0.0;
+                        sample.wm_area_si = wm_area_si;
+                    }
                 }
                 for (const auto& p : probes) {
                     if (p.velocities.size() >= 3u) {

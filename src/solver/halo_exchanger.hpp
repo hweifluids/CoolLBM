@@ -34,7 +34,7 @@ public:
 	HaloPort() = default;
 	// `face_capacity` cells of up to `cell_bytes` bytes per face buffer.
 	HaloPort(const gpu::Device& device, FieldSet& fields, index_t face_capacity, uint cell_bytes, ulong t,
-		bool temperature_enabled, bool sgs_velocity_enabled = false);
+		bool temperature_enabled, bool sgs_velocity_enabled = false, bool comp_defect_enabled = false);
 	HaloPort(HaloPort&&) = default;
 	HaloPort& operator=(HaloPort&&) = default;
 

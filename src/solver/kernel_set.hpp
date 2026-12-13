@@ -73,7 +73,8 @@ private:
 	gpu::Launch damping_init_, bake_flag_hints_, sync_sgs_vel_, initialize_, stream_collide_, update_fields_, pressure_bc_, outlet_, free_slip_;
 	ulong cells_ = 0u;
 	bool temperature_ = true, subgrid_ = false, subgrid_vel_grad_ = false, surface_ibm_ = false, moving_solid_voxels_ = false,
-		local_rotating_frame_ = false, has_damping_tables_ = false, has_flag_hints_ = false;
+		local_rotating_frame_ = false, kbc_compressible_ = false, kbc_cubic_correction_ = false,
+		has_damping_tables_ = false, has_flag_hints_ = false;
 	uint init_force_flag_slot_ = 0u;
 	uint stream_write_flag_slot_ = 0u;
 	uint stream_force_flag_slot_ = 0u;

@@ -3,6 +3,7 @@
 #include "deck.hpp"
 #include "core/mesh.hpp"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -64,10 +65,11 @@ bool build_geometries(const CoolLBMDeck& deck,
                       BuiltGeometrySet& out,
                       std::string& error);
 
-// Applies all non-IBM / solid / equilibrium geometries to a uniform solver
-// via GPU voxelization (and optional prescribed solid temperature).
+// Apply each level's geometries on the local subdomains. On a parent level
+// skip meshes wholly contained in the finer region.
 void voxelize_geometries(coollbm::solver::Solver& solver,
                          const CoolLBMDeck& deck,
-                         const BuiltGeometrySet& geometries);
+                         const BuiltGeometrySet& geometries,
+                         const std::function<bool(const BuiltGeometryItem&)>& covered_by_child = {});
 
 } // namespace coollbm::generic
