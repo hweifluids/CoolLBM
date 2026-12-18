@@ -11,6 +11,8 @@
 #include "runner/SolverController.hpp"
 #include "runner/UpdateManager.hpp"
 #include "ui/DesignManagerWidget.hpp"
+#include "ui/PropertyInspectorWidget.hpp"
+#include "ui/SimulationTreeWidget.hpp"
 #include "viz/ColorLegendSystem.hpp"
 #include "viz/ColorMapCatalog.hpp"
 #include "viz/FieldExporter.hpp"
@@ -1446,6 +1448,111 @@ int main(int argc, char* argv[]) {
             expect(FieldFunctionEngine::fieldUnit(QStringLiteral("tls"), aero.deck) == QStringLiteral("m"),
                    "FieldFunctionEngine returns 'm' unit for turbulent length scale (tls)");
         }
+    }
+
+    // 14. Aeroacoustics GUI model, tree, inspector, archive, and ResultCatalog integration
+    {
+        SimulationModel acModel = SimulationModel::createTemplate(CaseTemplateKind::LidDrivenCavity3D);
+        acModel.deck.acoustics.enabled = true;
+        acModel.deck.acoustics.start_step = 50u;
+        acModel.deck.acoustics.sample_stride = 2u;
+        acModel.deck.acoustics.near_field.enabled = true;
+        acModel.deck.acoustics.near_field.field_enabled = true;
+        acModel.deck.acoustics.near_field.roi_enabled = true;
+        acModel.deck.acoustics.near_field.roi_min = {0.2, 0.2, 0.2};
+        acModel.deck.acoustics.near_field.roi_max = {0.8, 0.8, 0.8};
+        coollbm::acoustics::ReceiverSpec mic;
+        mic.name = "nf_mic_1";
+        mic.kind = coollbm::acoustics::ArrayKind::Point;
+        mic.position = {0.5, 0.5, 0.5};
+        mic.co_rotating = true;
+        acModel.deck.acoustics.microphones.push_back(mic);
+
+        acModel.deck.acoustics.fwh.enabled = true;
+        acModel.deck.acoustics.fwh.surface_kind = coollbm::acoustics::FwhSurfaceKind::Box;
+        acModel.deck.acoustics.fwh.surface_type = coollbm::acoustics::FwhSurfaceType::Permeable;
+        acModel.deck.acoustics.fwh.min_corner = {0.25, 0.25, 0.25};
+        acModel.deck.acoustics.fwh.max_corner = {0.75, 0.75, 0.75};
+        acModel.deck.acoustics.fwh.rotating = true;
+        acModel.deck.acoustics.fwh.rotation_center = {0.5, 0.5, 0.5};
+        acModel.deck.acoustics.fwh.rotation_axis = {0.0, 0.0, 1.0};
+        acModel.deck.acoustics.fwh.rpm = 1200.0;
+        coollbm::acoustics::ReceiverSpec obs;
+        obs.name = "ff_ring";
+        obs.kind = coollbm::acoustics::ArrayKind::Circle;
+        obs.center = {0.5, 0.5, 0.5};
+        obs.radius = 5.0;
+        obs.count = 12u;
+        acModel.deck.acoustics.fwh.observers.push_back(obs);
+
+        PlotSpec acPlot;
+        acPlot.id = QStringLiteral("plot_ac_spec");
+        acPlot.name = QStringLiteral("Acoustic Spectrum");
+        acPlot.kind = PlotKind::AcousticSpectrum;
+        acModel.plots.push_back(acPlot);
+
+        const QString wsAc = tempDir.filePath(QStringLiteral("ws_ac"));
+        QDir().mkpath(QDir(wsAc).filePath(QStringLiteral("results/acoustics")));
+        QFile fSum(QDir(wsAc).filePath(QStringLiteral("results/acoustics/case_acoustics_summary.csv")));
+        expect(fSum.open(QIODevice::WriteOnly), "Create acoustics summary stub");
+        fSum.write("kind,group,label,index,x,y,z,angle_deg,samples,mean_p,rms_p,oaspl_db,peak_freq_hz,peak_spl_db\n");
+        fSum.close();
+        QFile fSig(QDir(wsAc).filePath(QStringLiteral("results/acoustics/case_fwh_ff_ring.csv")));
+        expect(fSig.open(QIODevice::WriteOnly), "Create acoustics FWH CSV stub");
+        fSig.write("time,observer_index,x,y,z,angle_deg,valid_coverage,p_total,p_thickness,p_loading\n");
+        fSig.close();
+        QFile fFld(QDir(wsAc).filePath(QStringLiteral("results/acoustics/case_acoustics_field.vtk")));
+        expect(fFld.open(QIODevice::WriteOnly), "Create acoustics field VTK stub");
+        fFld.write("# vtk DataFile Version 3.0\n");
+        fFld.close();
+
+        const QString clbmAc = tempDir.filePath(QStringLiteral("acoustics_case.clbm"));
+        QString acErr;
+        expect(ProjectArchive::saveProject(clbmAc, acModel, wsAc, acErr), "Save acoustics .clbm archive");
+
+        SimulationModel loadedAc;
+        QString extractedAc;
+        std::unique_ptr<QLockFile> lockAc;
+        expect(ProjectArchive::loadProject(clbmAc, tempDir.filePath(QStringLiteral("cache_ac")), loadedAc, extractedAc, lockAc, acErr),
+               "Load acoustics .clbm archive");
+        expect(loadedAc.deck.acoustics.enabled && loadedAc.deck.acoustics.fwh.enabled &&
+               loadedAc.deck.acoustics.microphones.size() == 1u &&
+               loadedAc.deck.acoustics.microphones[0].co_rotating &&
+               loadedAc.deck.acoustics.fwh.rotating &&
+               std::abs(loadedAc.deck.acoustics.fwh.rpm - 1200.0) < 1e-6 &&
+               loadedAc.deck.acoustics.fwh.observers.size() == 1u,
+               "Acoustics + rotating-machinery FWH config round-tripped cleanly through .clbm archive");
+
+        SimulationTreeWidget acTree;
+        acTree.rebuildFromModel(loadedAc);
+        const QStringList keys = acTree.allNodeKeys();
+        expect(keys.contains(QStringLiteral("solver.acoustics")) &&
+               keys.contains(QStringLiteral("acoustics.near_field")) &&
+               keys.contains(QStringLiteral("acoustics.fwh")) &&
+               keys.contains(QStringLiteral("acoustics.mic:0")) &&
+               keys.contains(QStringLiteral("acoustics.observer:0")),
+               "SimulationTreeWidget exposes full Aeroacoustics hierarchy");
+
+        PropertyInspectorWidget acInsp;
+        for (const QString& k : {QStringLiteral("solver.acoustics"),
+                                 QStringLiteral("acoustics.near_field"),
+                                 QStringLiteral("acoustics.fwh"),
+                                 QStringLiteral("acoustics.mic:0"),
+                                 QStringLiteral("acoustics.observer:0")}) {
+            acInsp.inspectNode(k, loadedAc);
+            expect(acInsp.currentNodeKey() == k, ("PropertyInspector inspected " + k).toStdString().c_str());
+        }
+
+        ResultCatalog acCat;
+        expect(acCat.loadFromDirectory(QDir(extractedAc).filePath(QStringLiteral("results"))),
+               "ResultCatalog indexes acoustics/ results directory");
+        expect(!acCat.acousticsSignalCsvEntries().isEmpty() && !acCat.acousticsSummaryCsvPath().isEmpty(),
+               "ResultCatalog discovers acoustics signal and summary CSVs");
+        expect(acCat.fieldEntries().size() >= 1,
+               "ResultCatalog exposes acoustics_field.vtk as a loadable 3D field");
+
+        lockAc.reset();
+        expect(ProjectArchive::removeOwnedCacheDirectory(extractedAc), "Cleaned up acoustics archive workspace");
     }
 
     if (gFailures == 0) {

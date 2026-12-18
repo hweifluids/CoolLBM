@@ -92,6 +92,10 @@ struct LiveTelemetrySample {
     bool has_raw_friction = false;
     double raw_friction[6] = {}; // force and torque before transition correction
     double wall_gap[6] = {}; // kinetic reaction minus the curved-wall stress estimate
+    bool has_wall_gap_terms = false;
+    double wall_gap_terms[4][6] = {}; // same origin, frame and units as wall_gap
+    double wall_midpoint_pressure[6] = {};
+    double wall_control_volume[4][6] = {};
 
     // SGS eddy viscosity diagnostics
     bool has_sgs = false;

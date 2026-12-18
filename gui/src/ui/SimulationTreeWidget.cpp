@@ -516,6 +516,17 @@ void SimulationTreeWidget::rebuildFromModel(const SimulationModel& model, const 
     if (model.deck.particles.enabled) {
         makeNode(modelsNode, QStringLiteral("Lagrangian Multiphase"), QStringLiteral("solver.particles"), ic(GlyphId::Particles));
     }
+    if (model.deck.acoustics.enabled) {
+        QString acLabel = QStringLiteral("Aeroacoustics");
+        if (model.deck.acoustics.near_field.enabled && model.deck.acoustics.fwh.enabled) {
+            acLabel = QStringLiteral("Aeroacoustics (Near-Field + FWH)");
+        } else if (model.deck.acoustics.fwh.enabled) {
+            acLabel = QStringLiteral("Aeroacoustics (Far-Field FWH)");
+        } else if (model.deck.acoustics.near_field.enabled) {
+            acLabel = QStringLiteral("Aeroacoustics (Near-Field Direct)");
+        }
+        makeNode(modelsNode, acLabel, QStringLiteral("solver.acoustics"), ic(GlyphId::Monitor));
+    }
     makeNode(physRoot, QStringLiteral("Reference Values"), QStringLiteral("continua.units"), ic(GlyphId::Settings));
     makeNode(physRoot, QStringLiteral("Initial Conditions"), QStringLiteral("continua.initial"), ic(GlyphId::Physics));
 
@@ -569,6 +580,23 @@ void SimulationTreeWidget::rebuildFromModel(const SimulationModel& model, const 
     makeNode(solvRoot, QStringLiteral("LBM Time-Marching"), QStringLiteral("solver.time"), ic(GlyphId::Solver));
     makeNode(solvRoot, QStringLiteral("Field Mean & Turbulence"), QStringLiteral("solver.stats"), ic(GlyphId::Monitor));
     makeNode(solvRoot, QStringLiteral("Lagrangian Particles"), QStringLiteral("solver.particles"), ic(GlyphId::Particles));
+    auto* acNode = makeNode(solvRoot, QStringLiteral("Aeroacoustics"), QStringLiteral("solver.acoustics"), ic(GlyphId::Monitor));
+    auto* nfNode = makeNode(acNode, QStringLiteral("Near-Field Direct Resolution"), QStringLiteral("acoustics.near_field"), ic(GlyphId::Probe));
+    for (int i = 0; i < static_cast<int>(model.deck.acoustics.microphones.size()); ++i) {
+        const auto& m = model.deck.acoustics.microphones[static_cast<std::size_t>(i)];
+        const QString mLabel = m.name.empty() ? QStringLiteral("Mic %1").arg(i + 1) : QString::fromStdString(m.name);
+        makeNode(nfNode,
+                 QStringLiteral("%1 (%2)").arg(mLabel, QString::fromLatin1(coollbm::acoustics::array_kind_name(m.kind))),
+                 QStringLiteral("acoustics.mic:%1").arg(i), ic(GlyphId::Probe));
+    }
+    auto* fwhNode = makeNode(acNode, QStringLiteral("Far-Field FWH Analogy"), QStringLiteral("acoustics.fwh"), ic(GlyphId::Isosurface));
+    for (int i = 0; i < static_cast<int>(model.deck.acoustics.fwh.observers.size()); ++i) {
+        const auto& o = model.deck.acoustics.fwh.observers[static_cast<std::size_t>(i)];
+        const QString oLabel = o.name.empty() ? QStringLiteral("Observer %1").arg(i + 1) : QString::fromStdString(o.name);
+        makeNode(fwhNode,
+                 QStringLiteral("%1 (%2)").arg(oLabel, QString::fromLatin1(coollbm::acoustics::array_kind_name(o.kind))),
+                 QStringLiteral("acoustics.observer:%1").arg(i), ic(GlyphId::Monitor));
+    }
     makeNode(solvRoot, QStringLiteral("Auto-Save & Export"), QStringLiteral("solver.output"), ic(GlyphId::SaveProject));
 
     // 6. Stopping Criteria
@@ -925,6 +953,10 @@ void SimulationTreeWidget::onContextMenu(const QPoint& pos) {
         np->addAction(QStringLiteral("Aerodynamic Forces"), this, [this]() { emit newPlotRequested(QStringLiteral("Aerodynamic Forces")); });
         np->addAction(QStringLiteral("Energy && Mass"), this, [this]() { emit newPlotRequested(QStringLiteral("Energy & Mass")); });
         np->addAction(QStringLiteral("XY Plot (Line Profile)"), this, [this]() { emit newPlotRequested(QStringLiteral("XY Plot")); });
+        np->addSeparator();
+        np->addAction(QStringLiteral("Acoustic Signal p'(t)"), this, [this]() { emit newPlotRequested(QStringLiteral("Acoustic Signal")); });
+        np->addAction(QStringLiteral("Acoustic Spectrum SPL (dB)"), this, [this]() { emit newPlotRequested(QStringLiteral("Acoustic Spectrum")); });
+        np->addAction(QStringLiteral("Acoustic Directivity OASPL"), this, [this]() { emit newPlotRequested(QStringLiteral("Acoustic Directivity")); });
         if (key == QStringLiteral("monitors.root")) {
             auto* prSub = menu.addMenu(QStringLiteral("New Probe"));
             prSub->addAction(QStringLiteral("Point Probe"), this, [this]() { emit addProbeRequested(false); });
@@ -940,6 +972,31 @@ void SimulationTreeWidget::onContextMenu(const QPoint& pos) {
                 menu.addSeparator();
                 menu.addAction(QStringLiteral("Delete"), this, [this, pid]() { emit deletePlotRequested(pid); });
             }
+        }
+    } else if (key == QStringLiteral("solver.acoustics") || key == QStringLiteral("acoustics.near_field") ||
+               key == QStringLiteral("acoustics.fwh") || key.startsWith(QStringLiteral("acoustics.mic:")) ||
+               key.startsWith(QStringLiteral("acoustics.observer:"))) {
+        auto* micMenu = menu.addMenu(QStringLiteral("Add Near-Field Microphone"));
+        micMenu->addAction(QStringLiteral("Point Microphone"), this, [this]() { emit addAcousticMicrophoneRequested(QStringLiteral("Point")); });
+        micMenu->addAction(QStringLiteral("Linear Mic Array"), this, [this]() { emit addAcousticMicrophoneRequested(QStringLiteral("Line")); });
+        micMenu->addAction(QStringLiteral("Circular / Polar Mic Array"), this, [this]() { emit addAcousticMicrophoneRequested(QStringLiteral("Circle")); });
+        auto* obsMenu = menu.addMenu(QStringLiteral("Add Far-Field FWH Observer"));
+        obsMenu->addAction(QStringLiteral("Point Observer"), this, [this]() { emit addAcousticObserverRequested(QStringLiteral("Point")); });
+        obsMenu->addAction(QStringLiteral("Linear Observer Array"), this, [this]() { emit addAcousticObserverRequested(QStringLiteral("Line")); });
+        obsMenu->addAction(QStringLiteral("Circular Directivity Ring"), this, [this]() { emit addAcousticObserverRequested(QStringLiteral("Circle")); });
+        menu.addSeparator();
+        auto* plotMenu = menu.addMenu(QStringLiteral("New Acoustic Plot"));
+        plotMenu->addAction(QStringLiteral("Acoustic Signal p'(t)"), this, [this]() { emit newPlotRequested(QStringLiteral("Acoustic Signal")); });
+        plotMenu->addAction(QStringLiteral("Acoustic Spectrum SPL (dB)"), this, [this]() { emit newPlotRequested(QStringLiteral("Acoustic Spectrum")); });
+        plotMenu->addAction(QStringLiteral("Acoustic Directivity OASPL"), this, [this]() { emit newPlotRequested(QStringLiteral("Acoustic Directivity")); });
+        if (key.startsWith(QStringLiteral("acoustics.mic:"))) {
+            menu.addSeparator();
+            const int idx = key.mid(14).toInt();
+            menu.addAction(QStringLiteral("Delete Microphone"), this, [this, idx]() { emit removeAcousticMicrophoneRequested(idx); });
+        } else if (key.startsWith(QStringLiteral("acoustics.observer:"))) {
+            menu.addSeparator();
+            const int idx = key.mid(19).toInt();
+            menu.addAction(QStringLiteral("Delete Observer"), this, [this, idx]() { emit removeAcousticObserverRequested(idx); });
         }
     } else if (key == QStringLiteral("tools.colormaps")) {
         menu.addAction(QStringLiteral("Edit Color Maps..."), this, &SimulationTreeWidget::editColorMapsRequested);

@@ -25,7 +25,8 @@ struct CurvedWallCellDeviceDesc {
   uint link_begin;
   ushort link_count;
   ushort body_index;
-  uint probe_count;
+  ushort probe_count;
+  ushort balance_index;
   uint flags;
   float probe_weights[8];
   ulong probe_cells[8];
@@ -111,12 +112,23 @@ __device__ __forceinline__ float3 cw_eval_tangential_vel(const CurvedWallBodyDev
 }
 
 #ifdef KBC_COMPRESSIBLE
+// On a curved moving surface a single fluid node can see different
+// facet tangents. Use the same impact normal for velocity and work.
+__device__ __forceinline__ float3 cw_motion_normal(const CurvedWallCellDeviceDesc &desc,
+                                                   const float3 *link_normal, const uint lid, const bool moving) {
+  if (moving && (desc.flags & 16u) != 0u) {
+    const float3 normal = link_normal[lid];
+    if (normal.x != 0.f || normal.y != 0.f || normal.z != 0.f) return normal;
+  }
+  return make_float3(desc.nx, desc.ny, desc.nz);
+}
+
 // Use the final reflected populations, including slip projection and clipping.
 // In the wall frame an impermeable adiabatic link exchanges only momentum.
 // Its lab-frame work is wall velocity dotted with the impulse on the fluid.
 __device__ __forceinline__ void cw_balance_link(float &mass, float &energy, const float f_out, const float f_in,
                                                 const float g_out, const float g_in, const uchar neighbor,
-                                                const CurvedWallBodyDeviceState &body, const CurvedWallCellDeviceDesc &desc,
+                                                const CurvedWallBodyDeviceState &body, const float3 wall_n,
                                                 const float gx, const float gy, const float gz, const uint d, const uchar q_byte) {
   mass += f_out - f_in;
   constexpr uchar iso = CELL_SOLID | CELL_THERMAL;
@@ -125,7 +137,7 @@ __device__ __forceinline__ void cw_balance_link(float &mass, float &energy, cons
   if ((body.flags & 1u) == 0u) return;
   const float q = (float)q_byte * (1.0f / 255.0f);
   const float cx = (float)vel_cx(d), cy = (float)vel_cy(d), cz = (float)vel_cz(d);
-  const float3 uw = cw_eval_tangential_vel(body, gx + q * cx, gy + q * cy, gz + q * cz, desc.nx, desc.ny, desc.nz);
+  const float3 uw = cw_eval_tangential_vel(body, gx + q * cx, gy + q * cy, gz + q * cz, wall_n.x, wall_n.y, wall_n.z);
   const float work = -(f_out + f_in) * fmaf(cx, uw.x, fmaf(cy, uw.y, cz * uw.z));
   energy = fmaf(2.0f * kcfg::kbc_inv_twoE0, work, energy);
 }
@@ -212,6 +224,60 @@ extern "C" __global__ void coollbm_curved_wall_clear_wall_adj(uchar *__restrict_
   flags[n] = fl;
 }
 
+struct WallProbe {
+  ulong cell;
+  float nx, ny, nz, height, z0, weight;
+};
+static_assert(sizeof(WallProbe) == 32, "Wall probe ABI mismatch");
+
+#ifdef KBC_COMPRESSIBLE
+// A probe can be several sites away from the cut. In a parallel shear
+// layer the inner wall-law stress has to pass through this layer too.
+// Let the incoming off-diagonal stress determine how much of the
+// equilibrium gradient the outer layer has actually developed.
+__device__ __forceinline__ float cw_probe_viscosity(const WallProbe p, const float *f, const float rho,
+                                                   const float ux, const float uy,
+                                                   const float uz, const float nu, const float kappa, const float cr) {
+  const float un = fmaf(p.nx, ux, fmaf(p.ny, uy, p.nz*uz));
+  const float tx = ux - un*p.nx, ty = uy - un*p.ny, tz = uz - un*p.nz;
+  const float ut = sqrtf(fmaf(tx, tx, fmaf(ty, ty, tz*tz)));
+  if (!(ut > 1.e-12f && ut <= kcfg::kbc_u_max && nu > 0.f)) return 0.f;
+  const float y = p.height;
+  const float tau = p.z0 > 0.f ? kappa*ut/log1pf(y/p.z0) : cw_solve_utau_smooth(ut, y, nu, kappa, cr);
+  const float band = fabsf(p.nx) + fabsf(p.ny) + fabsf(p.nz);
+  const float alpha = clamp_val((0.5f*band*tau/nu - 3.f)*0.1f, 0.f, 1.f);
+  if (alpha == 0.f) return 0.f;
+  // The donor is outside the cut-cell band. At this location the
+  // equilibrium stress acts on the local derivative of the profile.
+  const float shear = tau*tau;
+  const float slope = p.z0 > 0.f ? tau/(kappa*(y + p.z0)) :
+                      (shear/nu)*cw_reichardt_duplus_dyp(y*tau/nu, kappa, cr);
+  const float target = shear/fmaxf(slope, 1.e-16f);
+  if (!(target > nu && rho > 0.f)) return 0.f;
+  // The reference tensor is isotropic. Its n,t contraction vanishes.
+  // In simple shear the pre-collision non-equilibrium moment divided
+  // by -rho is (T/2 + nu_eff) dU_t/dn, including lattice time centering.
+  float stress = 0.f;
+#pragma unroll
+  for (uint q = 1u; q < 27u; q += 2u) {
+    const float cn = vel_cx(q)*p.nx + vel_cy(q)*p.ny + vel_cz(q)*p.nz;
+    const float ct = vel_cx(q)*tx + vel_cy(q)*ty + vel_cz(q)*tz;
+    stress = fmaf(f[q] + f[q+1u], cn * ct, stress);
+  }
+  const float scale = kbc_comp_wall_pressure(f, rho, ux*ux + uy*uy + uz*uz)/rho;
+  const float shear_rate = (un*ut - stress/(rho*ut))/(0.5f*scale + target);
+  // Compare normal transport of tangential momentum and kinetic
+  // energy with wall shear and the shear production integrated
+  // over the probe height. Both ratios vanish in parallel flow.
+  const float advect = un * ut / fmaxf(shear, 1.e-16f);
+  const float energy = advect * (0.5f*ut) / fmaxf(slope*y, 1.e-16f);
+  const float transport = advect*energy;
+  const float square = transport*transport;
+  return alpha * clamp_val(shear_rate/slope, 0.f, 1.f) * (target - nu) /
+         fmaf(square, square, 1.f);
+}
+#endif
+
 // Pass 0 (wall-model mode): reconstruct (rho, u) directly from fi ONLY on the
 // sparse off-wall probe cells (~0.2% of grid) so bulk stream_collide keeps
 // step_writes_macros = false.
@@ -219,13 +285,22 @@ extern "C" __global__ void coollbm_curved_wall_update_probes(const ddf_elem_t *_
                                                              float *__restrict__ rho,
                                                              float *__restrict__ u,
                                                              const uchar *__restrict__ flags,
-                                                             const ulong *__restrict__ probe_list,
+                                                             const WallProbe *__restrict__ probe_list,
                                                              const ulong probe_count,
-                                                             const ulong t) {
+                                                             const ulong t
+#ifdef KBC_COMPRESSIBLE
+                                                             , float *__restrict__ viscosity,
+                                                             const float nu, const float kappa, const float cr
+#endif
+                                                             ) {
   const ulong i = linear_tid();
   if (i >= probe_count)
     return;
-  const cell_idx_t n = (cell_idx_t)probe_list[i];
+  const WallProbe probe = probe_list[i];
+  const cell_idx_t n = (cell_idx_t)probe.cell;
+#ifdef KBC_COMPRESSIBLE
+  viscosity[n] = 0.f;
+#endif
   const uchar fl = flags[n];
   const uchar bo = fl & CELL_BOUNDARY_MASK;
   if (bo == CELL_SOLID || bo == CELL_EQUILIBRIUM || (fl & CELL_MASKED) != 0u)
@@ -247,6 +322,10 @@ extern "C" __global__ void coollbm_curved_wall_update_probes(const ddf_elem_t *_
   }
   float rhon, uxn, uyn, uzn;
   reconstruct_moments(fhn, &rhon, &uxn, &uyn, &uzn);
+#ifdef KBC_COMPRESSIBLE
+  if (probe.weight > 0.f && probe.height > 0.25f && bo == 0u)
+    viscosity[n] = cw_probe_viscosity(probe, fhn, rhon, uxn, uyn, uzn, nu, kappa, cr);
+#endif
   rho[(ulong)n] = rhon;
   u[(ulong)n] = uxn;
   u[(ulong)kcfg::cells + (ulong)n] = uyn;
@@ -281,6 +360,129 @@ __device__ __forceinline__ void cw_add_load(double *r, double x, double y, doubl
   atomicAdd(r + 5, x * fy - y * fx);
 }
 
+#ifdef KBC_COMPRESSIBLE
+// The two ends of a one-sided pressure difference can have different GPU
+// owners. Reduce precomputed signed coefficients on the owning GPU before
+// the reflection stage alters any populations. No second halo is needed.
+struct CurvedPressureNode {
+  ulong cell;
+  float moment[6];
+  uint into, from;
+};
+
+extern "C" __global__ void coollbm_curved_wall_midpoint(const ddf_elem_t *__restrict__ fi,
+                                                       const ddf_elem_t *__restrict__ gi,
+                                                       const CurvedPressureNode *__restrict__ nodes,
+                                                       const ulong count, double *__restrict__ reaction,
+                                                       const ulong t) {
+  const ulong i = linear_tid();
+  if (i >= count) return;
+  const cell_idx_t n = (cell_idx_t)nodes[i].cell;
+  const AxisOffsets o = make_axis_offsets(cell_coord(n));
+  const bool odd = (t & 1ull) != 0ull;
+  float f[27];
+  f[0] = ddf_load(fi, ddf_slot(n, 0u));
+  float sum_g = ddf_load(gi, ddf_slot(n, 0u));
+#pragma unroll
+  for (uint d = 1u; d < 27u; ++d) {
+    f[d] = cw_load_outgoing(fi, n, o, d, odd);
+    sum_g += cw_load_outgoing(gi, n, o, d, odd);
+  }
+  float rho, ux, uy, uz;
+  reconstruct_moments(f, &rho, &ux, &uy, &uz);
+  // Shifted total energy gives the gauge directly, without subtracting
+  // two order-one pressures. The host weights are multiples of 1/72.
+  const float p = kcfg::kbc_T0*sum_g - 0.5f*(kcfg::kbc_gamma-1.f)*rho*(ux*ux + uy*uy + uz*uz);
+#pragma unroll
+  for (int j = 0; j < 6; ++j)
+    atomicAdd(reaction + 58 + j, (double)nodes[i].moment[j] * p / 72.);
+
+  // Outgoing distributions are still intact here, before any reflection.
+  // For each open face combine the two endpoint stresses with equal weight.
+  // Integrate microscopic transfer separately, without using wall reaction.
+  const uint into = nodes[i].into, from = nodes[i].from;
+  float ax = 0.f, ay = 0.f, az = 0.f;
+  double fx = 0., fy = 0., fz = 0.;
+  double mx = 0., my = 0., mz = 0.;
+#pragma unroll
+  for (uint d = 1u; d < 27u; ++d) {
+    const int sign = int((into >> d) & 1u) - int((from >> d) & 1u);
+    const float a = (float)(sign * (d < 7u ? 16 : d < 19u ? 4 : 1));
+    ax += a*vel_cx(d); ay += a*vel_cy(d); az += a*vel_cz(d);
+    const double m = sign*f[d];
+    fx += m*vel_cx(d); fy += m*vel_cy(d); fz += m*vel_cz(d);
+    mx += (double)f[d]*vel_cx(d); my += (double)f[d]*vel_cy(d); mz += (double)f[d]*vel_cz(d);
+  }
+  const uint3 xyz = cell_coord(n);
+  const double x = (int)xyz.x + kcfg::origin_x;
+  const double y = (int)xyz.y + kcfg::origin_y;
+  const double z = (int)xyz.z + kcfg::origin_z;
+  const double dp = (double)p/72.;
+  const double adv = (double)rho*(ax*ux + ay*uy + az*uz)/72.;
+  cw_add_load(reaction+64, x, y, z, dp*ax, dp*ay, dp*az);
+  cw_add_load(reaction+70, x, y, z, adv*ux, adv*uy, adv*uz);
+  cw_add_load(reaction+76, x, y, z, fx, fy, fz);
+  if (from & 1u)
+    cw_add_load(reaction+82, x, y, z, mx, my, mz);
+
+  // A particle arriving in the band after periodic streaming has lever
+  // arm r+c+shift. The c term is parallel to its momentum. The shift
+  // matters even for a link with both ends in the band, and only at an
+  // actual global seam (never an internal GPU or MPI partition).
+  const int nx = kcfg::global_nx, ny = kcfg::global_ny, nz = kcfg::global_nz;
+  if (into && (x == 0 || y == 0 || z == 0 || x == nx-1 || y == ny-1 || z == nz-1)) {
+    double tx = 0., ty = 0., tz = 0.;
+#pragma unroll
+    for (uint d = 1u; d < 27u; ++d) {
+      const int cx = vel_cx(d), cy = vel_cy(d), cz = vel_cz(d);
+      const int sx = int(x)+cx < 0 ? nx : int(x)+cx >= nx ? -nx : 0;
+      const int sy = int(y)+cy < 0 ? ny : int(y)+cy >= ny ? -ny : 0;
+      const int sz = int(z)+cz < 0 ? nz : int(z)+cz >= nz ? -nz : 0;
+      const double a = (into >> d) & 1u ? f[d] : 0.;
+      tx += (sy*cz - sz*cy)*a;
+      ty += (sz*cx - sx*cz)*a;
+      tz += (sx*cy - sy*cx)*a;
+    }
+    atomicAdd(reaction+79,tx);
+    atomicAdd(reaction+80,ty);
+    atomicAdd(reaction+81,tz);
+  }
+}
+
+// Split the momentum-balance discrepancy without using the measured gap as
+// an input. Keep this loop off the reflection path on unsampled steps.
+__device__ __noinline__ void cw_sample_flux(double *parts, const CurvedWallCellDeviceDesc &desc,
+                                            const float gx, const float gy, const float gz,
+                                            const float rho, const float temp, const float3 u,
+                                            const float alpha, const uchar *dirs,
+                                            const float *outgoing, const float *reflected) {
+  const float un = fmaf(u.x, desc.nx, fmaf(u.y, desc.ny, u.z * desc.nz));
+  const auto tangent = make_kbc_comp_context(rho, u.x - un*desc.nx, u.y - un*desc.ny, u.z - un*desc.nz, temp);
+  const auto local = make_kbc_comp_context(rho, u.x, u.y, u.z, temp);
+  float3 sum[4] = {};
+  for (uint k = 0u; k < desc.link_count; ++k) {
+    const uint d = dirs[k], r = cw_opposite_dir(d);
+    const float iso = 2.0f * (rho*kbc_comp_rest_weight_T(d, temp) - kbc_comp_rest_weight(d));
+    const float pt = kbc_comp_feq_shifted_q(tangent, d) + kbc_comp_feq_shifted_q(tangent, r);
+    const float ed = kbc_comp_feq_shifted_q(local, d), er = kbc_comp_feq_shifted_q(local, r);
+    const float flux[4] = {
+        iso - 6.0f * (rho*temp - kcfg::kbc_T0) * mom_weight(d),
+        pt - iso, (ed + er) - pt, (outgoing[k] - ed) + (reflected[k] - er)};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      sum[j].x = fmaf(vel_cx(d), flux[j], sum[j].x);
+      sum[j].y = fmaf(vel_cy(d), flux[j], sum[j].y);
+      sum[j].z = fmaf(vel_cz(d), flux[j], sum[j].z);
+    }
+  }
+  // The sublayer already accounts for (1-alpha)*(J-P). The host subtracts
+  // the modeled shear at its own moment arm, including any transition model.
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    cw_add_load(parts + 6*j, gx, gy, gz, alpha*sum[j].x, alpha*sum[j].y, alpha*sum[j].z);
+}
+#endif
+
 // Pass 1 reads the streaming populations and stages reflected links. Only the
 // owning cell uses its zero-velocity slots, so their update needs no halo read.
 extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ fi,
@@ -304,7 +506,10 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
                                                        ,
                                                        ddf_elem_t *__restrict__ gi,
                                                        float *__restrict__ link_g_new,
-                                                       double *__restrict__ wall_balance
+                                                       double *__restrict__ wall_balance,
+                                                       float *__restrict__ curved_wall_viscosity,
+                                                       const float3 *__restrict__ link_normal,
+                                                       const uint sample_flux
 #endif
 ) {
   const ulong i = linear_tid();
@@ -315,6 +520,9 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
   const cell_idx_t n = (cell_idx_t)desc.cell;
   const uchar fn_cur = flags[n];
   if (surface_pressure != nullptr) surface_pressure[i] = 0.0f;
+#ifdef KBC_COMPRESSIBLE
+  curved_wall_viscosity[n] = 0.0f;
+#endif
   if ((fn_cur & CELL_BOUNDARY_MASK) == CELL_SOLID || (fn_cur & CELL_MASKED) != 0u)
     return;
   const uint3 xyz = cell_coord(n);
@@ -410,13 +618,18 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
 #ifdef KBC_COMPRESSIBLE
       float dg_m = 0.0f;
 #endif
-      const float c_dot_n = fmaf(cx, desc.nx, fmaf(cy, desc.ny, cz * desc.nz));
+#ifdef KBC_COMPRESSIBLE
+      const float3 wall_n = cw_motion_normal(desc, link_normal, lid, body_moving);
+#else
+      const float3 wall_n = make_float3(desc.nx, desc.ny, desc.nz);
+#endif
+      const float c_dot_n = fmaf(cx, wall_n.x, fmaf(cy, wall_n.y, cz * wall_n.z));
       const float b1 = -c_dot_n;
       if (body_moving && c_dot_n < 0.25f) {
         const float mx = gx + q * cx;
         const float my = gy + q * cy;
         const float mz = gz + q * cz;
-        const float3 uw = cw_eval_tangential_vel(body, mx, my, mz, desc.nx, desc.ny, desc.nz);
+        const float3 uw = cw_eval_tangential_vel(body, mx, my, mz, wall_n.x, wall_n.y, wall_n.z);
 #ifdef KBC_COMPRESSIBLE
         const KbcCompContext ctx_m = make_kbc_comp_context(1.0f, uw.x, uw.y, uw.z, kcfg::kbc_T0);
         df_m = scale_q * (kbc_comp_feq_shifted_q(ctx_m, r) - kbc_comp_feq_shifted_q(ctx_m, d));
@@ -476,7 +689,8 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
       link_g_new[lid] = g_bb_local[k];
       const uint dir = (uint)link_dir[lid];
       cw_balance_link(balance_f, balance_g, f_out_local[k], f_new, cw_load_outgoing(gi, n, o, dir, odd_step),
-                      g_bb_local[k], flags[neighbor_cell(o, dir)], body, desc, gx, gy, gz, dir, link_q[lid]);
+                      g_bb_local[k], flags[neighbor_cell(o, dir)], body, cw_motion_normal(desc, link_normal, lid, body_moving),
+                      gx, gy, gz, dir, link_q[lid]);
 #endif
 
       if (reaction != nullptr) {
@@ -551,7 +765,6 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
     }
     float T_loc = kcfg::kbc_T0;
     float g_post[27];
-    float twoH_hat_loc = kcfg::kbc_gamma;
     if (gi != nullptr) {
       g_post[0] = ddf_load(gi, ddf_slot(n, 0u));
       float sum_g = g_post[0];
@@ -564,10 +777,6 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
       const float twoE_loc = kcfg::kbc_twoE0 * (1.0f + sum_g) / fmaxf(rho_loc, 0.25f);
       const float T_cand = 0.5f * (kcfg::kbc_gamma - 1.0f) * (twoE_loc - u2_loc);
       if (isfinite(T_cand)) T_loc = clamp_val(T_cand, 0.04f, 0.90f);
-      // Use local specific total energy 2E/2E0 (not enthalpy 2H/2E0) so virtual
-      // wall-model slip mass residuals at staircase risers preserve local T (dT=0)
-      // instead of injecting +2*T*dm spurious thermal pressure (+7 kPa on risers).
-      twoH_hat_loc = fmaxf(2.0f * kcfg::kbc_cv * T_loc + u2_loc, 0.1f * kcfg::kbc_twoE0) * kcfg::kbc_inv_twoE0;
     } else {
 #pragma unroll
       for (uint d = 0u; d < 27u; ++d) g_post[d] = 0.0f;
@@ -581,8 +790,18 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
     }
 #endif
 
-    // Step 2: Solve Reichardt / rough log-law from off-wall probe velocity and
-    // extrapolate virtual slip velocity u_s(0) at y = 0 along wall tangent t_hat.
+    // Step 2: A traction condition must respond to the velocity of the layer
+    // losing the impulse. A remote probe can keep braking a cell after reversal.
+#ifdef KBC_COMPRESSIBLE
+    const bool planar = (desc.flags & 8u) != 0u;
+    if (planar) {
+      ux_ex = ux_loc;
+      uy_ex = uy_loc;
+      uz_ex = uz_loc;
+    }
+#else
+    constexpr bool planar = false;
+#endif
     const float3 uw = cw_eval_tangential_vel(body, desc.wx, desc.wy, desc.wz, desc.nx, desc.ny, desc.nz);
     const float rux = ux_ex - uw.x;
     const float ruy = uy_ex - uw.y;
@@ -593,7 +812,7 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
     const float tz_raw = ruz - rel_n * desc.nz;
     const float ut_ex = sqrtf(tx_raw * tx_raw + ty_raw * ty_raw + tz_raw * tz_raw);
     const float y_1 = fmaxf(desc.h_n, 0.05f);
-    const float y_ex = fmaxf(desc.y_ex, y_1 + 0.25f);
+    const float y_ex = planar ? y_1 : fmaxf(desc.y_ex, y_1 + 0.25f);
 
     float u_s = 0.0f;
     float utau = 0.0f;
@@ -601,22 +820,56 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
     float alpha_wm = 0.0f;
     float thx = 0.0f, thy = 0.0f, thz = 0.0f;
     const bool confined = (desc.flags & 2u) != 0u;
-    const bool has_probe = (!confined && pcnt > 0u && ut_ex > 1.0e-12f);
-    if (has_probe) {
-      float u_t1 = 0.0f;
+    const bool body_moving = (body.flags & 1u) != 0u;
+#ifdef KBC_COMPRESSIBLE
+    const bool partial = !body_moving && !planar && !confined;
+    const bool smooth_patch = partial && (desc.flags & 32u) == 0u;
+    const uint axis = (desc.flags >> 7u) & 3u;
+#else
+    constexpr bool partial = false;
+    constexpr bool smooth_patch = false;
+    constexpr uint axis = 0u;
+#endif
+    const bool has_sample = !confined && (planar || pcnt > 0u) && ut_ex > 1.0e-12f;
+    const float band_width = fabsf(desc.nx) + fabsf(desc.ny) + fabsf(desc.nz);
+    if (has_sample) {
       if (body.z0_lu > 0.0f) {
         const float denom = log1pf(y_ex / body.z0_lu);
         utau = denom > 1.0e-6f ? (kappa * ut_ex / denom) : 0.0f;
-        u_t1 = fminf(ut_ex, (utau / kappa) * log1pf(y_1 / body.z0_lu));
       } else {
         utau = cw_solve_utau_smooth(ut_ex, y_ex, nu_lbm, kappa, reichardt_cr);
-        const float yp1_tmp = y_1 * utau / nu_lbm;
-        u_t1 = fminf(ut_ex, utau * cw_reichardt_uplus(yp1_tmp, 1.0f / kappa, kappa, reichardt_cr));
       }
       yp1 = (nu_lbm > 0.0f) ? (y_1 * utau / nu_lbm) : 0.0f;
-      alpha_wm = clamp_val((yp1 - 3.0f) * 0.1f, 0.0f, 1.0f);
-      if (lcount >= 2u && lcount <= 14u) {
-        const float u_s_raw = (y_ex * u_t1 - y_1 * ut_ex) / (y_ex - y_1);
+      // For a plane, D3Q27 cuts occupy the band 0 < h <= max(-c.n).
+      // Switch the wall law at the band centre. A switch at each ray's
+      // distance weights the two sides of a stair step differently and
+      // converts tangential equilibrium transport into apparent stress.
+      // Keep the physical y+ for diagnostics and the actual q for reflection.
+      // A complete triplet resolves its common tangent even at a ridge.
+      // The closest point there can be arbitrarily near a lattice node.
+      const float yp_blend = (smooth_patch || axis) ? (yp1 / y_1) * (0.5f * band_width) : yp1;
+      alpha_wm = clamp_val((yp_blend - 3.0f) * 0.1f, 0.0f, 1.0f);
+#ifdef KBC_COMPRESSIBLE
+      if (planar) {
+        // Explicit viscous traction grows like rho*nu*u_t/y. Once it
+        // reaches the equilibrium bounce-back scale rho*T*u_t, use the
+        // no-slip interpolation instead. Near a cut with very small y
+        // the explicit pair exchange can otherwise excite alternating flow.
+        if (nu_lbm < T_loc * y_1) u_s = fminf(ut_ex, 0.85f * kcfg::kbc_u_max);
+      } else
+#endif
+      if (partial || (lcount >= 2u && lcount <= 14u)) {
+        float y_fit = y_1;
+#ifdef KBC_COMPRESSIBLE
+        // Fitting a different log-law intercept at every stair step generates
+        // pressure variations even on a uniform inclined plane. Use a common
+        // one-cell matching height in the log layer. Keep the actual y+ and q.
+        if (!body_moving) y_fit += alpha_wm * (fminf(1.0f, y_ex - 0.25f) - y_1);
+#endif
+        const float u_fit = body.z0_lu > 0.0f
+            ? (utau / kappa) * log1pf(y_fit / body.z0_lu)
+            : utau * cw_reichardt_uplus(y_fit * utau / nu_lbm, 1.0f / kappa, kappa, reichardt_cr);
+        const float u_s_raw = (y_ex * fminf(ut_ex, u_fit) - y_fit * ut_ex) / (y_ex - y_fit);
 #ifdef KBC_COMPRESSIBLE
         u_s = clamp_val(u_s_raw, 0.0f, fminf(0.88f * ut_ex, 0.85f * kcfg::kbc_u_max));
 #else
@@ -629,11 +882,72 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
       thz = tz_raw * inv_ut;
     }
 
-    // Step 3: Build 2nd-order curved Bouzidi populations + Reichardt virtual
-    // tangential slip velocity u_s(0) * t_hat + rigid-body tangential motion.
+#ifdef KBC_COMPRESSIBLE
+    float plane_blend = 0.0f;
+    float3 cross_slip = make_float3(0.f, 0.f, 0.f);
+    // Keep the probe shear and secant viscosity independent of the
+    // instantaneous velocity gradient. The slip cap ensures a positive slope.
+    if (partial && has_sample && alpha_wm > 0.0f && u_s > 0.0f) {
+      const float slope = (ut_ex - u_s) / y_ex;
+      const float nu_secant = utau * utau / slope;
+      curved_wall_viscosity[n] = alpha_wm * fmaxf(0.0f, nu_secant - nu_lbm);
+      if (smooth_patch) {
+        // Each reflected link projects the fitted slip velocity onto its own
+        // entry facet normal below, avoiding STL-tessellation-dependent penalties.
+        // When convex curvature or local overshoot makes the cut-cell velocity
+        // exceed the outer probe, keep the fitted slip monotonically capped at
+        // the outer-probe tangent with zero negative slope so Bouzidi q < 0.5
+        // reflection stays contractive without period-2 even-odd limit cycles.
+        const float along = fmaf(ux_loc, thx, fmaf(uy_loc, thy, uz_loc * thz));
+        const float fit_blend = alpha_wm;
+        // At a smooth near-contact point, regularize the velocity drop
+        // and the interpolation at the same location. The viscous limit
+        // keeps the geometric wall. Only a modeled slip needs a shift.
+        if ((desc.flags & 64u) != 0u) plane_blend = alpha_wm;
+        const float h = fmaf(plane_blend, y_1 - desc.h_n, desc.h_n);
+        // The probe law can predict a full velocity drop before the layer
+        // has developed any gradient. Fit the measured increment over d
+        // and the modeled increment over one projected D3Q27 band. Keep
+        // a fraction of the modeled drop for shear transfer at reflection.
+        const float along_eff = fminf(along, ut_ex);
+        const float d = y_ex - desc.h_n;  // At least 0.25 lu by construction.
+        const float measured = clamp_val((ut_ex - along) / d, 0.0f, slope);
+        // The pair transfer below constrains only one component.
+        // Weight it by its projection along the modeled shear.
+        const float alignment = axis == 1u ? thx : axis == 2u ? thy : axis == 3u ? thz : 0.f;
+        const float vn = fmaf(ux_loc, desc.nx, fmaf(uy_loc, desc.ny, uz_loc * desc.nz));
+        const float flux = vn * along_eff / fmaxf(utau * utau, 1.e-16f);
+        const float span = fmaxf(0.25f, d - 0.5f * band_width);
+        const float inner = span * span / (span * span + band_width * band_width);
+        const float outer = d * d / (d * d + band_width * band_width);
+        const float weight = fmaf(fabsf(alignment) / (1.f + flux * flux), inner - outer, outer);
+        const float shear_fraction = clamp_val(2.0f * nu_secant / T_loc, 0.0f, 1.0f);
+        const float secant_fit = slope + (1.0f - shear_fraction) * weight * (measured - slope);
+        // Before a velocity gradient has developed, the half-way pair
+        // transfers rho*T*delta_u. Its unit-spacing slope for the requested
+        // shear is 2*u_tau^2/T. Resolve the secant only as the measured
+        // increment grows beyond this kinetic scale (including a restart).
+        const float kinetic = 2.0f * utau * utau / T_loc;
+        const float inc = fmaxf(ut_ex - along, 0.0f);
+        const float resolved = inc*inc / fmaxf(fmaf(inc, inc, kinetic*kinetic), 1.e-20f);
+        const float fit = fmaf(resolved, secant_fit - kinetic, kinetic);
+        const float target = clamp_val(along_eff - h * fit, 0.0f, 0.85f * kcfg::kbc_u_max);
+        u_s = fmaf(fit_blend, target - u_s, u_s);
+        // The scalar wall law specifies a drop along the probe velocity.
+        // Removing the orthogonal tangent would impose a second, unmodeled
+        // shear whenever the first layer and probe point in different directions.
+        const float normal = fmaf(ux_loc, desc.nx, fmaf(uy_loc, desc.ny, uz_loc * desc.nz));
+        cross_slip.x = fit_blend * (ux_loc - normal * desc.nx - along * thx);
+        cross_slip.y = fit_blend * (uy_loc - normal * desc.ny - along * thy);
+        cross_slip.z = fit_blend * (uz_loc - normal * desc.nz - along * thz);
+      }
+    }
+#endif
+
+    // Step 3: Interpolate the reflected populations, then add virtual
+    // tangential slip and rigid-body motion in their respective frames.
     // Sub-cell interpolation uses the link fraction at all y+. The load
     // reporting mode is selected on the host, independently of reflection.
-    const bool body_moving = (body.flags & 1u) != 0u;
     float f_out_local[26];
     float f_bb_local[26];
     float w_local[26];
@@ -644,25 +958,31 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
     uchar d_local[26];
 #ifdef KBC_COMPRESSIBLE
     float g_bb_local[26];
-    const KbcCompContext ctx_slip =
-        make_kbc_comp_context(rho_loc, u_s * thx, u_s * thy, u_s * thz, T_loc);
+    const float sx = fmaf(u_s, thx, cross_slip.x);
+    const float sy = fmaf(u_s, thy, cross_slip.y);
+    const float sz = fmaf(u_s, thz, cross_slip.z);
+    const float speed2 = fmaf(sx, sx, fmaf(sy, sy, sz * sz));
+    const float cap = 0.85f * kcfg::kbc_u_max;
+    const float limiter = speed2 > cap * cap ? cap * rsqrtf(speed2) : 1.0f;
+    const KbcCompContext ctx_slip = make_kbc_comp_context(rho_loc, limiter*sx, limiter*sy, limiter*sz, T_loc);
+    const float incident = body_moving ? 0.f : fmaf(ux_loc, desc.nx, fmaf(uy_loc, desc.ny, uz_loc * desc.nz));
+    const KbcCompContext normal_state = make_kbc_comp_context(
+        rho_loc, incident * desc.nx, incident * desc.ny, incident * desc.nz, T_loc);
 #endif
 
-    float sum_in = 0.0f;
-    float sum_bb = 0.0f;
-    float sum_w = 0.0f;
     float avec_x = 0.0f, avec_y = 0.0f, avec_z = 0.0f;
 #ifndef KBC_COMPRESSIBLE
+    float sum_in = 0.0f, sum_bb = 0.0f, sum_w = 0.0f;
     float mv_g00 = 0.0f, mv_g01 = 0.0f, mv_g11 = 0.0f;
     float mv_r0 = 0.0f, mv_r1 = 0.0f;
-#endif
     bool has_narrow_slit = false;
+#endif
 
     for (uint k = 0u; k < lcount; ++k) {
       const uint lid = lbegin + k;
       const uint d = (uint)link_dir[lid];
       const uint r = cw_opposite_dir(d);
-      const float q = (float)link_q[lid] * (1.0f / 255.0f);
+      float q = (float)link_q[lid] * (1.0f / 255.0f);
       const float cx = (float)vel_cx(d);
       const float cy = (float)vel_cy(d);
       const float cz = (float)vel_cz(d);
@@ -675,10 +995,22 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
       // unchanged on all cuts of this cell, including links with a fluid back node.
       const bool back_fluid = !confined && ((fb & CELL_BOUNDARY_MASK) != CELL_SOLID) && ((fb & CELL_MASKED) == 0u);
 
-      const float c_dot_n = fmaf(cx, desc.nx, fmaf(cy, desc.ny, cz * desc.nz));
+#ifdef KBC_COMPRESSIBLE
+      const float3 wall_n = cw_motion_normal(desc, link_normal, lid, body_moving);
+#else
+      const float3 wall_n = make_float3(desc.nx, desc.ny, desc.nz);
+#endif
+      const float c_dot_n = fmaf(cx, wall_n.x, fmaf(cy, wall_n.y, cz * wall_n.z));
       const float b1 = -c_dot_n;
+#ifdef KBC_COMPRESSIBLE
+      if (plane_blend > 0.0f && b1 > 0.0f) {
+        const float q_fit = clamp_val(y_1 / b1, q, 1.0f);
+        q = fmaf(plane_blend, q_fit - q, q);
+      }
+#else
       if (b1 < -0.25f || (b1 > 0.25f && !back_fluid))
         has_narrow_slit = true;
+#endif
 
       float f_static;
 #ifdef KBC_COMPRESSIBLE
@@ -717,22 +1049,35 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
 
       float df_slip = 0.0f;
 #ifdef KBC_COMPRESSIBLE
+      // Interpolation beyond half-way admixes the opposite population.
+      // Restore the odd normal equilibrium so even an off-centre sheet
+      // reflects the entire incident normal current at the first step.
+      if (alpha_wm < 1.f && incident != 0.f && scale_q < 1.f) {
+        const float mix = (1.f - alpha_wm) * (1.f - scale_q);
+        f_static = fmaf(mix, kbc_comp_feq_shifted_q(normal_state, d) -
+                             kbc_comp_feq_shifted_q(normal_state, r), f_static);
+        g_static = fmaf(mix, kbc_comp_geq_hat_shifted_q(normal_state, d) -
+                             kbc_comp_geq_hat_shifted_q(normal_state, r), g_static);
+      }
       float dg_slip = 0.0f;
 #endif
-      if (u_s > 0.0f && c_dot_n < 0.0f && back_fluid) {
+      if (u_s > 0.0f && (smooth_patch || c_dot_n < 0.0f) && back_fluid) {
         const float w_in = clamp_val(-c_dot_n * 10.0f, 0.0f, 1.0f);
 #ifdef KBC_COMPRESSIBLE
-        // Exact per-link Bouzidi-Ladd equilibrium reflection:
-        // f_r^new = f_static + scale_q*(f_eq(r; u_s) - f_eq(d; u_s))
-        // g_r^new = g_static + scale_q*(g_eq(r; u_s) - g_eq(d; u_s))
-        // Preserves exact uniform (rho, u_s, T_loc) fixed point on every face,
-        // edge, and corner link (zero spurious thermal heating/cooling on risers!).
-        // A grazing cut between fluid nodes still blocks the entire link.
-        // Attenuating slip there turns tangential flow into artificial drag.
+        // A single grazing cut still blocks a full population. Project
+        // the slip onto the entry facet of each ray for both equilibria.
+        // A zero normal keeps the cell tangent for coplanar or ambiguous hits.
+        KbcCompContext state = ctx_slip;
+        if ((desc.flags & 16u) != 0u) {
+          const float3 hit = link_normal[lid];
+          const float vx = ctx_slip.ux, vy = ctx_slip.uy, vz = ctx_slip.uz;
+          const float vn = fmaf(hit.x, vx, fmaf(hit.y, vy, hit.z * vz));
+          state = make_kbc_comp_context(rho_loc, vx - vn * hit.x, vy - vn * hit.y, vz - vn * hit.z, T_loc);
+        }
         const bool thin = !body_moving && (flags[neighbor_cell(o, d)] & CELL_BOUNDARY_MASK) != CELL_SOLID;
-        const float sc = (thin ? 1.0f : w_in) * scale_q;
-        df_slip = sc * (kbc_comp_feq_shifted_q(ctx_slip, r) - kbc_comp_feq_shifted_q(ctx_slip, d));
-        dg_slip = sc * (kbc_comp_geq_hat_shifted_q(ctx_slip, r) - kbc_comp_geq_hat_shifted_q(ctx_slip, d));
+        const float sc = (smooth_patch || thin ? 1.0f : w_in) * scale_q;
+        df_slip = sc * (kbc_comp_feq_shifted_q(state, r) - kbc_comp_feq_shifted_q(state, d));
+        dg_slip = sc * (kbc_comp_geq_hat_shifted_q(state, r) - kbc_comp_geq_hat_shifted_q(state, d));
 #else
         const float c_dot_t = fmaf(cx, thx, fmaf(cy, thy, cz * thz));
         df_slip = -move_coeff * rho_loc * (w_in * u_s) * c_dot_t;
@@ -747,7 +1092,7 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
         const float mx = gx + q * cx;
         const float my = gy + q * cy;
         const float mz = gz + q * cz;
-        const float3 uw_l = cw_eval_tangential_vel(body, mx, my, mz, desc.nx, desc.ny, desc.nz);
+        const float3 uw_l = cw_eval_tangential_vel(body, mx, my, mz, wall_n.x, wall_n.y, wall_n.z);
 #ifdef KBC_COMPRESSIBLE
         const KbcCompContext ctx_m = make_kbc_comp_context(rho_loc, uw_l.x, uw_l.y, uw_l.z, T_loc);
         df_m = scale_q * (kbc_comp_feq_shifted_q(ctx_m, r) - kbc_comp_feq_shifted_q(ctx_m, d));
@@ -766,12 +1111,12 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
       f_bb_local[k] = f_static + df_slip;
       df_move_local[k] = df_m;
       b1_local[k] = b1;
-#endif
-      w_local[k] = wd;
-      d_local[k] = (uchar)d;
       sum_in += f_out;
       sum_bb += f_static;
       sum_w += wd;
+#endif
+      w_local[k] = wd;
+      d_local[k] = (uchar)d;
       avec_x = fmaf(-6.0f * wd, cx, avec_x);
       avec_y = fmaf(-6.0f * wd, cy, avec_y);
       avec_z = fmaf(-6.0f * wd, cz, avec_z);
@@ -786,22 +1131,16 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
 #endif
     }
 
-    // Remove static Bouzidi interpolation mass residual.
-    bool correct_static = u_s <= 0.0f && !has_narrow_slit && sum_w > 1.0e-12f;
-#ifdef KBC_COMPRESSIBLE
-    correct_static = correct_static && !body_moving;
-#endif
+#ifndef KBC_COMPRESSIBLE
+    // Compressible runs close the two budgets on rest populations.
+    // Redistributing a mass residual over unpaired cuts changes shear.
+    const bool correct_static = u_s <= 0.0f && !has_narrow_slit && sum_w > 1.0e-12f;
     const float dm_per_w = correct_static ? ((sum_in - sum_bb) / sum_w) : 0.0f;
     if (dm_per_w != 0.0f) {
-      for (uint k = 0u; k < lcount; ++k) {
+      for (uint k = 0u; k < lcount; ++k)
         f_bb_local[k] = fmaf(dm_per_w, w_local[k], f_bb_local[k]);
-#ifdef KBC_COMPRESSIBLE
-        g_bb_local[k] = fmaf(twoH_hat_loc * dm_per_w, w_local[k], g_bb_local[k]);
-#endif
-      }
     }
 
-#ifndef KBC_COMPRESSIBLE
     // Add exact zero-mass, zero-normal-force tangential wall momentum.
     if (body_moving && lcount >= 2u && mv_g00 > 1.0e-12f) {
       float m0 = 0.0f, m1 = 0.0f;
@@ -816,6 +1155,67 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
       for (uint k = 0u; k < lcount; ++k) {
         const float corr = w_local[k] * fmaf(m1, b1_local[k], m0);
         f_bb_local[k] += df_move_local[k] - corr;
+      }
+    }
+#endif
+
+#ifdef KBC_COMPRESSIBLE
+    if (planar && u_s > 0.0f && utau > 0.0f) {
+      // Opposite tangents share the same normal speed. Cancel the odd part
+      // of BOTH pair fluxes, retaining the interpolated even part. Treating f
+      // alone leaves an energy flux that drives large temperature excursions.
+      // For unit surface area there are -c.n cuts per direction. The D3Q27
+      // fourth moment gives 18 sum_in w c (c.n)^2 (c.t) = t.
+      const float shear = 18.0f * rho_loc * utau * utau;
+      for (uint k = 0u; k + 1u < lcount; k += 2u) {
+        const uint j = k + 1u;
+        const uint d = d_local[k], e = d_local[j];
+        const float cn = vel_cx(d)*desc.nx + vel_cy(d)*desc.ny + vel_cz(d)*desc.nz;
+        const float ct = vel_cx(d)*thx + vel_cy(d)*thy + vel_cz(d)*thz;
+        const float floor = -0.95f * kbc_comp_rest_weight(d);
+        const float fi0 = fmaxf(f_bb_local[k], floor), fj0 = fmaxf(f_bb_local[j], floor);
+        const float odd_f = 0.5f * ((f_out_local[j] + fj0) - (f_out_local[k] + fi0));
+        const float odd_g = 0.5f * ((g_post[e] + g_bb_local[j]) - (g_post[d] + g_bb_local[k]));
+        // Bound the transfer, so both populations stay positive without
+        // changing the pair's mass, normal impulse or total energy.
+        const float df = clamp_val(odd_f - w_local[k]*cn*ct*shear, floor-fi0, fj0-floor);
+        f_bb_local[k] = fi0 + df;
+        f_bb_local[j] = fj0 - df;
+        g_bb_local[k] += odd_g;
+        g_bb_local[j] -= odd_g;
+      }
+    }
+
+    // Partial symmetry gives one independently adjustable tangent. Keep the
+    // other components and the pair sums, including the energy pair sum.
+    if (axis && alpha_wm > 0.0f) {
+      const float ta = axis == 1u ? thx : axis == 2u ? thy : thz;
+      const float ua = axis == 1u ? ux_loc : axis == 2u ? uy_loc : uz_loc;
+      // Blend by the fraction of velocity along the resolved tangent.
+      // The magnitude is invariant under flow reversal.
+      const float blend = alpha_wm * fabsf(ta);
+      const float shear = 18.0f * rho_loc * utau * utau * ta;
+      for (uint k = 0u; k < lcount; k += 3u) {
+        const uint j = k + 1u, h = k + 2u;
+        const uint d = d_local[k], e = d_local[j], c = d_local[h];
+        const float cn = vel_cx(c)*desc.nx + vel_cy(c)*desc.ny + vel_cz(c)*desc.nz;
+        const float floor = -0.95f * kbc_comp_rest_weight(d);
+        const float fk = fmaxf(floor, f_bb_local[k]), fj = fmaxf(floor, f_bb_local[j]);
+        const float f0 = fmaxf(-0.95f * kbc_comp_rest_weight(c), f_bb_local[h]);
+        // A stair step transports mass. Preserve its axial convection
+        // and the corresponding enthalpy transport in normalized g.
+        const float dm = (f_out_local[k]-fk) + (f_out_local[j]-fj) + (f_out_local[h]-f0);
+        const float de = (g_post[d]-g_bb_local[k]) + (g_post[e]-g_bb_local[j]) + (g_post[c]-g_bb_local[h]);
+        const float odd_f = (f_out_local[j]+fj) - (f_out_local[k]+fk);
+        const float odd_g = (g_post[e]+g_bb_local[j]) - (g_post[d]+g_bb_local[k]);
+        // The weights of (+,-,0) are (w,w,4w), giving projected area
+        // -36 w cn. A transfer df from - to + changes impulse by 2 df.
+        const float df = clamp_val(blend * (0.5f*(odd_f + ua*dm) - w_local[k]*cn*shear), floor-fk, fj-floor);
+        const float dg = 0.5f * blend * (odd_g + ua*(de + ctx_slip.twoT_hat*dm));
+        f_bb_local[k] = fk + df;
+        f_bb_local[j] = fj - df;
+        g_bb_local[k] += dg;
+        g_bb_local[j] -= dg;
       }
     }
 #endif
@@ -841,7 +1241,8 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
       link_f_new[lid] = f_new;
       link_g_new[lid] = g_bb_local[k];
       cw_balance_link(balance_f, balance_g, f_out_local[k], f_new, g_post[d], g_bb_local[k],
-                      flags[neighbor_cell(o, d)], body, desc, gx, gy, gz, d, link_q[lid]);
+                      flags[neighbor_cell(o, d)], body, cw_motion_normal(desc, link_normal, lid, body_moving),
+                      gx, gy, gz, d, link_q[lid]);
 #else
       const float f_new = fmaxf(f_bb_local[k], -0.95f * w_local[k]);
       link_f_new[lid] = f_new;
@@ -897,6 +1298,12 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
       diag_wm_cell = 1.0f;
       diag_yp1 = yp1;
       diag_area = A_eff;
+#ifdef KBC_COMPRESSIBLE
+      if (sample_flux && alpha_wm > 0.f)
+        cw_sample_flux(reaction + 34, desc, gx, gy, gz, rho_loc, T_loc,
+                       make_float3(ux_loc, uy_loc, uz_loc), alpha_wm,
+                       d_local, f_out_local, link_f_new + lbegin);
+#endif
       if (alpha_wm > 0.0f && utau > 0.0f) {
         const float ft_mag = alpha_wm * rho_loc * utau * utau * A_eff;
         const float sfx = ft_mag * thx;
@@ -917,9 +1324,9 @@ extern "C" __global__ void coollbm_curved_wall_compute(ddf_elem_t *__restrict__ 
 #ifdef KBC_COMPRESSIBLE
   // A tangential equilibrium can have nonzero flux through individual
   // stair steps of an inclined wall. Enforce the two integral balances per
-  // body without forcing that physical tangential current to vanish locally.
+  // continuous wall without suppressing that current on each individual cut.
   if ((desc.flags & 4u) != 0u) {
-    double *b = wall_balance + 4u * desc.body_index;
+    double *b = wall_balance + 4u * desc.balance_index;
     atomicAdd(b, (double)balance_f);
     atomicAdd(b + 1, 1.0);
     if ((fn_cur & CELL_THERMAL) == 0u) {
@@ -977,7 +1384,7 @@ extern "C" __global__ void coollbm_curved_wall_apply(ddf_elem_t *__restrict__ fi
   // Equal corrections minimize the sum of squared rest-population changes
   // for the given net defect. Constrained temperatures supply their own heat.
   if ((desc.flags & 4u) != 0u) {
-    const double *b = wall_balance + 4u * desc.body_index;
+    const double *b = wall_balance + 4u * desc.balance_index;
     const auto rest = ddf_slot(n, 0u);
     ddf_store(fi, rest, ddf_load(fi, rest) + (float)(b[0] / b[1]));
     if ((fn_cur & CELL_THERMAL) == 0u)

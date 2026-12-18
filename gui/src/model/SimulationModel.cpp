@@ -114,8 +114,11 @@ QString plotKindName(const PlotKind kind) {
     case PlotKind::Forces:       return QStringLiteral("Aerodynamic Forces");
     case PlotKind::Energy:       return QStringLiteral("Energy & Mass");
     case PlotKind::Performance:  return QStringLiteral("Performance");
-    case PlotKind::ProbeMonitor: return QStringLiteral("Monitor Plot");
-    case PlotKind::XYProfile:    return QStringLiteral("XY Plot");
+    case PlotKind::ProbeMonitor:        return QStringLiteral("Monitor Plot");
+    case PlotKind::XYProfile:           return QStringLiteral("XY Plot");
+    case PlotKind::AcousticSignal:      return QStringLiteral("Acoustic Signal");
+    case PlotKind::AcousticSpectrum:    return QStringLiteral("Acoustic Spectrum");
+    case PlotKind::AcousticDirectivity: return QStringLiteral("Acoustic Directivity");
     }
     return QStringLiteral("Monitor Plot");
 }
@@ -127,6 +130,9 @@ PlotKind plotKindFromName(const QString& name) {
     if (k == "energy" || k == "energy & mass" || k == "energy and mass") return PlotKind::Energy;
     if (k == "performance") return PlotKind::Performance;
     if (k == "xy plot" || k == "xyprofile") return PlotKind::XYProfile;
+    if (k == "acoustic signal" || k == "acousticsignal") return PlotKind::AcousticSignal;
+    if (k == "acoustic spectrum" || k == "acousticspectrum") return PlotKind::AcousticSpectrum;
+    if (k == "acoustic directivity" || k == "acousticdirectivity") return PlotKind::AcousticDirectivity;
     return PlotKind::ProbeMonitor;
 }
 
@@ -231,6 +237,7 @@ QJsonObject DisplayerSpec::toJson() const {
     o["colorByBoundaryType"] = colorByBoundaryType;
     o["showNestingPlanes"] = showNestingPlanes;
     o["showProbes"] = showProbes;
+    o["showAcoustics"] = showAcoustics;
     o["glyphScale"] = glyphScale;
     o["glyphStride"] = glyphStride;
     o["tubeRadius"] = tubeRadius;
@@ -268,6 +275,7 @@ DisplayerSpec DisplayerSpec::fromJson(const QJsonObject& o) {
     d.colorByBoundaryType = o["colorByBoundaryType"].toBool(true);
     d.showNestingPlanes = o["showNestingPlanes"].toBool(true);
     d.showProbes = o["showProbes"].toBool(false);
+    d.showAcoustics = o["showAcoustics"].toBool(true);
     d.glyphScale = o["glyphScale"].toDouble(1.0);
     d.glyphStride = std::clamp(o["glyphStride"].toInt(6), 1, 256);
     d.tubeRadius = o["tubeRadius"].toDouble(0.0);
@@ -646,6 +654,38 @@ void SimulationModel::ensureDefaultScenesAndPlots() {
         prb.xAxisTitle = QStringLiteral("Physical Time (s)");
         prb.yAxisTitle = QStringLiteral("Velocity Magnitude");
         plots.append(prb);
+    }
+    if (deck.acoustics.any_active()) {
+        if (!findPlot(QStringLiteral("plot_acoustic_signal"))) {
+            PlotSpec sig;
+            sig.id = QStringLiteral("plot_acoustic_signal");
+            sig.name = QStringLiteral("Acoustic Signal");
+            sig.kind = PlotKind::AcousticSignal;
+            sig.logScaleY = false;
+            sig.xAxisTitle = QStringLiteral("Time (s)");
+            sig.yAxisTitle = QStringLiteral("Acoustic Pressure p' (Pa)");
+            plots.append(sig);
+        }
+        if (!findPlot(QStringLiteral("plot_acoustic_spectrum"))) {
+            PlotSpec spec;
+            spec.id = QStringLiteral("plot_acoustic_spectrum");
+            spec.name = QStringLiteral("Acoustic Spectrum");
+            spec.kind = PlotKind::AcousticSpectrum;
+            spec.logScaleY = false;
+            spec.xAxisTitle = QStringLiteral("Frequency (Hz)");
+            spec.yAxisTitle = QStringLiteral("SPL (dB re 20 uPa)");
+            plots.append(spec);
+        }
+        if (!findPlot(QStringLiteral("plot_acoustic_directivity"))) {
+            PlotSpec dir;
+            dir.id = QStringLiteral("plot_acoustic_directivity");
+            dir.name = QStringLiteral("Acoustic Directivity");
+            dir.kind = PlotKind::AcousticDirectivity;
+            dir.logScaleY = false;
+            dir.xAxisTitle = QStringLiteral("Observer Angle (deg)");
+            dir.yAxisTitle = QStringLiteral("OASPL (dB re 20 uPa)");
+            plots.append(dir);
+        }
     }
 }
 

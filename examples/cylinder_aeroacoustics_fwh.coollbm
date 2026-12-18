@@ -1,0 +1,132 @@
+# CoolLBM Aeroacoustics Example: Circular Cylinder Aeolian Tone (Near-Field Direct + Far-Field FWH)
+# Demonstrates GPU-resident near-field microphones, near-field OASPL field, and permeable convective FWH.
+
+[case]
+name = "cylinder_aeroacoustics_fwh"
+output_dir = "results_cylinder_aeroacoustics"
+
+[units]
+mode = "si"
+reference_velocity = 20.0
+lbm_reference_velocity = 0.06
+density = 1.225
+
+[domain]
+size = [2.4, 1.2, 0.4]
+origin = [-0.6, -0.6, -0.2]
+resolution = [192, 96, 32]
+gpu_split = [1, 1, 1]
+
+[lattice]
+velocity_set = "D3Q27"
+collision = "KBC"
+ddf_storage = "FP16C"
+
+[time]
+steps = 4000
+
+[physics]
+kinematic_viscosity = 4.0e-3
+
+[physics.sgs]
+enabled = false
+
+[physics.curved_wall]
+enabled = true
+mode = "bouzidi"
+
+[initial]
+velocity = [20.0, 0.0, 0.0]
+
+[boundaries.west]
+type = "velocity"
+velocity = [20.0, 0.0, 0.0]
+
+[boundaries.east]
+type = "open"
+
+[boundaries.south]
+type = "free_slip"
+
+[boundaries.north]
+type = "free_slip"
+
+[boundaries.bottom]
+type = "periodic"
+
+[boundaries.top]
+type = "periodic"
+
+[boundaries.buffer_nudging]
+enabled = true
+cells = 10
+tau = 0.005
+downstream_face = "east"
+
+[[geometry]]
+name = "cylinder"
+type = "cylinder"
+center = [0.0, 0.0, 0.0]
+radius = 0.05
+height = 0.42
+axis = "z"
+
+[acoustics]
+enabled = true
+start_step = 800
+sample_stride = 1
+reference_pressure = 2.0e-5
+speed_of_sound = 343.0
+freestream_velocity = [20.0, 0.0, 0.0]
+compute_spectra = true
+welch_segments = 4
+
+[acoustics.near_field]
+enabled = true
+field_enabled = true
+field_stride = 4
+roi_enabled = true
+roi_min = [-0.4, -0.4, -0.02]
+roi_max = [1.0, 0.4, 0.02]
+trilinear_interpolation = true
+
+[[acoustics.microphones]]
+name = "near_crossflow"
+kind = "point"
+position = [0.0, 0.35, 0.0]
+
+[[acoustics.microphones]]
+name = "near_arc"
+kind = "circle"
+center = [0.0, 0.0, 0.0]
+axis = [0.0, 0.0, 1.0]
+radius = 0.35
+start_angle_deg = 0.0
+end_angle_deg = 360.0
+count = 12
+
+[acoustics.fwh]
+enabled = true
+surface_kind = "box"
+surface_type = "permeable"
+min = [-0.20, -0.22, -0.18]
+max = [0.55, 0.22, 0.18]
+open_faces = ["east"]
+panel_spacing_lu = 1.5
+trilinear_interpolation = true
+convective = true
+
+[[acoustics.fwh.observers]]
+name = "far_directivity_ring"
+kind = "circle"
+center = [0.0, 0.0, 0.0]
+axis = [0.0, 0.0, 1.0]
+radius = 5.0
+start_angle_deg = 0.0
+end_angle_deg = 360.0
+count = 24
+
+[output]
+directory = "results_cylinder_aeroacoustics"
+vtk = true
+unsteady_interval = 2000

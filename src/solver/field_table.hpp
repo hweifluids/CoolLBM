@@ -23,7 +23,8 @@ struct LatticeStorage {
 	unsigned temperature_face_ddfs = 1u; // thermal DDFs crossing one subdomain face
 	bool surface_ibm = false;            // SurfaceIBM force and active-cell mask
 	bool velocity_gradient_sgs = false;  // ping-pong FP16 velocity buffers for WALE/Vreman SGS
-	bool kbc_cubic_correction = false;   // ping-pong FP16 cubic-defect buffers for compressible KBC
+	bool kbc_cubic_correction = false;   // Two 64-bit buffers per cell, each with three 21-bit cubic defects and a validity bit
+	bool curved_wall_viscosity = false;  // local wall-law estimate passed to compressible collision
 };
 
 enum class FieldId : unsigned char {
@@ -39,7 +40,8 @@ enum class FieldId : unsigned char {
 	sgs_vel_a,     // FP16C velocity ping-pong buffer A (3 components)
 	sgs_vel_b,     // FP16C velocity ping-pong buffer B (3 components)
 	comp_defect_a, // Compressible KBC cubic-defect ping-pong buffer A (ushort4)
-	comp_defect_b  // Compressible KBC cubic-defect ping-pong buffer B (ushort4)
+	comp_defect_b, // Compressible KBC cubic-defect ping-pong buffer B (ushort4)
+	curved_wall_viscosity
 };
 
 // Where the host copy of a field lives.

@@ -101,8 +101,9 @@ public:
 	void bake_flag_hints();
 	void sync_sgs_velocity();
 	void initialize_fields();
-	void set_step_writes_macros(const bool write) { step_writes_macros_ = write; }
-	bool step_writes_macros() const { return step_writes_macros_; }
+	void set_step_writes_macros(const bool write) { step_write_macros_mode_ = write ? 1u : 0u; }
+	void set_step_write_macros_mode(const uint mode) { step_write_macros_mode_ = mode; }
+	bool step_writes_macros() const { return step_write_macros_mode_ == 1u; }
 	void stream_collide();
 	void refresh_macros(); // rho, u, T from the DDFs; skipped when already current
 	void pressure_boundaries();
@@ -144,8 +145,8 @@ private:
 	HaloPort halo_;
 	std::atomic<ulong> t_{0u};
 	ulong macros_time_ = ~0ull; // step at which rho/u/T were last recomputed
-	bool step_writes_macros_ = true;
-	bool last_step_wrote_macros_ = true;
+	uint step_write_macros_mode_ = 1u; // 0=none, 1=all macros, 2=pressure-only (rho & T)
+	uint last_step_write_macros_mode_ = 1u;
 	DeviceStatistics statistics_;
 	ProbeSampler probes_;
 	LiveMetricsSampler live_metrics_;

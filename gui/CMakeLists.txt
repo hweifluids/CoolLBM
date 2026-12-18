@@ -65,6 +65,7 @@ add_library(coollbm_gui_deck STATIC
     "${COOLLBM_REPO_ROOT}/src/generic/deck.cpp"
     "${COOLLBM_REPO_ROOT}/src/surface_ibm_config.cpp"
     "${COOLLBM_REPO_ROOT}/src/particle_advection_config.cpp"
+    "${COOLLBM_REPO_ROOT}/src/acoustics_config.cpp"
     "${COOLLBM_REPO_ROOT}/src/solver/lattice_config.cpp"
 )
 target_compile_features(coollbm_gui_deck PUBLIC cxx_std_20)

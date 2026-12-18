@@ -428,6 +428,7 @@ KernelSet::KernelSet(const gpu::Device& device, FieldSet& fields, const FeatureS
 		stream_collide_.push(fields.comp_defect_a, fields.comp_defect_b);
 		update_fields_.push(fields.comp_defect_a, fields.comp_defect_b);
 	}
+	if(fields.curved_wall_viscosity.allocated()) stream_collide_.push(fields.curved_wall_viscosity);
 }
 
 void KernelSet::init_damping_tables() {

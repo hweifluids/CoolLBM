@@ -2097,6 +2097,214 @@ void VtkSceneWidget::renderScene(const SceneSpec& scene, const SimulationModel& 
                 }
             }
 
+            if (model.deck.acoustics.enabled && d.showAcoustics) {
+                const auto& ac = model.deck.acoustics;
+                const double markerR = qMax(diag.dx * 1.15, std::min({lx, ly, lz}) * 0.016);
+
+                auto addReceiverArrayVisual = [&](const std::vector<coollbm::acoustics::ReceiverSpec>& specs,
+                                                  const std::string& prefix,
+                                                  const double r, const double g, const double b,
+                                                  const double minRadius,
+                                                  const bool scaleWithArray) {
+                    for (std::size_t gi = 0u; gi < specs.size(); ++gi) {
+                        const auto& spec = specs[gi];
+                        const auto pts = coollbm::acoustics::expand_receivers({spec}, prefix);
+                        if (pts.empty()) continue;
+                        double sphereR = minRadius;
+                        if (scaleWithArray) {
+                            double span = 0.0;
+                            if (spec.kind == coollbm::acoustics::ArrayKind::Circle) {
+                                span = spec.radius;
+                            } else if (spec.kind == coollbm::acoustics::ArrayKind::Line) {
+                                const double ddx = spec.end[0] - spec.start[0];
+                                const double ddy = spec.end[1] - spec.start[1];
+                                const double ddz = spec.end[2] - spec.start[2];
+                                span = std::sqrt(ddx * ddx + ddy * ddy + ddz * ddz) * 0.5;
+                            }
+                            sphereR = qMax(minRadius, span * 0.016);
+                        }
+                        for (const auto& m : pts) {
+                            vtkNew<vtkSphereSource> sph;
+                            sph->SetCenter(m.position[0], m.position[1], m.position[2]);
+                            sph->SetRadius(sphereR);
+                            sph->SetThetaResolution(12);
+                            sph->SetPhiResolution(12);
+                            sph->Update();
+                            vtkNew<vtkPolyDataMapper> mapper;
+                            mapper->SetInputData(detachPolyData(sph->GetOutput()));
+                            auto actor = vtkSmartPointer<vtkActor>::New();
+                            actor->SetMapper(mapper);
+                            actor->GetProperty()->SetColor(r, g, b);
+                            actor->GetProperty()->SetOpacity(0.95);
+                            renderer_->AddActor(actor);
+                            sceneProps_.append(actor);
+                        }
+                        if (pts.size() >= 2u && spec.kind != coollbm::acoustics::ArrayKind::Point) {
+                            const bool closeLoop = (spec.kind == coollbm::acoustics::ArrayKind::Circle) &&
+                                                   (std::abs(spec.end_angle_deg - spec.start_angle_deg) >= 359.0);
+                            vtkNew<vtkPoints> vpts;
+                            for (const auto& m : pts) {
+                                vpts->InsertNextPoint(m.position[0], m.position[1], m.position[2]);
+                            }
+                            vtkNew<vtkPolyLine> pline;
+                            const vtkIdType nIds = static_cast<vtkIdType>(pts.size() + (closeLoop ? 1u : 0u));
+                            pline->GetPointIds()->SetNumberOfIds(nIds);
+                            for (std::size_t k = 0u; k < pts.size(); ++k) {
+                                pline->GetPointIds()->SetId(static_cast<vtkIdType>(k), static_cast<vtkIdType>(k));
+                            }
+                            if (closeLoop) {
+                                pline->GetPointIds()->SetId(static_cast<vtkIdType>(pts.size()), 0);
+                            }
+                            vtkNew<vtkCellArray> cells;
+                            cells->InsertNextCell(pline);
+                            vtkNew<vtkPolyData> pd;
+                            pd->SetPoints(vpts);
+                            pd->SetLines(cells);
+                            vtkNew<vtkPolyDataMapper> lmap;
+                            lmap->SetInputData(pd);
+                            auto lactor = vtkSmartPointer<vtkActor>::New();
+                            lactor->SetMapper(lmap);
+                            lactor->GetProperty()->SetColor(r, g, b);
+                            lactor->GetProperty()->SetOpacity(0.75);
+                            lactor->GetProperty()->SetLineWidth(1.8f);
+                            renderer_->AddActor(lactor);
+                            sceneProps_.append(lactor);
+                        }
+                    }
+                };
+
+                // 1. Near-field acoustic ROI box
+                if (ac.near_field.enabled && ac.near_field.field_enabled && ac.near_field.roi_enabled) {
+                    vtkNew<vtkOutlineSource> roiBox;
+                    roiBox->SetBounds(ac.near_field.roi_min[0], ac.near_field.roi_max[0],
+                                      ac.near_field.roi_min[1], ac.near_field.roi_max[1],
+                                      ac.near_field.roi_min[2], ac.near_field.roi_max[2]);
+                    roiBox->Update();
+                    vtkNew<vtkPolyDataMapper> mapper;
+                    mapper->SetInputData(detachPolyData(roiBox->GetOutput()));
+                    auto actor = vtkSmartPointer<vtkActor>::New();
+                    actor->SetMapper(mapper);
+                    actor->GetProperty()->SetColor(0.92, 0.58, 0.12);
+                    actor->GetProperty()->SetLineWidth(2.0f);
+                    renderer_->AddActor(actor);
+                    sceneProps_.append(actor);
+                }
+
+                // 2. Near-field direct microphones (warm amber spheres + connecting array curves)
+                if (ac.near_field.enabled && !ac.microphones.empty()) {
+                    addReceiverArrayVisual(ac.microphones, "mic", 0.95, 0.56, 0.08, markerR, false);
+                }
+
+                // 3. Far-field FWH permeable / impermeable integration surface (translucent teal/cyan)
+                if (ac.fwh.enabled) {
+                    const auto& fw = ac.fwh;
+                    vtkSmartPointer<vtkPolyData> fwhPoly;
+                    if (fw.surface_kind == coollbm::acoustics::FwhSurfaceKind::Box) {
+                        if (fw.max_corner[0] > fw.min_corner[0] &&
+                            fw.max_corner[1] > fw.min_corner[1] &&
+                            fw.max_corner[2] > fw.min_corner[2]) {
+                            vtkNew<vtkCubeSource> cube;
+                            cube->SetBounds(fw.min_corner[0], fw.max_corner[0],
+                                            fw.min_corner[1], fw.max_corner[1],
+                                            fw.min_corner[2], fw.max_corner[2]);
+                            cube->Update();
+                            fwhPoly = detachPolyData(cube->GetOutput());
+                        }
+                    } else if (fw.surface_kind == coollbm::acoustics::FwhSurfaceKind::Sphere && fw.radius > 0.0) {
+                        vtkNew<vtkSphereSource> sph;
+                        sph->SetCenter(fw.center[0], fw.center[1], fw.center[2]);
+                        sph->SetRadius(fw.radius);
+                        sph->SetThetaResolution(28);
+                        sph->SetPhiResolution(20);
+                        sph->Update();
+                        fwhPoly = detachPolyData(sph->GetOutput());
+                    } else if (fw.surface_kind == coollbm::acoustics::FwhSurfaceKind::Cylinder &&
+                               fw.radius > 0.0 && fw.height > 0.0) {
+                        vtkNew<vtkCylinderSource> cyl;
+                        cyl->SetRadius(fw.radius);
+                        cyl->SetHeight(fw.height);
+                        cyl->SetResolution(32);
+                        cyl->SetCapping(fw.include_caps ? 1 : 0);
+                        cyl->Update();
+                        vtkNew<vtkTransform> xf;
+                        xf->Translate(fw.center[0], fw.center[1], fw.center[2]);
+                        if (fw.axis == 'x') xf->RotateZ(-90.0);
+                        else if (fw.axis == 'z') xf->RotateX(90.0);
+                        vtkNew<vtkTransformPolyDataFilter> tf;
+                        tf->SetInputConnection(cyl->GetOutputPort());
+                        tf->SetTransform(xf);
+                        tf->Update();
+                        fwhPoly = detachPolyData(tf->GetOutput());
+                    } else if (fw.surface_kind == coollbm::acoustics::FwhSurfaceKind::Stl && !fw.stl_file.empty()) {
+                        QString path = QString::fromStdString(fw.stl_file);
+                        if (QFileInfo(path).isRelative() && !model.deck.base_dir.empty()) {
+                            path = QDir(QString::fromStdString(model.deck.base_dir.string())).filePath(path);
+                        }
+                        if (auto stl = loadStlCached(path)) {
+                            vtkNew<vtkTransform> xf;
+                            xf->Translate(fw.translate[0], fw.translate[1], fw.translate[2]);
+                            xf->RotateZ(fw.rotate_deg[2]);
+                            xf->RotateY(fw.rotate_deg[1]);
+                            xf->RotateX(fw.rotate_deg[0]);
+                            xf->Scale(fw.scale, fw.scale, fw.scale);
+                            vtkNew<vtkTransformPolyDataFilter> tf;
+                            tf->SetInputData(stl);
+                            tf->SetTransform(xf);
+                            tf->Update();
+                            fwhPoly = detachPolyData(tf->GetOutput());
+                        }
+                    }
+
+                    if (fwhPoly && fwhPoly->GetNumberOfPoints() > 0) {
+                        vtkNew<vtkPolyDataMapper> surfMapper;
+                        surfMapper->SetInputData(fwhPoly);
+                        surfMapper->ScalarVisibilityOff();
+                        auto surfActor = vtkSmartPointer<vtkActor>::New();
+                        surfActor->SetMapper(surfMapper);
+                        const bool isImp = (fw.surface_type == coollbm::acoustics::FwhSurfaceType::Impermeable);
+                        surfActor->GetProperty()->SetColor(isImp ? 0.88 : 0.04, isImp ? 0.34 : 0.72, isImp ? 0.52 : 0.80);
+                        surfActor->GetProperty()->SetOpacity(0.22);
+                        surfActor->GetProperty()->EdgeVisibilityOn();
+                        surfActor->GetProperty()->SetEdgeColor(isImp ? 0.90 : 0.05, isImp ? 0.25 : 0.78, isImp ? 0.45 : 0.86);
+                        surfActor->GetProperty()->SetLineWidth(1.6f);
+                        renderer_->AddActor(surfActor);
+                        sceneProps_.append(surfActor);
+                    }
+
+                    // 4. Rotating FWH axis indicator (dashed/solid teal-magenta axis line when fwh.rotating = true)
+                    if (fw.rotating) {
+                        const double axLen = std::sqrt(fw.rotation_axis[0] * fw.rotation_axis[0] +
+                                                       fw.rotation_axis[1] * fw.rotation_axis[1] +
+                                                       fw.rotation_axis[2] * fw.rotation_axis[2]);
+                        const double ux = axLen > 1e-12 ? fw.rotation_axis[0] / axLen : 0.0;
+                        const double uy = axLen > 1e-12 ? fw.rotation_axis[1] / axLen : 0.0;
+                        const double uz = axLen > 1e-12 ? fw.rotation_axis[2] / axLen : 1.0;
+                        const double halfSpan = qMax(0.35 * std::max({lx, ly, lz}), fw.height > 0.0 ? 0.75 * fw.height : 0.5 * fw.radius);
+                        vtkNew<vtkLineSource> rotAxisLine;
+                        rotAxisLine->SetPoint1(fw.rotation_center[0] - halfSpan * ux,
+                                               fw.rotation_center[1] - halfSpan * uy,
+                                               fw.rotation_center[2] - halfSpan * uz);
+                        rotAxisLine->SetPoint2(fw.rotation_center[0] + halfSpan * ux,
+                                               fw.rotation_center[1] + halfSpan * uy,
+                                               fw.rotation_center[2] + halfSpan * uz);
+                        rotAxisLine->Update();
+                        vtkNew<vtkPolyDataMapper> axMap;
+                        axMap->SetInputData(detachPolyData(rotAxisLine->GetOutput()));
+                        auto axActor = vtkSmartPointer<vtkActor>::New();
+                        axActor->SetMapper(axMap);
+                        axActor->GetProperty()->SetColor(0.90, 0.22, 0.62);
+                        axActor->GetProperty()->SetLineWidth(2.4f);
+                        renderer_->AddActor(axActor);
+                        sceneProps_.append(axActor);
+                    }
+
+                    // 5. Far-field FWH observers (violet spheres + connecting curve for rings/lines)
+                    if (!fw.observers.empty()) {
+                        addReceiverArrayVisual(fw.observers, "obs", 0.58, 0.22, 0.86, markerR * 1.4, true);
+                    }
+                }
+            }
+
             // Geometry displayer can also render any bound Derived Parts in solid/wireframe mode.
             for (const QString& ref : d.partRefs) {
                 if (!ref.startsWith(QStringLiteral("derived:"))) continue;

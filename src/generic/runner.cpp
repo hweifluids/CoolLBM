@@ -4,6 +4,7 @@
 #include "manifest_writer.hpp"
 #include "solver_control.hpp"
 
+#include "acoustics.hpp"
 #include "app/progress.hpp"
 #include "app/run_report.hpp"
 #include "box_nesting.hpp"
@@ -57,6 +58,64 @@ std::filesystem::path resolve_output_dir(const CoolLBMDeck& deck) {
         out = deck.base_dir / out;
     }
     return out;
+}
+
+coollbm::acoustics::ScalingInfo build_acoustics_scaling(const CoolLBMDeck& deck) {
+    coollbm::acoustics::ScalingInfo sc;
+    sc.si_mode = (deck.unit_mode == UnitMode::SI);
+    sc.dx_coarse = deck.resolved_dx;
+    sc.dt_coarse = deck.resolved_dt;
+    sc.rho_phys = sc.si_mode ? deck.density : 1.0;
+    sc.rho0_lbm = 1.0;
+    sc.compressible_kbc = deck.is_kbc_compressible();
+    sc.p0_lbm = sc.compressible_kbc
+        ? static_cast<double>(deck.kbc.reference_temperature)
+        : (1.0 / 3.0);
+    sc.c0_lbm = deck.sound_speed_lbm();
+    sc.u_scale = (deck.resolved_dt > 0.0) ? (deck.resolved_dx / deck.resolved_dt) : 1.0;
+    sc.p_scale = sc.rho_phys * sc.u_scale * sc.u_scale;
+    return sc;
+}
+
+void finalize_acoustics_and_record(coollbm::acoustics::AcousticsRuntime* acoustics,
+                                   OutputManifestBuilder& manifest,
+                                   RunSummary& summary) {
+    if (!acoustics) return;
+    std::vector<coollbm::acoustics::AcousticArtifact> arts;
+    acoustics->finalize(&arts);
+    const auto ac_sum = acoustics->summary();
+    summary.acoustics_samples = ac_sum.samples_recorded;
+    summary.acoustics_fwh_panels = ac_sum.fwh_panel_count;
+    summary.acoustics_max_mic_oaspl_db = ac_sum.max_mic_oaspl_db;
+    summary.acoustics_max_fwh_oaspl_db = ac_sum.max_fwh_oaspl_db;
+    if (coollbm::mpi_is_root()) {
+        for (const auto& a : arts) {
+            ManifestArtifact ma;
+            ma.category = a.category;
+            ma.format = a.format;
+            ma.relative_path = a.path;
+            ma.step = a.step;
+            ma.time_s = a.time_s;
+            ma.dimensions = a.dimensions;
+            ma.origin = a.origin;
+            ma.spacing = a.spacing;
+            if (a.category == "acoustics_field_vtk") {
+                const std::string p_unit = "Pa";
+                ma.quantities = {
+                    {"p_fluct", "point", 1u, p_unit},
+                    {"p_mean", "point", 1u, p_unit},
+                    {"p_rms", "point", 1u, p_unit},
+                    {"OASPL_dB", "point", 1u, "dB"}
+                };
+            }
+            manifest.record(std::move(ma));
+        }
+        log_info("Acoustics finalized: samples=" + std::to_string(ac_sum.samples_recorded) +
+                 ", mics=" + std::to_string(ac_sum.microphone_count) +
+                 ", fwh_panels=" + std::to_string(ac_sum.fwh_panel_count) +
+                 ", fwh_observers=" + std::to_string(ac_sum.fwh_observer_count) +
+                 ", c0=" + std::to_string(ac_sum.effective_sound_speed));
+    }
 }
 
 std::string format_step_suffix(const std::uint64_t step) {
@@ -570,6 +629,19 @@ struct LiveMonitorHistoryState {
                     breakdown_csv << kBreakdownCsvHeader;
                     if (s.has_raw_friction)
                         breakdown_csv << ",force_f_raw_x,force_f_raw_y,force_f_raw_z,torque_f_raw_x,torque_f_raw_y,torque_f_raw_z";
+                    if (s.has_wall_gap_terms) {
+                        for (const char* term : {"weight", "tangent", "normal", "neq"})
+                            for (const char* load : {"force", "torque"})
+                                for (char axis : {'x', 'y', 'z'})
+                                    breakdown_csv << ',' << load << "_gap_" << term << '_' << axis;
+                        breakdown_csv << ",force_p_mid_x,force_p_mid_y,force_p_mid_z,torque_p_mid_x,torque_p_mid_y,torque_p_mid_z";
+                        for (const char* term : {"p", "adv", "flux"})
+                            for (const char* load : {"force", "torque"})
+                                for (char axis : {'x', 'y', 'z'})
+                                    breakdown_csv << ',' << load << "_cv_" << term << '_' << axis;
+                        breakdown_csv << ",momentum_cv_x,momentum_cv_y,momentum_cv_z"
+                                      << ",angular_momentum_cv_x,angular_momentum_cv_y,angular_momentum_cv_z";
+                    }
                     breakdown_csv << '\n';
                 }
             }
@@ -587,6 +659,13 @@ struct LiveMonitorHistoryState {
                               << s.wm_area_si << ',' << s.wm_cell_count;
                 for (double value : s.wall_gap) breakdown_csv << ',' << value;
                 if (s.has_raw_friction) for (double value : s.raw_friction) breakdown_csv << ',' << value;
+                if (s.has_wall_gap_terms) {
+                    for (const auto& term : s.wall_gap_terms)
+                        for (double value : term) breakdown_csv << ',' << value;
+                    for (double value : s.wall_midpoint_pressure) breakdown_csv << ',' << value;
+                    for (const auto& term : s.wall_control_volume)
+                        for (double value : term) breakdown_csv << ',' << value;
+                }
                 breakdown_csv << '\n';
                 breakdown_csv.flush();
             }
@@ -1267,6 +1346,39 @@ bool run_uniform_case(const CoolLBMDeck& deck,
         log_info("Particle advection initialized: count=" + std::to_string(summary.particles_total));
     }
 
+    // GPU-resident Aeroacoustics (near-field direct + far-field FWH)
+    std::unique_ptr<coollbm::acoustics::AcousticsRuntime> acoustics;
+    if (deck.acoustics.any_active()) {
+        coollbm::acoustics::LevelBinding lb;
+        lb.solver = &solver;
+        lb.origin_phys = {
+            deck.origin[0] + 0.5 * deck.resolved_dx,
+            deck.origin[1] + 0.5 * deck.resolved_dx,
+            deck.origin[2] + 0.5 * deck.resolved_dx};
+        lb.dx_phys = deck.resolved_dx;
+        lb.dt_phys = deck.resolved_dt;
+        lb.ratio_to_coarse = 1u;
+        lb.label = "L0";
+        acoustics = std::make_unique<coollbm::acoustics::AcousticsRuntime>(
+            std::vector<coollbm::acoustics::LevelBinding>{lb},
+            deck.acoustics,
+            build_acoustics_scaling(deck),
+            deck.resolved_steps,
+            deck.base_dir,
+            output_dir,
+            deck.output_prefix);
+        std::string ac_err;
+        if (!acoustics->initialize(ac_err)) {
+            summary.error = "Acoustics initialization failed: " + ac_err;
+            return false;
+        }
+        const auto ac_sum = acoustics->summary();
+        log_info("Acoustics initialized: mics=" + std::to_string(ac_sum.microphone_count) +
+                 ", fwh_panels=" + std::to_string(ac_sum.fwh_panel_count) +
+                 ", fwh_observers=" + std::to_string(ac_sum.fwh_observer_count) +
+                 ", c0=" + std::to_string(ac_sum.effective_sound_speed));
+    }
+
     // Diagnostics CSVs
     std::ofstream sgs_csv;
     if (deck.sgs.enabled && deck.sgs_diagnostics_interval > 0u && coollbm::mpi_is_root()) {
@@ -1543,10 +1655,16 @@ bool run_uniform_case(const CoolLBMDeck& deck,
         const bool write_macros_this_step =
             need_macros_every_step || need_stats || need_probe || need_unsteady || pending_snapshot ||
             eval_monitor_now || live_preview_now || next_step == deck.resolved_steps;
-        solver.set_step_writes_macros(write_macros_this_step);
+        const bool need_ac_p_only = !write_macros_this_step && acoustics &&
+            acoustics->needs_full_domain_pressure_at_step(next_step);
+        solver.set_step_write_macros_mode(write_macros_this_step ? 1u : (need_ac_p_only ? 2u : 0u));
+        if (auto* wall = solver.curved_walls()) wall->set_collect_reaction(eval_monitor_now);
         last_step_wrote_macros = write_macros_this_step;
 
         solver.step();
+        if (acoustics) {
+            acoustics->sample_step(next_step);
+        }
         if (solver.has_rotating_voxels() || (deck.thermal_enabled && next_step == 1u)) flags_dirty = true;
         if (deck.thermal_enabled && bsummary.free_slip_face_mask != 0u) {
             solver.free_slip(bsummary.free_slip_face_mask);
@@ -1776,6 +1894,23 @@ bool run_uniform_case(const CoolLBMDeck& deck,
                                 auto& gap = sample.wall_gap;
                                 cvt(cw.force_gap_lu, cw.torque_gap_lu,
                                     gap[0], gap[1], gap[2], gap[3], gap[4], gap[5]);
+                                sample.has_wall_gap_terms = cw.has_gap_terms;
+                                if (cw.has_gap_terms) {
+                                    for (int j = 0; j < 4; ++j) {
+                                        auto& v = sample.wall_gap_terms[j];
+                                        const auto& term = cw.gap_terms_lu[j];
+                                        cvt(term.force, term.torque, v[0], v[1], v[2], v[3], v[4], v[5]);
+                                    }
+                                    const auto& mid = cw.midpoint_pressure_lu;
+                                    auto& p = sample.wall_midpoint_pressure;
+                                    cvt(mid.force, mid.torque, p[0], p[1], p[2], p[3], p[4], p[5]);
+                                    for (int j = 0; j < 4; ++j) {
+                                        const auto& term = cw.control_volume_lu[j];
+                                        auto& v = sample.wall_control_volume[j];
+                                        cvt(term.force, term.torque, v[0], v[1], v[2], v[3], v[4], v[5]);
+                                    }
+                                    for (double& v : sample.wall_control_volume[3]) v *= deck.resolved_dt;
+                                }
                                 sample.wm_cell_count = cw.wm_cell_count;
                                 sample.wm_mean_alpha = (cw.wm_cell_count > 0.0) ? (cw.wm_alpha_sum / cw.wm_cell_count) : 0.0;
                                 sample.wm_mean_yplus = (cw.wm_cell_count > 0.0) ? (cw.wm_yplus_sum / cw.wm_cell_count) : 0.0;
@@ -1989,6 +2124,7 @@ bool run_uniform_case(const CoolLBMDeck& deck,
 
     if (divergence_guarded) {
         io_worker.drain(manifest);
+        finalize_acoustics_and_record(acoustics.get(), manifest, summary);
         write_probe_csvs(output_dir, deck.output_prefix, probes, &manifest, completed_steps,
                          static_cast<double>(completed_steps) * deck.resolved_dt);
         if (coollbm::mpi_is_root()) {
@@ -2067,6 +2203,7 @@ bool run_uniform_case(const CoolLBMDeck& deck,
         }
     }
 
+    finalize_acoustics_and_record(acoustics.get(), manifest, summary);
     write_probe_csvs(output_dir, deck.output_prefix, probes, &manifest, completed_steps,
                      static_cast<double>(completed_steps) * deck.resolved_dt);
     if (coollbm::mpi_is_root()) {
@@ -2367,6 +2504,41 @@ bool run_nested_case(const CoolLBMDeck& deck,
         summary.particles_total = particles->particle_count();
         log_info("Nested particle advection initialized: count=" + std::to_string(summary.particles_total) +
                  ", substeps=" + std::to_string(particles->substeps_per_coarse_step()) + "/coarse");
+    }
+
+    // GPU-resident Aeroacoustics (vertical nested hierarchy)
+    std::unique_ptr<coollbm::acoustics::AcousticsRuntime> acoustics;
+    if (deck.acoustics.any_active()) {
+        std::vector<coollbm::acoustics::LevelBinding> ac_levels;
+        ac_levels.reserve(nested.levels.size());
+        for (auto& owned : nested.levels) {
+            coollbm::acoustics::LevelBinding lb;
+            lb.solver = owned.solver.get();
+            lb.dx_phys = owned.plan.dx_si;
+            lb.dt_phys = deck.resolved_dt / static_cast<double>(std::max<std::uint32_t>(1u, owned.plan.ratio_to_coarse));
+            lb.ratio_to_coarse = owned.plan.ratio_to_coarse;
+            lb.label = owned.plan.label;
+            lb.origin_phys = {
+                deck.origin[0] + 0.5 * owned.plan.dx_si,
+                deck.origin[1] + 0.5 * owned.plan.dx_si,
+                ground_top_z + owned.plan.z_begin_agl_si +
+                    (0.5 - static_cast<double>(owned.plan.physical_first_z())) * owned.plan.dx_si
+            };
+            ac_levels.push_back(std::move(lb));
+        }
+        acoustics = std::make_unique<coollbm::acoustics::AcousticsRuntime>(
+            std::move(ac_levels),
+            deck.acoustics,
+            build_acoustics_scaling(deck),
+            deck.resolved_steps,
+            deck.base_dir,
+            output_dir,
+            deck.output_prefix);
+        std::string ac_err;
+        if (!acoustics->initialize(ac_err)) {
+            summary.error = "Nested acoustics initialization failed: " + ac_err;
+            return false;
+        }
     }
 
     // Resolve Cartesian probes onto owning nested levels
@@ -2671,10 +2843,16 @@ bool run_nested_case(const CoolLBMDeck& deck,
         const bool need_macros = (particles != nullptr) || use_macro_bridge_macros ||
             need_stats || need_probe || need_unsteady || pending_snapshot ||
             eval_monitor_now || live_preview_now || next_step == deck.resolved_steps;
-        for (auto& owned : nested.levels) {
-            owned.solver->set_step_writes_macros(need_macros);
+        const bool need_ac_p_only = !need_macros && acoustics &&
+            acoustics->needs_full_domain_pressure_at_step(next_step);
+        for (std::size_t li = 0u; li < nested.levels.size(); ++li) {
+            nested.levels[li].solver->set_step_write_macros_mode(
+                need_macros ? 1u : ((li == 0u && need_ac_p_only) ? 2u : 0u));
         }
         scheduler->advance_one_coarse_step();
+        if (acoustics) {
+            acoustics->sample_step(next_step);
+        }
         if (particles) {
             particles->advance_after_coarse_step(step);
             particles->write_snapshot_if_due(next_step, false);
@@ -3051,6 +3229,7 @@ bool run_nested_case(const CoolLBMDeck& deck,
 
     if (divergence_guarded) {
         io_worker.drain(manifest);
+        finalize_acoustics_and_record(acoustics.get(), manifest, summary);
         write_probe_csvs(output_dir, deck.output_prefix, probes, &manifest, completed_steps,
                          static_cast<double>(completed_steps) * deck.resolved_dt);
         if (coollbm::mpi_is_root()) {
@@ -3176,6 +3355,7 @@ bool run_nested_case(const CoolLBMDeck& deck,
         }
     }
 
+    finalize_acoustics_and_record(acoustics.get(), manifest, summary);
     write_probe_csvs(output_dir, deck.output_prefix, probes, &manifest, completed_steps,
                      static_cast<double>(completed_steps) * deck.resolved_dt);
     if (coollbm::mpi_is_root()) {
@@ -4219,6 +4399,42 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
 
     std::uint64_t avg_count = 0u;
     std::uint64_t completed_steps = start_step;
+
+    // GPU-resident Aeroacoustics (3D box-nested hierarchy)
+    std::unique_ptr<coollbm::acoustics::AcousticsRuntime> acoustics;
+    if (deck.acoustics.any_active()) {
+        std::vector<coollbm::acoustics::LevelBinding> ac_levels;
+        ac_levels.reserve(n_levels);
+        for (std::size_t li = 0u; li < n_levels; ++li) {
+            const auto& lp = levels[li].plan;
+            coollbm::acoustics::LevelBinding lb;
+            lb.solver = levels[li].solver.get();
+            lb.dx_phys = lp.dx_si;
+            lb.dt_phys = deck.resolved_dt / static_cast<double>(std::max<std::uint32_t>(1u, lp.ratio_to_coarse));
+            lb.ratio_to_coarse = lp.ratio_to_coarse;
+            lb.label = lp.label;
+            lb.lrf = lp.lrf;
+            lb.origin_phys = {
+                lp.origin_si[0] + 0.5 * lp.dx_si,
+                lp.origin_si[1] + 0.5 * lp.dx_si,
+                lp.origin_si[2] + 0.5 * lp.dx_si
+            };
+            ac_levels.push_back(std::move(lb));
+        }
+        acoustics = std::make_unique<coollbm::acoustics::AcousticsRuntime>(
+            std::move(ac_levels),
+            deck.acoustics,
+            build_acoustics_scaling(deck),
+            deck.resolved_steps,
+            deck.base_dir,
+            output_dir,
+            deck.output_prefix);
+        std::string ac_err;
+        if (!acoustics->initialize(ac_err)) {
+            summary.error = "Box-nested acoustics initialization failed: " + ac_err;
+            return false;
+        }
+    }
     bool pending_snapshot = false;
     bool pending_live_preview = false;
     std::uint32_t pending_live_stride = 0u;
@@ -4259,12 +4475,21 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
         const bool live_preview_now = (step_dec.live_preview_now != 0u);
         const bool need_macros = need_stats || need_probe || need_unsteady || pending_snapshot ||
             eval_monitor_now || live_preview_now || (next_step == deck.resolved_steps);
-        for (auto& lv : levels) lv.solver->set_step_writes_macros(need_macros);
+        const bool need_ac_p_only = !need_macros && acoustics &&
+            acoustics->needs_full_domain_pressure_at_step(next_step);
+        for (std::size_t li = 0u; li < n_levels; ++li) {
+            levels[li].solver->set_step_write_macros_mode(
+                need_macros ? 1u : ((li == 0u && need_ac_p_only) ? 2u : 0u));
+            if (auto* wall = levels[li].solver->curved_walls()) wall->set_collect_reaction(eval_monitor_now);
+        }
 
         if (!scheduler.advance_one_coarse_step(step_err)) {
             coollbm::app::run_progress().end(&scheduler);
             summary.error = step_err;
             return false;
+        }
+        if (acoustics) {
+            acoustics->sample_step(next_step);
         }
         if (deck.thermal_enabled) {
             for (auto& lv : levels) {
@@ -4465,6 +4690,25 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
                                                 fx_m, fy_m, fz_m, mx_m, my_m, mz_m);
                                 add_reaction_to(cw.force_gap_lu, cw.torque_gap_lu,
                                                 gap[0], gap[1], gap[2], gap[3], gap[4], gap[5]);
+                                if (cw.has_gap_terms) {
+                                    sample.has_wall_gap_terms = true;
+                                    for (int j = 0; j < 4; ++j) {
+                                        auto& v = sample.wall_gap_terms[j];
+                                        const auto& term = cw.gap_terms_lu[j];
+                                        add_reaction_to(term.force, term.torque, v[0], v[1], v[2], v[3], v[4], v[5]);
+                                    }
+                                    const auto& mid = cw.midpoint_pressure_lu;
+                                    auto& p = sample.wall_midpoint_pressure;
+                                    add_reaction_to(mid.force, mid.torque, p[0], p[1], p[2], p[3], p[4], p[5]);
+                                    for (int j = 0; j < 4; ++j) {
+                                        const auto& term = cw.control_volume_lu[j];
+                                        auto& v = sample.wall_control_volume[j];
+                                        double w[6] = {};
+                                        add_reaction_to(term.force, term.torque, w[0], w[1], w[2], w[3], w[4], w[5]);
+                                        for (int k = 0; k < 6; ++k)
+                                            v[k] += w[k] * (j == 3 ? lv.plan.dt_si : 1.);
+                                    }
+                                }
                                 wm_alpha_sum += cw.wm_alpha_sum;
                                 wm_cell_count += cw.wm_cell_count;
                                 wm_yplus_sum += cw.wm_yplus_sum;
@@ -4729,6 +4973,7 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
 
     if (divergence_guarded) {
         io_worker.drain(manifest);
+        finalize_acoustics_and_record(acoustics.get(), manifest, summary);
         write_probe_csvs(output_dir, deck.output_prefix, probes, &manifest, completed_steps,
                          static_cast<double>(completed_steps) * deck.resolved_dt);
         if (coollbm::mpi_is_root()) {
@@ -4788,6 +5033,7 @@ bool run_box_nested_case(const CoolLBMDeck& deck,
         }
     }
 
+    finalize_acoustics_and_record(acoustics.get(), manifest, summary);
     write_probe_csvs(output_dir, deck.output_prefix, probes, &manifest, completed_steps,
                      static_cast<double>(completed_steps) * deck.resolved_dt);
     if (coollbm::mpi_is_root()) {

@@ -52,6 +52,10 @@ signals:
     void removeDerivedPartRequested(const QString& partId);
     void addProbeRequested(bool isLine);
     void removeProbeRequested(int index);
+    void addAcousticMicrophoneRequested(const QString& kind);
+    void removeAcousticMicrophoneRequested(int index);
+    void addAcousticObserverRequested(const QString& kind);
+    void removeAcousticObserverRequested(int index);
     void newSceneRequested(const QString& kind);
     void openSceneRequested(const QString& sceneId);
     void deleteSceneRequested(const QString& sceneId);

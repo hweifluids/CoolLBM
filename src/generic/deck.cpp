@@ -435,6 +435,78 @@ bool parse_geometry_entry(const TomlValue& tbl, const std::size_t idx,
     return true;
 }
 
+bool parse_acoustic_receiver_entry(const TomlValue& tbl,
+                                   const std::string& sec,
+                                   const std::string& default_prefix,
+                                   const std::size_t idx,
+                                   coollbm::acoustics::ReceiverSpec& r,
+                                   std::string& error) {
+    static const std::set<std::string> allowed = {
+        "name", "kind", "type", "position", "start", "end",
+        "center", "axis", "radius", "start_angle_deg", "end_angle_deg", "count",
+        "co_rotating"
+    };
+    if (!validate_allowed_keys(tbl, sec, allowed, error)) return false;
+
+    if (!read_string(tbl, "name", r.name, error)) return false;
+    if (r.name.empty()) r.name = default_prefix + "_" + std::to_string(idx);
+    if (!read_bool(tbl, "co_rotating", r.co_rotating, error)) return false;
+
+    std::string kind_str;
+    if (!read_string(tbl, "kind", kind_str, error)) return false;
+    if (kind_str.empty()) {
+        if (!read_string(tbl, "type", kind_str, error)) return false;
+    }
+
+    bool has_pos = false, has_start = false, has_end = false, has_center = false;
+    if (!read_vec3_double(tbl, "position", r.position, has_pos, error)) return false;
+    if (!read_vec3_double(tbl, "start", r.start, has_start, error)) return false;
+    if (!read_vec3_double(tbl, "end", r.end, has_end, error)) return false;
+    if (!read_vec3_double(tbl, "center", r.center, has_center, error)) return false;
+    if (!read_vec3_double(tbl, "axis", r.axis, error)) return false;
+    bool has_radius = false;
+    if (!read_double(tbl, "radius", r.radius, has_radius, error)) return false;
+    if (!read_double(tbl, "start_angle_deg", r.start_angle_deg, error)) return false;
+    if (!read_double(tbl, "end_angle_deg", r.end_angle_deg, error)) return false;
+    std::uint64_t cnt = 1u;
+    bool has_cnt = false;
+    if (!read_u64(tbl, "count", cnt, has_cnt, error)) return false;
+
+    if (!kind_str.empty()) {
+        if (!coollbm::acoustics::parse_array_kind(kind_str, r.kind)) {
+            error = "[" + sec + "]: unknown array kind '" + kind_str + "' (expected point, line, or circle)";
+            return false;
+        }
+    } else if (has_center || has_radius) {
+        r.kind = coollbm::acoustics::ArrayKind::Circle;
+    } else if (has_start || has_end) {
+        r.kind = coollbm::acoustics::ArrayKind::Line;
+    } else {
+        r.kind = coollbm::acoustics::ArrayKind::Point;
+    }
+
+    if (r.kind == coollbm::acoustics::ArrayKind::Point) {
+        if (!has_pos) {
+            error = "[" + sec + "]: point receiver requires 'position = [x, y, z]'";
+            return false;
+        }
+        r.count = 1u;
+    } else if (r.kind == coollbm::acoustics::ArrayKind::Line) {
+        if (!has_start || !has_end) {
+            error = "[" + sec + "]: line array requires both 'start' and 'end'";
+            return false;
+        }
+        r.count = has_cnt ? static_cast<std::uint32_t>(std::max<std::uint64_t>(1u, cnt)) : 2u;
+    } else {
+        if (!has_center || !(r.radius > 0.0)) {
+            error = "[" + sec + "]: circle array requires 'center' and positive 'radius'";
+            return false;
+        }
+        r.count = has_cnt ? static_cast<std::uint32_t>(std::max<std::uint64_t>(1u, cnt)) : 12u;
+    }
+    return true;
+}
+
 bool parse_probe_entry(const TomlValue& tbl, const std::size_t idx, ProbeSpec& p, std::string& error) {
     const std::string sec = "probes[" + std::to_string(idx) + "]";
     static const std::set<std::string> allowed = {
@@ -822,7 +894,57 @@ bool resolve_and_validate(CoolLBMDeck& deck, std::string& error) {
         }
     }
 
-    // 6. Validate VTKHDF availability if requested
+    // 6. Resolve linked rotating FWH zone/body & validate acoustics config
+    if (deck.acoustics.enabled) {
+        auto& fw = deck.acoustics.fwh;
+        if (fw.enabled && !fw.lrf_zone.empty()) {
+            bool matched = false;
+            for (const auto& bx : deck.nesting_boxes) {
+                if (bx.name == fw.lrf_zone && bx.rotating_frame) {
+                    fw.rotating = true;
+                    fw.use_quintic_ramp = true;
+                    fw.rotation_center = bx.has_rotation_center ? bx.rotation_center
+                        : std::array<double, 3>{
+                            0.5 * (bx.min_corner[0] + bx.max_corner[0]),
+                            0.5 * (bx.min_corner[1] + bx.max_corner[1]),
+                            0.5 * (bx.min_corner[2] + bx.max_corner[2])};
+                    fw.rotation_axis = bx.rotation_axis;
+                    fw.rpm = bx.rpm;
+                    fw.angular_velocity = bx.angular_velocity;
+                    fw.initial_angle_deg = bx.initial_angle_deg;
+                    fw.ramp_duration = bx.ramp_duration;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                for (const auto& g : deck.geometries) {
+                    if (g.name == fw.lrf_zone) {
+                        fw.rotating = true;
+                        fw.use_quintic_ramp = false;
+                        fw.rotation_center = g.has_rotation_center ? g.rotation_center : g.center;
+                        fw.rotation_axis = g.rotation_axis;
+                        fw.rpm = g.rpm;
+                        fw.angular_velocity = g.angular_velocity;
+                        fw.initial_angle_deg = g.initial_angle_deg;
+                        fw.ramp_duration = g.ramp_duration;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) {
+                error = "[acoustics.fwh]: lrf_zone '" + fw.lrf_zone +
+                        "' did not match any [[nesting.boxes]] (with sliding_lrf=true) or [[geometry]] name";
+                return false;
+            }
+        }
+        if (!coollbm::acoustics::validate_config(deck.acoustics, deck.unit_mode == UnitMode::SI, error)) {
+            return false;
+        }
+    }
+
+    // 7. Validate VTKHDF availability if requested
     if (deck.output_vtkhdf && !COOLLBM_HAS_VTKHDF) {
         error = "[output]: vtkhdf = true requested, but this CoolLBM build does not include HDF5/VTKHDF support";
         return false;
@@ -861,7 +983,7 @@ bool parse_coollbm_deck_text(const std::string& text,
     static const std::set<std::string> top_allowed = {
         "case", "units", "domain", "lattice", "time", "physics",
         "initial", "boundaries", "geometry", "nesting",
-        "particles", "probes", "statistics", "output",
+        "particles", "acoustics", "probes", "statistics", "output",
         "aerodynamics", "stopping"
     };
     if (!validate_allowed_keys(root, "root", top_allowed, error)) return false;
@@ -1597,6 +1719,161 @@ bool parse_coollbm_deck_text(const std::string& text,
         deck.particles.max_particles = mp;
     }
 
+    // [acoustics]
+    if (const TomlValue* ac = root.find("acoustics")) {
+        if (!validate_allowed_keys(*ac, "acoustics", {
+                "enabled", "start_step", "sample_stride", "reference_pressure",
+                "ambient_pressure", "speed_of_sound", "freestream_velocity",
+                "compute_spectra", "welch_segments", "flush_interval_steps",
+                "near_field", "microphones", "fwh"}, error)) return false;
+        if (!read_bool(*ac, "enabled", deck.acoustics.enabled, error)) return false;
+        if (!read_u64(*ac, "start_step", deck.acoustics.start_step, error)) return false;
+        if (!read_u64(*ac, "sample_stride", deck.acoustics.sample_stride, error)) return false;
+        if (!read_double(*ac, "reference_pressure", deck.acoustics.reference_pressure, error)) return false;
+        if (!read_double(*ac, "ambient_pressure", deck.acoustics.ambient_pressure, error)) return false;
+        if (!read_double(*ac, "speed_of_sound", deck.acoustics.speed_of_sound, error)) return false;
+        if (!read_vec3_double(*ac, "freestream_velocity", deck.acoustics.freestream_velocity, error)) return false;
+        if (!read_bool(*ac, "compute_spectra", deck.acoustics.compute_spectra, error)) return false;
+        std::uint64_t ws = deck.acoustics.welch_segments;
+        if (!read_u64(*ac, "welch_segments", ws, error)) return false;
+        deck.acoustics.welch_segments = static_cast<std::uint32_t>(std::max<std::uint64_t>(1u, ws));
+        std::uint64_t fi_steps = deck.acoustics.flush_interval_steps;
+        if (!read_u64(*ac, "flush_interval_steps", fi_steps, error)) return false;
+        deck.acoustics.flush_interval_steps = static_cast<std::uint32_t>(fi_steps);
+
+        if (const TomlValue* nf = ac->find("near_field")) {
+            if (!validate_allowed_keys(*nf, "acoustics.near_field", {
+                    "enabled", "field_enabled", "field_stride",
+                    "roi_enabled", "roi_min", "roi_max",
+                    "trilinear_interpolation"}, error)) return false;
+            if (!read_bool(*nf, "enabled", deck.acoustics.near_field.enabled, error)) return false;
+            if (!read_bool(*nf, "field_enabled", deck.acoustics.near_field.field_enabled, error)) return false;
+            if (!read_u64(*nf, "field_stride", deck.acoustics.near_field.field_stride, error)) return false;
+            if (!read_bool(*nf, "roi_enabled", deck.acoustics.near_field.roi_enabled, error)) return false;
+            if (!read_vec3_double(*nf, "roi_min", deck.acoustics.near_field.roi_min, error)) return false;
+            if (!read_vec3_double(*nf, "roi_max", deck.acoustics.near_field.roi_max, error)) return false;
+            if (!read_bool(*nf, "trilinear_interpolation", deck.acoustics.near_field.trilinear_interpolation, error)) return false;
+        }
+
+        if (const TomlValue* mics = ac->find("microphones")) {
+            if (!mics->is_array()) {
+                error = "line " + std::to_string(mics->line) + ": acoustics.microphones must be an array of tables ([[acoustics.microphones]])";
+                return false;
+            }
+            deck.acoustics.microphones.reserve(mics->array_val.size());
+            for (std::size_t i = 0u; i < mics->array_val.size(); ++i) {
+                coollbm::acoustics::ReceiverSpec spec;
+                if (!parse_acoustic_receiver_entry(
+                        mics->array_val[i],
+                        "acoustics.microphones[" + std::to_string(i) + "]",
+                        "mic",
+                        i,
+                        spec,
+                        error)) return false;
+                deck.acoustics.microphones.push_back(std::move(spec));
+            }
+        }
+
+        if (const TomlValue* fw = ac->find("fwh")) {
+            if (!validate_allowed_keys(*fw, "acoustics.fwh", {
+                    "enabled", "surface_kind", "surface_type",
+                    "min", "max", "open_faces",
+                    "center", "radius", "height", "axis", "tessellation", "include_caps",
+                    "file", "translate", "rotate_deg", "scale",
+                    "panel_spacing_lu", "sample_offset_lu",
+                    "trilinear_interpolation", "convective",
+                    "rotating", "lrf_zone", "rotation_center", "rotation_axis",
+                    "rpm", "angular_velocity", "initial_angle_deg", "ramp_duration",
+                    "observers"}, error)) return false;
+            if (!read_bool(*fw, "enabled", deck.acoustics.fwh.enabled, error)) return false;
+            std::string sk_str, st_str;
+            if (!read_string(*fw, "surface_kind", sk_str, error)) return false;
+            if (!sk_str.empty() && !coollbm::acoustics::parse_fwh_surface_kind(sk_str, deck.acoustics.fwh.surface_kind)) {
+                error = "[acoustics.fwh]: unknown surface_kind '" + sk_str + "' (expected box, sphere, cylinder, or stl)";
+                return false;
+            }
+            if (!read_string(*fw, "surface_type", st_str, error)) return false;
+            if (!st_str.empty() && !coollbm::acoustics::parse_fwh_surface_type(st_str, deck.acoustics.fwh.surface_type)) {
+                error = "[acoustics.fwh]: unknown surface_type '" + st_str + "' (expected permeable or impermeable)";
+                return false;
+            }
+            if (!read_vec3_double(*fw, "min", deck.acoustics.fwh.min_corner, error)) return false;
+            if (!read_vec3_double(*fw, "max", deck.acoustics.fwh.max_corner, error)) return false;
+            if (const TomlValue* of = fw->find("open_faces")) {
+                if (!of->is_array()) {
+                    error = "[acoustics.fwh]: open_faces must be an array of face names";
+                    return false;
+                }
+                deck.acoustics.fwh.open_face_mask = coollbm::acoustics::FWH_OPEN_NONE;
+                for (const TomlValue& item : of->array_val) {
+                    if (item.type != TomlValue::Type::String) {
+                        error = "[acoustics.fwh]: open_faces elements must be strings";
+                        return false;
+                    }
+                    std::uint32_t bit = 0u;
+                    if (!coollbm::acoustics::parse_open_face_name(item.string_val, bit)) {
+                        error = "[acoustics.fwh]: unknown face name '" + item.string_val + "' in open_faces";
+                        return false;
+                    }
+                    deck.acoustics.fwh.open_face_mask |= bit;
+                }
+            }
+            if (!read_vec3_double(*fw, "center", deck.acoustics.fwh.center, error)) return false;
+            if (!read_double(*fw, "radius", deck.acoustics.fwh.radius, error)) return false;
+            if (!read_double(*fw, "height", deck.acoustics.fwh.height, error)) return false;
+            std::string ax_str;
+            if (!read_string(*fw, "axis", ax_str, error)) return false;
+            if (!ax_str.empty()) {
+                const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(ax_str[0])));
+                if (c != 'x' && c != 'y' && c != 'z') {
+                    error = "[acoustics.fwh]: axis must be 'x', 'y', or 'z'";
+                    return false;
+                }
+                deck.acoustics.fwh.axis = c;
+            }
+            std::uint64_t tess = deck.acoustics.fwh.tessellation;
+            if (!read_u64(*fw, "tessellation", tess, error)) return false;
+            deck.acoustics.fwh.tessellation = static_cast<std::uint32_t>(std::max<std::uint64_t>(8u, tess));
+            if (!read_bool(*fw, "include_caps", deck.acoustics.fwh.include_caps, error)) return false;
+            if (!read_string(*fw, "file", deck.acoustics.fwh.stl_file, error)) return false;
+            if (!read_vec3_double(*fw, "translate", deck.acoustics.fwh.translate, error)) return false;
+            if (!read_vec3_double(*fw, "rotate_deg", deck.acoustics.fwh.rotate_deg, error)) return false;
+            if (!read_double(*fw, "scale", deck.acoustics.fwh.scale, error)) return false;
+            if (!read_double(*fw, "panel_spacing_lu", deck.acoustics.fwh.panel_spacing_lu, error)) return false;
+            if (!read_double(*fw, "sample_offset_lu", deck.acoustics.fwh.sample_offset_lu, error)) return false;
+            if (!read_bool(*fw, "trilinear_interpolation", deck.acoustics.fwh.trilinear_interpolation, error)) return false;
+            if (!read_bool(*fw, "convective", deck.acoustics.fwh.convective, error)) return false;
+            if (!read_bool(*fw, "rotating", deck.acoustics.fwh.rotating, error)) return false;
+            if (!read_string(*fw, "lrf_zone", deck.acoustics.fwh.lrf_zone, error)) return false;
+            if (!read_vec3_double(*fw, "rotation_center", deck.acoustics.fwh.rotation_center, error)) return false;
+            if (!read_vec3_double(*fw, "rotation_axis", deck.acoustics.fwh.rotation_axis, error)) return false;
+            if (!read_double(*fw, "rpm", deck.acoustics.fwh.rpm, error)) return false;
+            if (!read_vec3_double(*fw, "angular_velocity", deck.acoustics.fwh.angular_velocity, error)) return false;
+            if (!read_double(*fw, "initial_angle_deg", deck.acoustics.fwh.initial_angle_deg, error)) return false;
+            if (!read_double(*fw, "ramp_duration", deck.acoustics.fwh.ramp_duration, error)) return false;
+            if (!deck.acoustics.fwh.lrf_zone.empty()) deck.acoustics.fwh.rotating = true;
+
+            if (const TomlValue* obs = fw->find("observers")) {
+                if (!obs->is_array()) {
+                    error = "line " + std::to_string(obs->line) + ": acoustics.fwh.observers must be an array of tables ([[acoustics.fwh.observers]])";
+                    return false;
+                }
+                deck.acoustics.fwh.observers.reserve(obs->array_val.size());
+                for (std::size_t i = 0u; i < obs->array_val.size(); ++i) {
+                    coollbm::acoustics::ReceiverSpec spec;
+                    if (!parse_acoustic_receiver_entry(
+                            obs->array_val[i],
+                            "acoustics.fwh.observers[" + std::to_string(i) + "]",
+                            "observer",
+                            i,
+                            spec,
+                            error)) return false;
+                    deck.acoustics.fwh.observers.push_back(std::move(spec));
+                }
+            }
+        }
+    }
+
     // [[probes]]
     if (const TomlValue* pr = root.find("probes")) {
         if (!pr->is_array()) {
@@ -1786,6 +2063,32 @@ const char* particle_integrator_toml_name(const coollbm::particle_advection::Int
     case coollbm::particle_advection::Integrator::Rk6: return "rk6";
     }
     return "rk4";
+}
+
+void write_acoustic_receiver_toml(std::ostringstream& out,
+                                  const char* header,
+                                  const coollbm::acoustics::ReceiverSpec& r) {
+    out << header << "\n";
+    out << "name = " << toml_quote(r.name) << "\n";
+    out << "kind = " << toml_quote(coollbm::acoustics::array_kind_name(r.kind)) << "\n";
+    if (r.kind == coollbm::acoustics::ArrayKind::Point) {
+        out << "position = " << toml_vec3(r.position) << "\n";
+    } else if (r.kind == coollbm::acoustics::ArrayKind::Line) {
+        out << "start = " << toml_vec3(r.start) << "\n";
+        out << "end = " << toml_vec3(r.end) << "\n";
+        out << "count = " << r.count << "\n";
+    } else {
+        out << "center = " << toml_vec3(r.center) << "\n";
+        out << "axis = " << toml_vec3(r.axis) << "\n";
+        out << "radius = " << toml_num(r.radius) << "\n";
+        out << "start_angle_deg = " << toml_num(r.start_angle_deg) << "\n";
+        out << "end_angle_deg = " << toml_num(r.end_angle_deg) << "\n";
+        out << "count = " << r.count << "\n";
+    }
+    if (r.co_rotating) {
+        out << "co_rotating = true\n";
+    }
+    out << "\n";
 }
 
 } // namespace
@@ -2190,6 +2493,101 @@ std::string format_coollbm_deck_toml(const CoolLBMDeck& deck) {
         out << "max_particles = " << deck.particles.max_particles << "\n\n";
     }
 
+    if (deck.acoustics.enabled || deck.acoustics.near_field.enabled || deck.acoustics.fwh.enabled ||
+        !deck.acoustics.microphones.empty() || !deck.acoustics.fwh.observers.empty()) {
+        const auto& ac = deck.acoustics;
+        out << "[acoustics]\n";
+        out << "enabled = " << (ac.enabled ? "true" : "false") << "\n";
+        if (ac.start_step > 0u) out << "start_step = " << ac.start_step << "\n";
+        out << "sample_stride = " << std::max<std::uint64_t>(1u, ac.sample_stride) << "\n";
+        out << "reference_pressure = " << toml_num(ac.reference_pressure) << "\n";
+        if (ac.ambient_pressure > 0.0) out << "ambient_pressure = " << toml_num(ac.ambient_pressure) << "\n";
+        if (ac.speed_of_sound > 0.0) out << "speed_of_sound = " << toml_num(ac.speed_of_sound) << "\n";
+        if (ac.freestream_velocity[0] != 0.0 || ac.freestream_velocity[1] != 0.0 || ac.freestream_velocity[2] != 0.0) {
+            out << "freestream_velocity = " << toml_vec3(ac.freestream_velocity) << "\n";
+        }
+        out << "compute_spectra = " << (ac.compute_spectra ? "true" : "false") << "\n";
+        if (ac.welch_segments != 4u) out << "welch_segments = " << ac.welch_segments << "\n";
+        if (ac.flush_interval_steps > 0u) out << "flush_interval_steps = " << ac.flush_interval_steps << "\n";
+        out << "\n";
+
+        out << "[acoustics.near_field]\n";
+        out << "enabled = " << (ac.near_field.enabled ? "true" : "false") << "\n";
+        out << "field_enabled = " << (ac.near_field.field_enabled ? "true" : "false") << "\n";
+        out << "field_stride = " << std::max<std::uint64_t>(1u, ac.near_field.field_stride) << "\n";
+        if (ac.near_field.roi_enabled) {
+            out << "roi_enabled = true\n";
+            out << "roi_min = " << toml_vec3(ac.near_field.roi_min) << "\n";
+            out << "roi_max = " << toml_vec3(ac.near_field.roi_max) << "\n";
+        }
+        out << "trilinear_interpolation = " << (ac.near_field.trilinear_interpolation ? "true" : "false") << "\n\n";
+
+        for (const auto& m : ac.microphones) {
+            write_acoustic_receiver_toml(out, "[[acoustics.microphones]]", m);
+        }
+
+        out << "[acoustics.fwh]\n";
+        out << "enabled = " << (ac.fwh.enabled ? "true" : "false") << "\n";
+        out << "surface_kind = " << toml_quote(coollbm::acoustics::fwh_surface_kind_name(ac.fwh.surface_kind)) << "\n";
+        out << "surface_type = " << toml_quote(coollbm::acoustics::fwh_surface_type_name(ac.fwh.surface_type)) << "\n";
+        if (ac.fwh.surface_kind == coollbm::acoustics::FwhSurfaceKind::Box) {
+            out << "min = " << toml_vec3(ac.fwh.min_corner) << "\n";
+            out << "max = " << toml_vec3(ac.fwh.max_corner) << "\n";
+            if (ac.fwh.open_face_mask != 0u) {
+                const auto names = coollbm::acoustics::open_face_names(ac.fwh.open_face_mask);
+                out << "open_faces = [";
+                for (std::size_t i = 0u; i < names.size(); ++i) {
+                    if (i > 0u) out << ", ";
+                    out << toml_quote(names[i]);
+                }
+                out << "]\n";
+            }
+        } else if (ac.fwh.surface_kind == coollbm::acoustics::FwhSurfaceKind::Sphere) {
+            out << "center = " << toml_vec3(ac.fwh.center) << "\n";
+            out << "radius = " << toml_num(ac.fwh.radius) << "\n";
+            out << "tessellation = " << ac.fwh.tessellation << "\n";
+        } else if (ac.fwh.surface_kind == coollbm::acoustics::FwhSurfaceKind::Cylinder) {
+            out << "center = " << toml_vec3(ac.fwh.center) << "\n";
+            out << "radius = " << toml_num(ac.fwh.radius) << "\n";
+            out << "height = " << toml_num(ac.fwh.height) << "\n";
+            out << "axis = " << toml_quote(std::string(1u, ac.fwh.axis)) << "\n";
+            out << "tessellation = " << ac.fwh.tessellation << "\n";
+            out << "include_caps = " << (ac.fwh.include_caps ? "true" : "false") << "\n";
+        } else {
+            out << "file = " << toml_quote(ac.fwh.stl_file) << "\n";
+            if (ac.fwh.translate[0] != 0.0 || ac.fwh.translate[1] != 0.0 || ac.fwh.translate[2] != 0.0) {
+                out << "translate = " << toml_vec3(ac.fwh.translate) << "\n";
+            }
+            if (ac.fwh.rotate_deg[0] != 0.0 || ac.fwh.rotate_deg[1] != 0.0 || ac.fwh.rotate_deg[2] != 0.0) {
+                out << "rotate_deg = " << toml_vec3(ac.fwh.rotate_deg) << "\n";
+            }
+            if (ac.fwh.scale != 1.0) out << "scale = " << toml_num(ac.fwh.scale) << "\n";
+        }
+        out << "panel_spacing_lu = " << toml_num(ac.fwh.panel_spacing_lu) << "\n";
+        if (ac.fwh.sample_offset_lu > 0.0) out << "sample_offset_lu = " << toml_num(ac.fwh.sample_offset_lu) << "\n";
+        out << "trilinear_interpolation = " << (ac.fwh.trilinear_interpolation ? "true" : "false") << "\n";
+        out << "convective = " << (ac.fwh.convective ? "true" : "false") << "\n";
+        if (ac.fwh.rotating || !ac.fwh.lrf_zone.empty()) {
+            out << "rotating = " << (ac.fwh.rotating ? "true" : "false") << "\n";
+            if (!ac.fwh.lrf_zone.empty()) {
+                out << "lrf_zone = " << toml_quote(ac.fwh.lrf_zone) << "\n";
+            }
+            out << "rotation_center = " << toml_vec3(ac.fwh.rotation_center) << "\n";
+            out << "rotation_axis = " << toml_vec3(ac.fwh.rotation_axis) << "\n";
+            if (ac.fwh.rpm != 0.0) out << "rpm = " << toml_num(ac.fwh.rpm) << "\n";
+            if (ac.fwh.angular_velocity[0] != 0.0 || ac.fwh.angular_velocity[1] != 0.0 || ac.fwh.angular_velocity[2] != 0.0) {
+                out << "angular_velocity = " << toml_vec3(ac.fwh.angular_velocity) << "\n";
+            }
+            if (ac.fwh.initial_angle_deg != 0.0) out << "initial_angle_deg = " << toml_num(ac.fwh.initial_angle_deg) << "\n";
+            if (ac.fwh.ramp_duration > 0.0) out << "ramp_duration = " << toml_num(ac.fwh.ramp_duration) << "\n";
+        }
+        out << "\n";
+
+        for (const auto& o : ac.fwh.observers) {
+            write_acoustic_receiver_toml(out, "[[acoustics.fwh.observers]]", o);
+        }
+    }
+
     for (const auto& pr : deck.probes) {
         out << "[[probes]]\n";
         out << "name = " << toml_quote(pr.name) << "\n";
@@ -2375,6 +2773,9 @@ std::string format_coollbm_deck_dump(const CoolLBMDeck& deck) {
     out << "geometries = " << deck.geometries.size() << "\n";
     out << "nesting_enabled = " << (deck.nesting_enabled ? "true" : "false") << "\n";
     out << "particles_enabled = " << (deck.particles.enabled ? "true" : "false") << "\n";
+    out << "acoustics_enabled = " << (deck.acoustics.enabled ? "true" : "false") << "\n";
+    out << "acoustics_near_field_enabled = " << (deck.acoustics.near_field.enabled ? "true" : "false") << "\n";
+    out << "acoustics_fwh_enabled = " << (deck.acoustics.fwh.enabled ? "true" : "false") << "\n";
     out << "probes = " << deck.probes.size() << "\n";
     return out.str();
 }

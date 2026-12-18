@@ -776,6 +776,10 @@ void MainWindow::wireSignals() {
     connect(simTree_, &SimulationTreeWidget::removeDerivedPartRequested, this, &MainWindow::onRemoveDerivedPart);
     connect(simTree_, &SimulationTreeWidget::addProbeRequested, this, &MainWindow::onAddProbe);
     connect(simTree_, &SimulationTreeWidget::removeProbeRequested, this, &MainWindow::onRemoveProbe);
+    connect(simTree_, &SimulationTreeWidget::addAcousticMicrophoneRequested, this, &MainWindow::onAddAcousticMicrophone);
+    connect(simTree_, &SimulationTreeWidget::removeAcousticMicrophoneRequested, this, &MainWindow::onRemoveAcousticMicrophone);
+    connect(simTree_, &SimulationTreeWidget::addAcousticObserverRequested, this, &MainWindow::onAddAcousticObserver);
+    connect(simTree_, &SimulationTreeWidget::removeAcousticObserverRequested, this, &MainWindow::onRemoveAcousticObserver);
     connect(simTree_, &SimulationTreeWidget::addReportRequested, this, &MainWindow::onAddReport);
     connect(simTree_, &SimulationTreeWidget::evaluateAllReportsRequested, this, &MainWindow::onEvaluateAllReports);
     connect(simTree_, &SimulationTreeWidget::evaluateReportRequested, this, &MainWindow::onEvaluateReport);
@@ -825,6 +829,10 @@ void MainWindow::wireSignals() {
     connect(inspector_, &PropertyInspectorWidget::removeDerivedPartRequested, this, &MainWindow::onRemoveDerivedPart);
     connect(inspector_, &PropertyInspectorWidget::addProbeRequested, this, &MainWindow::onAddProbe);
     connect(inspector_, &PropertyInspectorWidget::removeProbeRequested, this, &MainWindow::onRemoveProbe);
+    connect(inspector_, &PropertyInspectorWidget::addAcousticMicrophoneRequested, this, &MainWindow::onAddAcousticMicrophone);
+    connect(inspector_, &PropertyInspectorWidget::removeAcousticMicrophoneRequested, this, &MainWindow::onRemoveAcousticMicrophone);
+    connect(inspector_, &PropertyInspectorWidget::addAcousticObserverRequested, this, &MainWindow::onAddAcousticObserver);
+    connect(inspector_, &PropertyInspectorWidget::removeAcousticObserverRequested, this, &MainWindow::onRemoveAcousticObserver);
     connect(inspector_, &PropertyInspectorWidget::newSceneRequested, this, &MainWindow::onNewScene);
     connect(inspector_, &PropertyInspectorWidget::openSceneRequested, this, &MainWindow::onOpenSceneTab);
     connect(inspector_, &PropertyInspectorWidget::deleteSceneRequested, this, &MainWindow::onDeleteScene);
@@ -1938,6 +1946,92 @@ void MainWindow::loadResultsFromDir(const QString& dirPath, bool jumpToLatest) {
             }
         }
     }
+
+    // Populate Acoustic Signal, Spectrum, and Directivity plots from acoustics/ CSVs
+    {
+        const auto acSignals = resultCatalog_.acousticsSignalCsvEntries();
+        const auto acSpectra = resultCatalog_.acousticsSpectrumCsvEntries();
+        const QString acSummary = resultCatalog_.acousticsSummaryCsvPath();
+
+        for (const auto& ps : model_.plots) {
+            if (ps.kind == PlotKind::AcousticSignal && !acSignals.isEmpty()) {
+                auto* pw = ensurePlotWidget(ps);
+                pw->clearSeries(true);
+                for (const auto& se : acSignals) {
+                    QFile f(se.absolutePath);
+                    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) continue;
+                    const QStringList h = QString::fromUtf8(f.readLine()).trimmed().toLower().split(',');
+                    const int iT = h.indexOf(QStringLiteral("time"));
+                    const int iP = (h.indexOf(QStringLiteral("p_total")) >= 0)
+                        ? h.indexOf(QStringLiteral("p_total"))
+                        : h.indexOf(QStringLiteral("p_fluct"));
+                    const int iIdx = (h.indexOf(QStringLiteral("observer_index")) >= 0)
+                        ? h.indexOf(QStringLiteral("observer_index"))
+                        : h.indexOf(QStringLiteral("point_index"));
+                    if (iT < 0 || iP < 0) continue;
+                    const QString base = QFileInfo(se.absolutePath).completeBaseName();
+                    while (!f.atEnd()) {
+                        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+                        if (line.isEmpty()) continue;
+                        const QStringList c = line.split(',');
+                        if (c.size() <= qMax(iT, iP)) continue;
+                        const int rIdx = (iIdx >= 0 && iIdx < c.size()) ? c[iIdx].toInt() : 0;
+                        if (rIdx > 3) continue; // keep plot legible for large arrays
+                        pw->appendPoint(QStringLiteral("%1[%2]").arg(base).arg(rIdx), c[iT].toDouble(), c[iP].toDouble());
+                    }
+                }
+            } else if (ps.kind == PlotKind::AcousticSpectrum && !acSpectra.isEmpty()) {
+                auto* pw = ensurePlotWidget(ps);
+                pw->clearSeries(true);
+                for (const auto& se : acSpectra) {
+                    if (se.category != QStringLiteral("acoustics_spectrum_csv")) continue;
+                    QFile f(se.absolutePath);
+                    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) continue;
+                    const QStringList h = QString::fromUtf8(f.readLine()).trimmed().toLower().split(',');
+                    const int iF = h.indexOf(QStringLiteral("freq_hz"));
+                    const int iSpl = h.indexOf(QStringLiteral("spl_db"));
+                    const int iIdx = h.indexOf(QStringLiteral("receiver_index"));
+                    const int iLbl = h.indexOf(QStringLiteral("label"));
+                    if (iF < 0 || iSpl < 0) continue;
+                    while (!f.atEnd()) {
+                        const QString line = QString::fromUtf8(f.readLine()).trimmed();
+                        if (line.isEmpty()) continue;
+                        const QStringList c = line.split(',');
+                        if (c.size() <= qMax(iF, iSpl)) continue;
+                        const int rIdx = (iIdx >= 0 && iIdx < c.size()) ? c[iIdx].toInt() : 0;
+                        if (rIdx > 3) continue;
+                        const double freq = c[iF].toDouble();
+                        if (freq <= 0.0) continue;
+                        const QString lbl = (iLbl >= 0 && iLbl < c.size()) ? c[iLbl] : QStringLiteral("ch_%1").arg(rIdx);
+                        pw->appendPoint(lbl, freq, c[iSpl].toDouble());
+                    }
+                }
+            } else if (ps.kind == PlotKind::AcousticDirectivity && !acSummary.isEmpty()) {
+                auto* pw = ensurePlotWidget(ps);
+                pw->clearSeries(true);
+                QFile f(acSummary);
+                if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                    const QStringList h = QString::fromUtf8(f.readLine()).trimmed().toLower().split(',');
+                    const int iKind = h.indexOf(QStringLiteral("kind"));
+                    const int iGrp = h.indexOf(QStringLiteral("group"));
+                    const int iAng = h.indexOf(QStringLiteral("angle_deg"));
+                    const int iOaspl = h.indexOf(QStringLiteral("oaspl_db"));
+                    if (iAng >= 0 && iOaspl >= 0) {
+                        while (!f.atEnd()) {
+                            const QString line = QString::fromUtf8(f.readLine()).trimmed();
+                            if (line.isEmpty()) continue;
+                            const QStringList c = line.split(',');
+                            if (c.size() <= qMax(iAng, iOaspl)) continue;
+                            const QString series = QStringLiteral("%1:%2")
+                                .arg(iKind >= 0 && iKind < c.size() ? c[iKind] : QStringLiteral("ac"),
+                                     iGrp >= 0 && iGrp < c.size() ? c[iGrp] : QStringLiteral("group"));
+                            pw->appendPoint(series, c[iAng].toDouble(), c[iOaspl].toDouble());
+                        }
+                    }
+                }
+            }
+        }
+    }
     const QString monitorCsv = resultCatalog_.latestMonitorCsvPath();
     if (!monitorCsv.isEmpty()) {
         loadMonitorCsvHistory(monitorCsv);
@@ -2677,6 +2771,93 @@ void MainWindow::onRemoveProbe(int index) {
     onModelEdited(next, QStringLiteral("Delete Probe"), true);
 }
 
+void MainWindow::onAddAcousticMicrophone(const QString& kind) {
+    SimulationModel next = model_;
+    const SimulationDiagnostics d = next.computeDiagnostics();
+    const double cx = next.deck.origin[0] + 0.5 * d.grid[0] * d.dx;
+    const double cy = next.deck.origin[1] + 0.5 * d.grid[1] * d.dx;
+    const double cz = next.deck.origin[2] + 0.5 * d.grid[2] * d.dx;
+    const double span = qMax(d.dx * 4.0, std::min({d.grid[0] * d.dx, d.grid[1] * d.dx, d.grid[2] * d.dx}));
+
+    coollbm::acoustics::ReceiverSpec r;
+    coollbm::acoustics::parse_array_kind(kind.toStdString(), r.kind);
+    r.name = QStringLiteral("mic_%1_%2")
+        .arg(QString::fromLatin1(coollbm::acoustics::array_kind_name(r.kind)))
+        .arg(next.deck.acoustics.microphones.size() + 1).toStdString();
+    r.position = {cx + 0.2 * span, cy, cz};
+    r.start = {cx - 0.3 * span, cy, cz};
+    r.end = {cx + 0.3 * span, cy, cz};
+    r.center = {cx, cy, cz};
+    r.axis = {0.0, 0.0, 1.0};
+    r.radius = 0.3 * span;
+    r.start_angle_deg = 0.0;
+    r.end_angle_deg = 360.0;
+    r.count = (r.kind == coollbm::acoustics::ArrayKind::Point) ? 1u : 12u;
+
+    next.deck.acoustics.enabled = true;
+    next.deck.acoustics.near_field.enabled = true;
+    next.deck.acoustics.microphones.push_back(r);
+    onModelEdited(next, QStringLiteral("Add Near-Field Microphone"), true);
+    simTree_->selectNodeByKey(QStringLiteral("acoustics.mic:%1").arg(model_.deck.acoustics.microphones.size() - 1));
+}
+
+void MainWindow::onRemoveAcousticMicrophone(int index) {
+    if (index < 0 || index >= static_cast<int>(model_.deck.acoustics.microphones.size())) return;
+    SimulationModel next = model_;
+    next.deck.acoustics.microphones.erase(next.deck.acoustics.microphones.begin() + index);
+    onModelEdited(next, QStringLiteral("Delete Near-Field Microphone"), true);
+}
+
+void MainWindow::onAddAcousticObserver(const QString& kind) {
+    SimulationModel next = model_;
+    const SimulationDiagnostics d = next.computeDiagnostics();
+    const double cx = next.deck.origin[0] + 0.5 * d.grid[0] * d.dx;
+    const double cy = next.deck.origin[1] + 0.5 * d.grid[1] * d.dx;
+    const double cz = next.deck.origin[2] + 0.5 * d.grid[2] * d.dx;
+    const double span = qMax(d.dx * 8.0, std::max({d.grid[0] * d.dx, d.grid[1] * d.dx, d.grid[2] * d.dx}));
+
+    coollbm::acoustics::ReceiverSpec r;
+    coollbm::acoustics::parse_array_kind(kind.toStdString(), r.kind);
+    r.name = QStringLiteral("fwh_%1_%2")
+        .arg(QString::fromLatin1(coollbm::acoustics::array_kind_name(r.kind)))
+        .arg(next.deck.acoustics.fwh.observers.size() + 1).toStdString();
+    r.position = {cx, cy + 2.0 * span, cz};
+    r.start = {cx - span, cy + 2.0 * span, cz};
+    r.end = {cx + span, cy + 2.0 * span, cz};
+    r.center = {cx, cy, cz};
+    r.axis = {0.0, 0.0, 1.0};
+    r.radius = 2.0 * span;
+    r.start_angle_deg = 0.0;
+    r.end_angle_deg = 360.0;
+    r.count = (r.kind == coollbm::acoustics::ArrayKind::Point) ? 1u : 24u;
+
+    next.deck.acoustics.enabled = true;
+    next.deck.acoustics.fwh.enabled = true;
+    if (next.deck.acoustics.fwh.surface_kind == coollbm::acoustics::FwhSurfaceKind::Box) {
+        bool validBox = true;
+        for (int c = 0; c < 3; ++c) {
+            if (!(next.deck.acoustics.fwh.max_corner[c] > next.deck.acoustics.fwh.min_corner[c])) validBox = false;
+        }
+        if (!validBox) {
+            for (int c = 0; c < 3; ++c) {
+                const double L = d.grid[c] * d.dx;
+                next.deck.acoustics.fwh.min_corner[c] = next.deck.origin[c] + 0.25 * L;
+                next.deck.acoustics.fwh.max_corner[c] = next.deck.origin[c] + 0.75 * L;
+            }
+        }
+    }
+    next.deck.acoustics.fwh.observers.push_back(r);
+    onModelEdited(next, QStringLiteral("Add Far-Field FWH Observer"), true);
+    simTree_->selectNodeByKey(QStringLiteral("acoustics.observer:%1").arg(model_.deck.acoustics.fwh.observers.size() - 1));
+}
+
+void MainWindow::onRemoveAcousticObserver(int index) {
+    if (index < 0 || index >= static_cast<int>(model_.deck.acoustics.fwh.observers.size())) return;
+    SimulationModel next = model_;
+    next.deck.acoustics.fwh.observers.erase(next.deck.acoustics.fwh.observers.begin() + index);
+    onModelEdited(next, QStringLiteral("Delete Far-Field FWH Observer"), true);
+}
+
 void MainWindow::onNewScene(const QString& kind) {
     SimulationModel next = model_;
     const int n = next.scenes.size() + 1;
@@ -2997,6 +3178,15 @@ void MainWindow::onNewPlot(const QString& kindName) {
     } else if (p.kind == PlotKind::ProbeMonitor) {
         p.xAxisTitle = QStringLiteral("Time (s)");
         p.yAxisTitle = QStringLiteral("|u|");
+    } else if (p.kind == PlotKind::AcousticSignal) {
+        p.xAxisTitle = QStringLiteral("Time (s)");
+        p.yAxisTitle = QStringLiteral("Acoustic Pressure p' (Pa)");
+    } else if (p.kind == PlotKind::AcousticSpectrum) {
+        p.xAxisTitle = QStringLiteral("Frequency (Hz)");
+        p.yAxisTitle = QStringLiteral("SPL (dB re 20 uPa)");
+    } else if (p.kind == PlotKind::AcousticDirectivity) {
+        p.xAxisTitle = QStringLiteral("Observer Angle (deg)");
+        p.yAxisTitle = QStringLiteral("OASPL (dB re 20 uPa)");
     } else {
         const SimulationDiagnostics d = next.computeDiagnostics();
         const double ox = next.deck.origin[0];

@@ -11,9 +11,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace coollbm::solver;
@@ -41,19 +43,32 @@ struct DeckRunResult {
 	std::array<double, 6> pressure{};
 	std::array<double, 6> gap{}, estimate{};
 	std::vector<std::uint64_t> sampling_steps;
+	std::array<double, 3> impulse{}, friction_impulse{};
 	bool has_balance = false;
+	bool has_gap_terms = false;
+	std::array<double, 6> gap_sum{};
+	std::array<double, 6> midpoint{};
+	std::array<double, 6> cv_pressure{}, cv_advection{}, cv_flux{}, cv_momentum{};
+	double control_error = 0.0;
+	std::size_t control_intervals = 0;
 	bool has_pressure = false;
 	double friction_x = 0.0, raw_friction_x = 0.0;
 	double mean_alpha = 0.0;
 	bool has_raw_friction = false;
+	double fx_even_odd_amp = 0.0;
 };
 
 DeckRunResult run_deck_string(const std::string& toml_text, const std::string& tag, std::uint64_t stride = 0u) {
 	DeckRunResult res;
-	const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / ("coollbm_cw_test_" + tag);
+	// Concurrent test executables may use the same deck tag. Only remove
+	// a directory created by this invocation.
+	const auto base = std::filesystem::temp_directory_path();
+	std::filesystem::path tmp_dir;
+	for (unsigned attempt = 0;; ++attempt) {
+		tmp_dir = base / ("coollbm_cw_test_" + tag + "_" + std::to_string(attempt));
+		if (std::filesystem::create_directory(tmp_dir)) break;
+	}
 	std::error_code ec;
-	std::filesystem::remove_all(tmp_dir, ec);
-	std::filesystem::create_directories(tmp_dir, ec);
 
 	coollbm::generic::CoolLBMDeck deck;
 	std::string err;
@@ -124,11 +139,53 @@ DeckRunResult run_deck_string(const std::string& toml_text, const std::string& t
 		std::ifstream breakdown(mon_path.parent_path() / (deck.output_prefix + "_force_breakdown.csv"));
 		std::string names, row;
 		if (std::getline(breakdown, names)) {
+			const auto fields = split_csv(names);
+			auto index = [&](const std::string& key) {
+				return static_cast<std::size_t>(std::find(fields.begin(), fields.end(), key) - fields.begin());
+			};
+			std::array<double, 6> next_momentum{};
+			std::vector<double> step_fx;
 			while (std::getline(breakdown, line)) if (!line.empty()) {
 				row = line;
 				if (stride) res.sampling_steps.push_back(std::stoull(line));
+				if (stride == 1u) {
+					const auto values = split_csv(line);
+					if (index("momentum_cv_x") < fields.size()) {
+						// Unforced lattice units, no sources within the cut band.
+						for (std::size_t k = 0; k < 6; ++k) {
+							const auto prefix = std::string(k < 3 ? "force_" : "torque_");
+							const auto stored = std::string(k < 3 ? "momentum_cv_" : "angular_momentum_cv_");
+							const char axis = "xyz"[k % 3];
+							const double p = std::stod(values.at(index(stored + axis)));
+							if (res.sampling_steps.size() > 1)
+								res.control_error = std::max(res.control_error, std::abs(p - next_momentum[k]));
+							next_momentum[k] = p + std::stod(values.at(index(prefix + "cv_flux_" + axis)))
+							                     - std::stod(values.at(index(prefix + axis)));
+						}
+						if (res.sampling_steps.size() > 1) ++res.control_intervals;
+					}
+					for (std::size_t k = 0; k < 3; ++k) {
+						const std::string axis(1, "xyz"[k]);
+						res.impulse[k] += std::stod(values.at(index("force_" + axis)));
+						res.friction_impulse[k] += std::stod(values.at(index("force_f_" + axis)));
+					}
+					if (index("force_x") < fields.size()) {
+						step_fx.push_back(std::stod(values.at(index("force_x"))));
+					}
+				}
 			}
-			const auto fields = split_csv(names), values = split_csv(row);
+			if (step_fx.size() >= 20u) {
+				const std::size_t n_tail = std::min<std::size_t>(100u, step_fx.size() / 2u);
+				const std::size_t start = step_fx.size() - n_tail;
+				double sum_alt = 0.0;
+				std::size_t cnt_alt = 0u;
+				for (std::size_t k = std::max<std::size_t>(start, 1u); k + 1u < step_fx.size(); ++k) {
+					sum_alt += std::fabs(step_fx[k] - 0.5 * (step_fx[k - 1u] + step_fx[k + 1u]));
+					++cnt_alt;
+				}
+				if (cnt_alt > 0u) res.fx_even_odd_amp = sum_alt / static_cast<double>(cnt_alt);
+			}
+			const auto values = split_csv(row);
 			const char* keys[] = {"force_p_x", "force_p_y", "force_p_z", "torque_p_x", "torque_p_y", "torque_p_z"};
 			res.has_pressure = !values.empty() && values.size() == fields.size();
 			if (res.has_pressure) {
@@ -141,10 +198,22 @@ DeckRunResult run_deck_string(const std::string& toml_text, const std::string& t
 				res.has_raw_friction = read("force_f_x", res.friction_x) && read("force_f_raw_x", res.raw_friction_x);
 				read("wm_mean_alpha", res.mean_alpha);
 				res.has_balance = true;
+				res.has_gap_terms = true;
 				for (std::size_t k = 0; k < 6; ++k) {
 					const std::string prefix = k < 3 ? "force_" : "torque_";
 					const char axis = "xyz"[k % 3];
 					res.has_balance &= read((prefix + "gap_" + axis).c_str(), res.gap[k]);
+					res.has_gap_terms &= read((prefix + "p_mid_" + axis).c_str(), res.midpoint[k]);
+					res.has_gap_terms &= read((prefix + "cv_p_" + axis).c_str(), res.cv_pressure[k]);
+					res.has_gap_terms &= read((prefix + "cv_adv_" + axis).c_str(), res.cv_advection[k]);
+					res.has_gap_terms &= read((prefix + "cv_flux_" + axis).c_str(), res.cv_flux[k]);
+					const std::string stored = k < 3 ? "momentum_cv_" : "angular_momentum_cv_";
+					res.has_gap_terms &= read((stored + axis).c_str(), res.cv_momentum[k]);
+					for (const auto term : {"weight_", "tangent_", "normal_", "neq_"}) {
+						double value = 0.0;
+						res.has_gap_terms &= read((prefix + "gap_" + term + axis).c_str(), value);
+						res.gap_sum[k] += value;
+					}
 					for (const auto term : {"p_", "f_", "m_"}) {
 						double value = 0.0;
 						res.has_balance &= read((prefix + term + axis).c_str(), value);
@@ -366,6 +435,362 @@ vtk = false
 		            mode + " converts kinetic to internal energy without net heating");
 	}
 
+	// A full planar D3Q27 face can transfer both components of the modelled
+	// shear without changing its normal impulse. Offset the two faces from
+	// half-way and drive both tangents. The pressure has no tangential part.
+	for (const bool rough : {false, true}) {
+		std::ostringstream deck;
+		deck << R"(
+[units]
+mode = "lattice"
+[domain]
+resolution = [32,32,32]
+gpu_split = [)" << (rough && num_gpus > 1 ? 2 : 1) << R"(,1,1]
+[lattice]
+velocity_set = "D3Q27"
+collision = "KBC"
+kbc_compressible = true
+kbc_reference_temperature = 0.22
+kbc_energy_ghost = "hybrid"
+ddf_storage = "FP32"
+[time]
+steps = 800
+[physics]
+kinematic_viscosity = 0.00001
+[physics.curved_wall]
+enabled = true
+mode = "wall_model"
+pressure_integration = "momentum_balance"
+z0_m = )" << (rough ? 0.02 : 0.0) << R"(
+[initial]
+temperature = 0.22
+velocity = [0.1,-0.05,0.0]
+[[geometry]]
+type = "box"
+name = "slab"
+center = [16.0,16.0,13.12]
+size = [48.0,48.0,8.0]
+curved_wall = true
+[output]
+vtk = false
+)";
+		const auto r = run_deck_string(deck.str(), rough ? "rough_traction" : "smooth_traction");
+		constexpr double mass = 32.*32.*24.;
+		constexpr double ke = 0.5 * mass * (0.1*0.1 + 0.05*0.05);
+		const double energy = r.kinetic + 2.5 * (r.thermal + 0.22*r.mass);
+		std::cout << "  Planar traction rough=" << rough << " Fx=" << r.fx << " Fy=" << r.fy
+		          << " gap=(" << r.gap[0] << "," << r.gap[1] << ")\n";
+		ok &= check(r.ok && r.has_balance && r.mean_alpha > 0.99 && r.fx > 0.0 && r.fy < 0.0 &&
+		            std::hypot(r.gap[0], r.gap[1]) < 0.001*std::hypot(r.fx, r.fy),
+		            "planar link impulse agrees with the independent shear in both tangents");
+		ok &= check(std::abs(r.mass / mass - 1.) < 2.e-6 && r.kinetic < ke && r.thermal > 0. &&
+		            std::abs(energy / (ke + 0.55*mass) - 1.) < 2.e-6,
+		            "stationary traction dissipates kinetic energy and preserves mass and total energy");
+	}
+
+	// Abruptly stop a periodic channel at 45 degrees. The two sides have
+	// different wall distances, with both three- and nine-link stencils.
+	{
+		std::ostringstream deck;
+		deck << R"(
+[units]
+mode = "lattice"
+[domain]
+resolution = [32,32,32]
+[lattice]
+velocity_set = "D3Q27"
+collision = "KBC"
+kbc_compressible = true
+kbc_reference_temperature = 0.22
+kbc_energy_ghost = "hybrid"
+ddf_storage = "FP32"
+[time]
+steps = 800
+[physics]
+kinematic_viscosity = 0.01
+[physics.curved_wall]
+enabled = true
+mode = "wall_model"
+[initial]
+temperature = 0.22
+velocity = [0.003535533906,0.0,-0.003535533906]
+)";
+		for (int i = 0; i < 2; ++i) {
+			deck << "[[geometry]]\ntype = \"box\"\nname = \"wall_" << i << "\"\n"
+			     << "center = [16.0,16.0," << (-2.979 + 32.0*i) << "]\n"
+			     << "size = [96.0,48.0,5.65685424949]\nrotate_deg = [0.0,45.0,0.0]\ncurved_wall = true\n";
+		}
+		deck << "[output]\nvtk = false\n";
+		const auto r = run_deck_string(deck.str(), "inclined_decay");
+		// Integrate the squared sine series for diffusion from uniform flow.
+		double exact = 0.;
+		for (int j = 1; j < 24; j += 2) {
+			const double m = j*3.141592653589793;
+			exact += 8./(m*m) * std::exp(-2.*0.01*800.*m*m/(24.*24./2.));
+		}
+		const double ratio = r.kinetic / (0.5*32.*32.*24.*0.005*0.005);
+		std::cout << "  Inclined decay K/K0=" << ratio << " analytical=" << exact << "\n";
+		ok &= check(r.ok && std::abs(ratio-exact) < 0.005 && std::abs(r.mean_rho-1.) < 2.e-6,
+		            "paired wall recovers the viscous channel decay");
+	}
+
+	// A continuous plane cut by periodic seams is represented by two
+	// different bodies. Translating by an integer changes which body owns
+	// the stair steps but must preserve the flow through the seam.
+	auto oblique = [](int slope, double speed, double offset, int steps, std::uint64_t stride = 0u,
+	                  double axial_speed = 0., double viscosity = 1.e-5, double drive = 0.) {
+		const int nx = 32*slope;
+		const double theta = std::atan(1.0/slope);
+		std::ostringstream deck;
+		deck << std::setprecision(15) << R"(
+[units]
+mode = "lattice"
+[domain]
+resolution = [)" << nx << R"(,6,32]
+[lattice]
+velocity_set = "D3Q27"
+collision = "KBC"
+kbc_compressible = true
+kbc_reference_temperature = 0.22
+kbc_energy_ghost = "hybrid"
+ddf_storage = "FP32"
+[time]
+steps = )" << steps << R"(
+[physics]
+kinematic_viscosity = )" << viscosity << "\n";
+		if (drive != 0.)
+			deck << "body_force = [" << drive*std::cos(theta) << ",0.0," << -drive*std::sin(theta) << "]\n";
+		deck << R"(
+[physics.curved_wall]
+enabled = true
+mode = "wall_model"
+exchange_distance_lu = 2.0
+[initial]
+temperature = 0.22
+velocity = [)" << speed*std::cos(theta) << "," << axial_speed << "," << -speed*std::sin(theta) << R"(]
+)";
+		for (int i = 0; i < 2; ++i) {
+			deck << "[[geometry]]\ntype = \"box\"\nname = \"slab_" << i << "\"\n"
+			     << "center = [" << nx/2 << ",3.0," << (-2.979 + offset + 32.0*i) << "]\n"
+			     << "size = [" << 3*nx << ",14.0," << 8.*std::cos(theta) << "]\n"
+			     << "rotate_deg = [0.0," << theta*180./std::acos(-1.) << ",0.0]\ncurved_wall = true\n";
+		}
+		deck << "[output]\nvtk = false\n";
+		return run_deck_string(deck.str(), "oblique_" + std::to_string(slope) + "_" + std::to_string(offset), stride);
+	};
+	{
+		// On a 1:2 slope the reflected links do not all have partners.
+		// A mass correction weighted on these links also changes shear.
+		// Integrate the squared transient Poiseuille profile over the gap.
+		constexpr double nu = 0.02, speed = 0.01, h2 = 24.*24.*4./5.;
+		constexpr int steps = 5760;
+		const double energy_scale = 0.5*64.*6.*24.*speed*speed;
+		double exact = 0.;
+		for (int j = 1; j < 64; j += 2) {
+			const double k = j*std::acos(-1.);
+			const double a = 32.*(1. - std::exp(-nu*k*k*steps/h2))/(k*k*k);
+			exact += 0.5*a*a;
+		}
+		for (double offset : {0.060, 0.428}) {
+			const auto r = oblique(2, 0., offset, steps, 60u, 0., nu, 8.*nu*speed/h2);
+			const double ratio = r.kinetic/energy_scale;
+			std::cout << "  Inclined start-up K/Kref=" << ratio << " exact=" << exact << "\n";
+			ok &= check(r.ok && r.mean_alpha == 0. && std::abs(r.mean_rho-1.) < 2.e-6 &&
+			            std::abs(ratio-exact) < 0.02*exact, "unpaired cuts recover inclined Poiseuille start-up");
+		}
+	}
+	{
+		// The inclined faces have matched pairs arbitrarily close to the
+		// cut. The Stokes solution for a stopped channel has only odd modes.
+		constexpr double nu = 0.05, speed = 0.005, h2 = 24.*24./2.;
+		constexpr int steps = 1200;
+		const auto r = oblique(1, speed, 0., steps, 60u, 0., nu);
+		const double pi = std::acos(-1.);
+		const double energy0 = 0.5*32.*6.*24.*speed*speed;
+		// At this time all higher modes contribute less than 1e-14 to K/K0.
+		const double exact = 8./(pi*pi) * std::exp(-2.*nu*pi*pi*steps/h2);
+		std::cout << "  Viscous diagonal K/K0=" << r.kinetic/energy0 << " exact=" << exact << "\n";
+		ok &= check(r.ok && r.mean_alpha == 0. && r.max_mach < 0.02 &&
+		            std::abs(r.kinetic/energy0 - exact) < 0.1*exact,
+		            "a viscous matched cut follows unforced Stokes decay");
+	}
+	{
+		const auto r = oblique(2, 0.05, 0, 2400);
+		const auto shifted = oblique(2, 0.05, 8, 2400);
+		constexpr double mass = 64.*6.*24.;
+		constexpr double ke = 0.5 * mass * 0.05 * 0.05;
+		std::cout << "  Oblique decay K/K0=" << r.kinetic/ke << "\n";
+		ok &= check(r.ok && r.mean_alpha > 0.99 && r.kinetic > 0. && r.kinetic < ke &&
+		            r.thermal > 0. && std::abs(r.mass/mass-1.) < 2.e-6,
+		            "unforced oblique channel loses kinetic energy in the log layer");
+		ok &= check(shifted.ok && std::abs(shifted.kinetic-r.kinetic) < 1.e-4*ke &&
+		            std::abs(shifted.thermal-r.thermal) < 1.e-4*ke,
+		            "periodic fragments share the mass and energy balance independently of the seam position");
+	}
+	{
+		// All cells see the same uniform tangential flow, including the
+		// twelve-cut riser whose centre is only 0.04 lu from the wall.
+		const auto r = oblique(8, 0.025, 0, 1);
+		const double drag = (8.*r.fx - r.fz)/std::sqrt(65.);
+		const double q_area = 0.025*0.025*256.*6.*std::sqrt(65.)/8.;
+		std::cout << "  Shallow incline alpha=" << r.mean_alpha << " first impulse/qA=" << drag/q_area << "\n";
+		ok &= check(r.ok && r.has_balance && r.mean_alpha > 0.99999 &&
+		            drag > 0. && drag < q_area,
+		            "one log-layer regime across a shallow plane without a startup impulse above the dynamic head");
+	}
+
+	// Compare the initial impulse with the requested shear before a
+	// velocity gradient develops. Later the layer can turn relative to its probe.
+	for (int sign : {-1, 1}) {
+		const double u = 0.05/std::sqrt(2.);
+		const auto start = oblique(3, u, 0., 1, 1u, sign*u);
+		const auto run = oblique(3, u, 0., 4800, 1u, sign*u);
+		std::cout << "  Periodic cut-band balance max = " << run.control_error << "\n";
+		ok &= check(run.control_intervals == 4799u && run.control_error < 1.e-3,
+		            "periodic transfers include angular momentum crossing global seams");
+		auto section = [](const auto& f) { return (3.*f[0] - f[2])/std::sqrt(10.); };
+		auto parallel = [&](const auto& f) { return section(f) + sign*f[1]; };
+		auto cross = [&](const auto& f) { return section(f) - sign*f[1]; };
+		const double first = parallel(start.friction_impulse);
+		const double model = parallel(run.friction_impulse);
+		const double error = cross(run.impulse) - cross(run.friction_impulse);
+		std::cout << "  Mixed tangent sign=" << sign << " startup J/F="
+		          << (first > 0. ? parallel(start.impulse)/first : 0.)
+		          << " cross error/F=" << (model > 0. ? error/model : 0.) << "\n";
+		ok &= check(start.ok && first > 0. && std::abs(parallel(start.impulse)-first) < 0.35*first,
+		            "uniform oblique start transfers shear on the kinetic scale");
+		ok &= check(run.ok && run.sampling_steps.size() == 4800 && model > 0. &&
+		            std::abs(error) < 0.08*model && std::abs(parallel(run.impulse)-model) < 0.12*model,
+		            "oblique flow preserves both tangential components of the wall impulse");
+		if (sign == 1) {
+			const auto sparse = oblique(3, u, 0., 4800, 37u, sign*u);
+			ok &= check(sparse.ok && sparse.has_gap_terms && sparse.sampling_steps.size() == 130 &&
+			            sparse.sampling_steps.back() == 4800 &&
+			            std::abs(sparse.kinetic - run.kinetic) < 1.e-6 &&
+			            std::abs(sparse.fx - run.fx) + std::abs(sparse.fy - run.fy) +
+			            std::abs(sparse.fz - run.fz) < 1.e-7,
+			            "skipping reductions leaves the final impulse and kinetic energy unchanged");
+			for (std::size_t k = 0; k < sparse.gap.size(); ++k)
+				ok &= check(std::abs(sparse.gap[k] - run.gap[k]) < 1.e-7,
+				            "sparse sampling preserves each final force and moment discrepancy");
+		}
+	}
+
+	// Near-wall fluid can supply much of the initial impulse. Continue
+	// through the slower transfer from outside the cut band. Resolve the
+	// error along both independent tangents before taking its magnitude.
+	{
+		const double u = 0.05 / std::sqrt(2.);
+		const auto r = oblique(3, u, 0., 36000, 1u, u);
+		auto section = [](const auto& f) { return (3.*f[0] - f[2]) / std::sqrt(10.); };
+		const double error = std::hypot(section(r.impulse) - section(r.friction_impulse),
+		                                r.impulse[1] - r.friction_impulse[1]);
+		const double model = std::hypot(section(r.friction_impulse), r.friction_impulse[1]);
+		std::cout << "  Developed oblique flow impulse mismatch = "
+		          << (model > 0. ? error/model : -1.) << "\n";
+		ok &= check(r.ok && r.control_intervals == 35999u && r.control_error < 1.e-3 &&
+		            model > 0. && error < 0.25*model,
+		            "sustained momentum transfer follows both components of oblique wall shear");
+	}
+
+	// A plane with a fluid point almost on the wall still has a unique
+	// normal. A floor on the extrapolation distance alone can turn
+	// adiabatic shear into an energy source for the bulk motion.
+	double first_decay = 0.;
+	for (double dz : {0., -0.020}) {
+		const auto r = oblique(3, 0.05, dz, 4800, 1u);
+		constexpr double mass = 96.*6.*24.;
+		constexpr double ke = 0.5*mass*0.05*0.05;
+		// The final decay rate can look plausible after excessive braking
+		// during startup. Integrate actual and modeled tangential impulse.
+		const double drag = 3.*r.impulse[0] - r.impulse[2];
+		const double shear = 3.*r.friction_impulse[0] - r.friction_impulse[2];
+		std::cout << "  Near-contact decay dz=" << dz << " K/K0=" << r.kinetic/ke
+		          << " impulse/shear=" << (shear > 0. ? drag/shear : 0.) << "\n";
+		ok &= check(r.sampling_steps.size() == 4800 && shear > 0. && std::abs(drag-shear) < 0.15*shear,
+		            "integrated tangential impulse follows the wall law through startup");
+		ok &= check(r.ok && r.kinetic > 0. && r.kinetic < ke && r.thermal > 0. &&
+		            std::abs(r.mass/mass-1.) < 2.e-6,
+		            "an unforced near-contact inclined channel must dissipate kinetic energy");
+		if (dz == 0.) first_decay = r.kinetic;
+		else ok &= check(std::abs(r.kinetic-first_decay) < 0.01*ke,
+		                 "near-contact translation changes decay by less than one percent of initial energy");
+	}
+
+	// Each prism has an invariant tangent along its span, including
+	// at a ridge. Uniform axial flow has zero transverse mass current.
+	// Check the first impulse before different velocity profiles develop.
+	// The offset box has rays entering one face and leaving another.
+	// Permute all axes to expose coordinate-order dependence at its edges.
+	for (int i = 0; i < 9; ++i) {
+		const int axis = i % 3;
+		const bool diamond = i < 3;
+		const int a = (axis + 1) % 3, b = (axis + 2) % 3;
+		std::array<int, 3> grid{32,32,32};
+		std::array<double, 3> center{16.,16.,16.}, angles{}, velocity{};
+		const double width = 5.*std::sqrt(2.);
+		std::array<double, 3> size{width,width,width};
+		grid[axis] = 6;
+		size[axis] = 18.;
+		center[axis] = 3.;
+		if (i >= 6) {
+			center[a] = 16.17;
+			center[b] = 16.21;
+			size[a] = 5.;
+			size[b] = 8.;
+			angles[axis] = 23.;
+		} else if (diamond) {
+			center[a] = 16.5;
+			angles[axis] = 45.;
+		} else {
+			center[a] = 16.17;
+			center[b] = 16.21;
+			size[a] = 7.;
+			size[b] = 8.;
+		}
+		velocity[axis] = 0.05;
+		std::ostringstream deck;
+		deck << std::setprecision(15);
+		auto triple = [&](const char* key, const auto& v) {
+			deck << key << " = [" << v[0] << ", " << v[1] << ", " << v[2] << "]\n";
+		};
+		deck << "[units]\nmode = \"lattice\"\n[domain]\n";
+		triple("resolution", grid);
+		deck << R"(
+[lattice]
+velocity_set = "D3Q27"
+collision = "KBC"
+kbc_compressible = true
+kbc_reference_temperature = 0.22
+kbc_energy_ghost = "hybrid"
+ddf_storage = "FP32"
+[time]
+steps = 1
+[physics]
+kinematic_viscosity = 0.00001
+[physics.curved_wall]
+enabled = true
+mode = "wall_model"
+exchange_distance_lu = 2.0
+[initial]
+temperature = 0.22
+)";
+		triple("velocity", velocity);
+		deck << "[[geometry]]\nname = \"prism\"\ntype = \"box\"\ncurved_wall = true\n";
+		triple("center", center);
+		triple("size", size);
+		triple("rotate_deg", angles);
+		deck << "[output]\nvtk = false\n";
+		const auto r = run_deck_string(deck.str(), "prism_" + std::to_string(i), 1u);
+		const double shear = r.friction_impulse[axis];
+		std::cout << "  Prism axis=" << axis << " angle=" << angles[axis]
+		          << " impulse=" << r.impulse[axis] << " shear=" << shear << "\n";
+		ok &= check(r.ok && r.has_balance && r.mean_alpha > 0.999 && shear > 0. &&
+		            std::abs(r.impulse[axis]-shear) < 0.01*shear &&
+		            std::abs(r.impulse[a])+std::abs(r.impulse[b]) < 0.01*shear,
+		            "uniform axial flow over a prism transfers its modeled shear without a transverse impulse");
+	}
+
 	// A translating pair of adiabatic plates does work U * delta(P_x).
 	// A pair held at different temperatures has a linear conduction profile.
 	// Reversing the mesh order must not remove the first plate's thermal tag.
@@ -473,7 +898,7 @@ velocity = [0.121267812518,0.0,-0.030316953130]
 	// surface. A nonuniform control prevents a missing pressure path passing as zero.
 	enum class Surface { Box, Extrusion, Sheet, Mixed };
 	auto surface_box = [](uint split, bool flowing, bool transition = false, const char* method = "stl_tangent",
-	                      Surface shape = Surface::Box) {
+	                      Surface shape = Surface::Box, std::uint64_t stride = 5u) {
 		const bool through = shape == Surface::Extrusion;
 		const bool sheet = shape == Surface::Sheet;
 		const bool mixed = shape == Surface::Mixed;
@@ -521,11 +946,67 @@ moment_center = [15.3, 16.2, 16.7]
 [output]
 vtk = false
 )";
-		return run_deck_string(deck.str(), "surface_" + std::to_string(split) + (flowing ? "_flow" : "_rest"), 5u);
+		return run_deck_string(deck.str(), "surface_" + std::to_string(split) + (flowing ? "_flow" : "_rest"), stride);
 	};
 	DeckRunResult reference;
 	std::array<double, 6> impulse_reference{};
+	std::array<double, 6> midpoint_reference{};
 	for (uint split = 1u; split <= std::min(num_gpus, 2u); ++split) {
+		// A closed body in a linear pressure field has an independent
+		// nonzero load. The cut crosses the device boundary in the split run.
+		std::ostringstream hydro;
+		hydro << R"(
+[units]
+mode = "lattice"
+[domain]
+resolution = [48,48,48]
+gpu_split = [)" << split << R"(,1,1]
+[lattice]
+velocity_set = "D3Q27"
+collision = "KBC"
+kbc_compressible = true
+kbc_reference_temperature = 0.22
+kbc_energy_ghost = "hybrid"
+ddf_storage = "FP32"
+[time]
+steps = 13824
+[physics]
+body_force = [0.0,0.0,0.00001]
+kinematic_viscosity = 0.08
+[physics.curved_wall]
+enabled = true
+mode = "wall_model"
+pressure_integration = "momentum_balance"
+exchange_distance_lu = 2.0
+[initial]
+temperature = 0.22
+[boundaries.top]
+type = "wall"
+[boundaries.bottom]
+type = "wall"
+[[geometry]]
+type = "box"
+name = "inclined"
+center = [24.25,23.7,24.0]
+size = [12.0,12.0,7.2]
+rotate_deg = [0.0,23.0,0.0]
+curved_wall = true
+[output]
+vtk = false
+)";
+		const auto buoyancy = run_deck_string(hydro.str(), "hydrostatic_" + std::to_string(split), 96u);
+		constexpr double load = -1.e-5*12.*12.*7.2;
+		std::cout << "  Hydrostatic box P/P0=" << buoyancy.pressure[2]/load
+		          << " Pmid/P0=" << buoyancy.midpoint[2]/load << " J/P0=" << buoyancy.fz/load << "\n";
+		ok &= check(buoyancy.ok && buoyancy.has_gap_terms && buoyancy.max_mach < 0.001 &&
+		            std::abs(buoyancy.fz/load - 1.) < 0.04 && std::abs(buoyancy.midpoint[2]/load - 1.) < 0.04 &&
+		            std::abs(buoyancy.midpoint[4]/(-24.25*load) - 1.) < 0.05,
+		            "hydrostatic force and moment agree with displaced volume");
+		if (split == 1u) midpoint_reference = buoyancy.midpoint;
+		else for (std::size_t j = 0; j < midpoint_reference.size(); ++j)
+			ok &= check(std::abs(buoyancy.midpoint[j]-midpoint_reference[j]) < 1.e-6,
+			            "midpoint force and torque are partition independent");
+
 		const auto rest = surface_box(split, false);
 		std::cout << "  Surface integration (" << split << " GPU), uniform p: ";
 		for (double value : rest.pressure) std::cout << value << ' ';
@@ -553,6 +1034,17 @@ vtk = false
 		const auto flow = surface_box(split, true);
 		ok &= check(flow.ok && flow.has_pressure && std::fabs(flow.pressure[0]) > 1.0e-4, "nonzero pressure drag");
 		const auto balanced = surface_box(split, true, false, "momentum_balance");
+		const auto dense = surface_box(split, true, false, "momentum_balance", Surface::Box, 1u);
+		std::cout << "  Cut-band momentum balance max = " << dense.control_error << "\n";
+		ok &= check(dense.ok && dense.has_gap_terms && dense.control_intervals == 11u &&
+		            dense.control_error < 1.e-4, "independent momentum and angular momentum from open links");
+		for (std::size_t k = 0; k < 6; ++k) {
+			ok &= check(std::abs(initial.cv_pressure[k]) < 1.e-5 && std::abs(initial.cv_advection[k]) < 1.e-5,
+			            "uniform pressure and advection cancel over the outer control surface");
+			ok &= check(std::abs(dense.cv_flux[k]-balanced.cv_flux[k]) < 1.e-6 &&
+			            std::abs(dense.cv_momentum[k]-balanced.cv_momentum[k]) < 1.e-6,
+			            "independent control flux and storage at a shared monitor step");
+		}
 		ok &= check(balanced.ok && balanced.has_balance && flow.has_balance &&
 		            balanced.sampling_steps == std::vector<std::uint64_t>{5,10,12}, "step cadence including final partial interval");
 		const std::array<double, 6> impulse{balanced.fx, balanced.fy, balanced.fz, balanced.tx, balanced.ty, balanced.tz};
@@ -560,6 +1052,9 @@ vtk = false
 		if (split == 1u) impulse_reference = impulse;
 		for (std::size_t k = 0; k < 6; ++k) {
 			const double tol = 1.e-6 * std::max(1., std::abs(impulse[k]));
+			ok &= check(balanced.has_gap_terms && !flow.has_gap_terms &&
+			            std::abs(balanced.gap_sum[k] - balanced.gap[k]) < tol,
+			            "sampled kinetic terms explain both force and torque discrepancies");
 			ok &= check(std::abs(impulse[k]-balanced.estimate[k]-balanced.gap[k]) < tol &&
 			            std::abs(impulse[k]-flow.estimate[k]-flow.gap[k]) < tol &&
 			            std::abs(impulse[k]-impulse_reference[k]) < tol,
@@ -736,6 +1231,281 @@ vtk = false
 		ok &= check(a.ok && b.ok && a.max_mach > 0.0 && a.min_temp > 0.0 && a.min_temp < a.max_temp &&
 		            a.max_mach == b.max_mach && a.min_temp == b.min_temp && a.max_temp == b.max_temp,
 		            "Accelerating curved wall reproduces velocity and temperature extrema");
+	}
+
+	{
+		// Exterior Stokes spin-up in a periodic box. The same cut node can
+		// hit several facets with distinct normals. A shared projection can
+		// inject radial velocity even though the cylinder remains fixed.
+		constexpr double pi = 3.141592653589793;
+		constexpr double nu = 0.025, radius = 16., length = 6., speed = 0.004;
+		// beta = nu * step / R^2. The unbounded spin-up factor is
+		// 2 + 4/pi^2 integral_0^inf exp(-beta*x*x)/(x*(J1^2(x)+Y1^2(x))) dx.
+		constexpr double spin_up = 3.2412982809056388; // step 1229
+		constexpr double scale = 2.*pi*nu*speed*radius*length*spin_up;
+		for (const int sign : {-1, 1}) {
+			std::ostringstream deck;
+			deck << R"(
+[case]
+name = "stokes_spin"
+[units]
+mode = "lattice"
+[domain]
+resolution = [96, 6, 96]
+[lattice]
+velocity_set = "D3Q27"
+collision = "KBC"
+kbc_variant = "N1"
+kbc_compressible = true
+kbc_gamma = 1.4
+kbc_prandtl = 0.71
+kbc_reference_temperature = 0.22
+kbc_energy_ghost = "hybrid"
+kbc_energy_ghost_blend = 0.4
+kbc_cubic_correction = true
+kbc_viscosity_temp_exponent = 0.76
+kbc_entropic_thermal_coeff = 1.0
+kbc_positivity_guard = true
+ddf_storage = "FP32"
+[time]
+steps = 1229
+[physics]
+kinematic_viscosity = )" << nu << R"(
+[physics.sgs]
+enabled = false
+[physics.curved_wall]
+enabled = true
+mode = "wall_model"
+exchange_distance_lu = 2.0
+z0_m = 0.0
+[initial]
+velocity = [0.0, 0.0, 0.0]
+density = 1.0
+temperature = 0.22
+[[geometry]]
+type = "cylinder"
+name = "rotor"
+center = [48.231, 3.0, 48.407]
+radius = 16.0
+height = 18.0
+axis = "y"
+tessellation = 512
+curved_wall = true
+moving_voxels = false
+rotation_center = [48.231, 3.0, 48.407]
+angular_velocity = [0.0, )" << sign*speed/radius << R"(, 0.0]
+[aerodynamics]
+moment_center = [48.231, 3.0, 48.407]
+[output]
+prefix = "spin"
+vtk = false
+)";
+			const auto r = run_deck_string(deck.str(), "stokes_spin_" + std::to_string(sign), 20u);
+			std::cout << "  Stokes spin sign=" << sign << " torque ratio=" << -sign*r.ty/scale
+			          << " pressure torque ratio=" << -sign*r.pressure[4]/scale << "\n";
+			ok &= check(r.ok && std::abs(-sign*r.ty/scale - 1.) < 0.01,
+			            "Transient exterior spin torque agrees with the Stokes solution within one percent");
+			ok &= check(r.ok && r.has_pressure && std::abs(r.pressure[4]) < 0.01*scale,
+			            "Pressure produces negligible torque about the cylinder axis");
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// Test 2b: High-curvature convex near-contact overshoot stability
+	// -----------------------------------------------------------------------
+	{
+		// A half-cell shifted R=16 cylinder at Re=1e5 puts smooth near-contact
+		// cells (h_n < 0.01) directly at the accelerating crests (along > ut_ex).
+		// Without bounding local-cell extrapolation by the outer probe, Bouzidi
+		// q < 0.5 reflection drives a runaway wall jet and negative drag.
+		const std::string deck = R"(
+[case]
+name = "convex_cyl_overshoot"
+[units]
+mode = "lattice"
+lbm_reference_velocity = 0.08324662155306964
+[domain]
+resolution = [192, 2, 128]
+[lattice]
+velocity_set = "D3Q27"
+collision = "KBC"
+kbc_variant = "N1"
+kbc_compressible = true
+kbc_gamma = 1.4
+kbc_prandtl = 0.71
+kbc_reference_temperature = 0.22
+kbc_energy_ghost = "hybrid"
+kbc_energy_ghost_blend = 0.4
+kbc_cubic_correction = true
+kbc_viscosity_temp_exponent = 0.76
+kbc_entropic_thermal_coeff = 1.0
+kbc_positivity_guard = true
+ddf_storage = "FP32"
+[time]
+steps = 600
+[physics]
+kinematic_viscosity = 2.6638918896982283e-05
+[physics.sgs]
+enabled = true
+model = "wale"
+cw = 0.325
+[physics.curved_wall]
+enabled = true
+mode = "wall_model"
+exchange_distance_lu = 2.0
+pressure_integration = "momentum_balance"
+[initial]
+velocity = [0.08324662155306964, 0.0, 0.0]
+density = 1.0
+temperature = 0.22
+[boundaries.west]
+type = "velocity"
+velocity = [0.08324662155306964, 0.0, 0.0]
+[boundaries.east]
+type = "pressure"
+density = 1.0
+[boundaries.bottom]
+type = "free_slip"
+[boundaries.top]
+type = "free_slip"
+[[geometry]]
+type = "cylinder"
+name = "cyl"
+center = [64.0, 1.0, 64.5]
+radius = 16.0
+height = 12.0
+axis = "y"
+tessellation = 320
+curved_wall = true
+[output]
+vtk = false
+)";
+		const auto r = run_deck_string(deck, "convex_cyl_overshoot", 1u);
+		std::cout << "  Convex near-contact cylinder: Fx=" << r.fx
+		          << " eo_amp=" << r.fx_even_odd_amp << " max_mach=" << r.max_mach << "\n";
+		ok &= check(r.ok && r.max_mach < 0.40 && r.fx > 0.0 && r.fx_even_odd_amp < 0.005,
+		            "Half-cell shifted high-Re cylinder avoids overshoot jet, negative drag, and period-2 oscillation");
+	}
+
+	// -----------------------------------------------------------------------
+	// Test 2c: Thin tapered blade fluid-side sharp-edge visibility
+	// -----------------------------------------------------------------------
+	{
+		// A periodic tapered thin sheet (thickness 1.2..1.8 lu < sqrt(3) lu)
+		// has non-parallel opposing faces (dot(n_top, n_bot) > -1 + 1e-5).
+		// Fluid cells on one side must not treat the unseen back face across
+		// the solid core as a sharp geometric junction.
+		const auto stl_path = std::filesystem::temp_directory_path() / "coollbm_cw_thin_taper_sheet.stl";
+		{
+			constexpr int nx = 32;
+			constexpr float y0 = -4.0f, y1 = 10.0f;
+			constexpr float pi = 3.14159265358979323846f;
+			auto z_half = [&](int ix) {
+				const float x = static_cast<float>(ix);
+				return 0.75f + 0.04f * std::cos(2.0f * pi * x / static_cast<float>(nx));
+			};
+			struct Tri { float n[3], a[3], b[3], c[3]; };
+			std::vector<Tri> tris;
+			auto add_tri = [&](std::array<float, 3> a, std::array<float, 3> b, std::array<float, 3> c) {
+				const float ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+				const float vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+				float nx_v = uy * vz - uz * vy, ny_v = uz * vx - ux * vz, nz_v = ux * vy - uy * vx;
+				const float len = std::sqrt(nx_v * nx_v + ny_v * ny_v + nz_v * nz_v);
+				if (len > 1.0e-12f) { nx_v /= len; ny_v /= len; nz_v /= len; }
+				tris.push_back(Tri{{nx_v, ny_v, nz_v}, {a[0], a[1], a[2]}, {b[0], b[1], b[2]}, {c[0], c[1], c[2]}});
+			};
+			auto add_quad = [&](std::array<float, 3> a, std::array<float, 3> b,
+			                    std::array<float, 3> c, std::array<float, 3> d) {
+				add_tri(a, b, c);
+				add_tri(a, c, d);
+			};
+			for (int i = -4; i < nx + 4; ++i) {
+				const float x0 = static_cast<float>(i), x1 = static_cast<float>(i + 1);
+				const float zt0 = 16.0f + z_half(i), zt1 = 16.0f + z_half(i + 1);
+				const float zb0 = 16.0f - z_half(i), zb1 = 16.0f - z_half(i + 1);
+				// Top face (+z outward)
+				add_quad({x0, y0, zt0}, {x1, y0, zt1}, {x1, y1, zt1}, {x0, y1, zt0});
+				// Bottom face (-z outward)
+				add_quad({x0, y0, zb0}, {x0, y1, zb0}, {x1, y1, zb1}, {x1, y0, zb1});
+				// Side caps at y0 (-y) and y1 (+y)
+				add_quad({x0, y0, zb0}, {x1, y0, zb1}, {x1, y0, zt1}, {x0, y0, zt0});
+				add_quad({x0, y1, zb0}, {x0, y1, zt0}, {x1, y1, zt1}, {x1, y1, zb1});
+			}
+			// End caps at x = -4 (-x) and x = nx + 4 (+x)
+			const float zt_l = 16.0f + z_half(-4), zb_l = 16.0f - z_half(-4);
+			const float zt_r = 16.0f + z_half(nx + 4), zb_r = 16.0f - z_half(nx + 4);
+			add_quad({-4.0f, y0, zb_l}, {-4.0f, y0, zt_l}, {-4.0f, y1, zt_l}, {-4.0f, y1, zb_l});
+			add_quad({static_cast<float>(nx + 4), y0, zb_r}, {static_cast<float>(nx + 4), y1, zb_r},
+			         {static_cast<float>(nx + 4), y1, zt_r}, {static_cast<float>(nx + 4), y0, zt_r});
+			std::ofstream fout(stl_path, std::ios::binary);
+			char hdr[80] = {};
+			fout.write(hdr, 80);
+			const std::uint32_t ntri = static_cast<std::uint32_t>(tris.size());
+			fout.write(reinterpret_cast<const char*>(&ntri), 4);
+			const std::uint16_t attr = 0u;
+			for (const Tri& t : tris) {
+				fout.write(reinterpret_cast<const char*>(t.n), 12);
+				fout.write(reinterpret_cast<const char*>(t.a), 12);
+				fout.write(reinterpret_cast<const char*>(t.b), 12);
+				fout.write(reinterpret_cast<const char*>(t.c), 12);
+				fout.write(reinterpret_cast<const char*>(&attr), 2);
+			}
+		}
+		std::ostringstream deck;
+		deck << R"(
+[case]
+name = "thin_taper_sheet"
+[units]
+mode = "lattice"
+lbm_reference_velocity = 0.08
+[domain]
+resolution = [32, 4, 32]
+[lattice]
+velocity_set = "D3Q27"
+collision = "KBC"
+kbc_variant = "N1"
+kbc_compressible = true
+kbc_gamma = 1.4
+kbc_prandtl = 0.71
+kbc_reference_temperature = 0.22
+kbc_energy_ghost = "hybrid"
+kbc_energy_ghost_blend = 0.4
+kbc_cubic_correction = true
+kbc_viscosity_temp_exponent = 0.76
+kbc_entropic_thermal_coeff = 1.0
+kbc_positivity_guard = true
+ddf_storage = "FP32"
+[time]
+steps = 1200
+[physics]
+kinematic_viscosity = 1.0e-5
+[physics.sgs]
+enabled = false
+[physics.curved_wall]
+enabled = true
+mode = "wall_model"
+exchange_distance_lu = 2.0
+pressure_integration = "momentum_balance"
+[initial]
+velocity = [0.08, 0.0, 0.0]
+density = 1.0
+temperature = 0.22
+[[geometry]]
+type = "stl"
+name = "sheet"
+file = ")" << stl_path.generic_string() << R"("
+curved_wall = true
+[output]
+vtk = false
+)";
+		const auto r = run_deck_string(deck.str(), "thin_taper_sheet", 120u);
+		std::error_code rm_ec;
+		std::filesystem::remove(stl_path, rm_ec);
+		std::cout << "  Thin tapered sheet: Fx=" << r.fx << " gap_x=" << r.gap[0]
+		          << " mean_alpha=" << r.mean_alpha << " max_mach=" << r.max_mach << "\n";
+		ok &= check(r.ok && r.has_balance && r.mean_alpha > 0.99 && r.max_mach < 0.25 && r.fx > 0.0 &&
+		            std::abs(r.gap[0]) < 0.15 * std::abs(r.fx),
+		            "Thin tapered sheet keeps fluid-side smooth wall-law behavior without back-face junction collapse");
 	}
 
 	// -----------------------------------------------------------------------

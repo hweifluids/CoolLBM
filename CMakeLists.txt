@@ -132,6 +132,7 @@ coollbm_embed_cuda_source(runtime_kernels.cu coollbm_runtime_kernels)
 coollbm_embed_cuda_source(curved_wall_kernels.cu coollbm_curved_wall_kernels)
 coollbm_embed_cuda_source(particle_advection_kernels.cu coollbm_particle_advection_kernels)
 coollbm_embed_cuda_source(surface_ibm_kernels.cu coollbm_surface_ibm_kernels)
+coollbm_embed_cuda_source(acoustics_kernels.cu coollbm_acoustics_kernels)
 include_directories(BEFORE "${COOLLBM_GENERATED_CUDA_DIR}")
 
 # ---------------------------------------------------------------------------
@@ -187,6 +188,9 @@ set(COOLLBM_CORE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/src/particle_advection_config.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/particle_advection_kernels.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/particle_advection.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/acoustics_config.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/acoustics_kernels.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/src/acoustics.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/physical_output.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/vk_inlet.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/src/vtk_output.cpp")
@@ -314,6 +318,7 @@ if(BUILD_TESTING AND COOLLBM_BUILD_TESTS)
     # Helper for specialized compile-time variant test executables (FP32/TRT/FREE_SLIP/etc.)
     set(COOLLBM_VARIANT_CORE_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/src/particle_advection_kernels.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/acoustics_kernels.cpp"
         ${COOLLBM_SURFACE_IBM_RUNTIME_SOURCES}
         ${COOLLBM_REPORT_SOURCES}
         ${COOLLBM_SOLVER_CORE_SOURCES}
@@ -394,7 +399,8 @@ if(BUILD_TESTING AND COOLLBM_BUILD_TESTS)
     add_test(NAME CoolLBM.CurvedWallGPU COMMAND CoolLBM-curved-wall-gpu-test)
     set_tests_properties(CoolLBM.CurvedWallGPU PROPERTIES
         SKIP_RETURN_CODE 77
-        TIMEOUT 240
+        # Cold NVRTC builds cover multiple stencils and solver modes.
+        TIMEOUT 600
         RUN_SERIAL TRUE
         LABELS "gpu;curved-wall;bouzidi;wall-model")
     if(WIN32 AND COOLLBM_HDF5_RUNTIME_TARGET)
@@ -458,7 +464,8 @@ if(BUILD_TESTING AND COOLLBM_BUILD_TESTS)
             "${COOLLBM_DEVICE_SRC}/runtime_kernels.cu"
             "${COOLLBM_DEVICE_SRC}/curved_wall_kernels.cu"
             "${COOLLBM_DEVICE_SRC}/particle_advection_kernels.cu"
-            "${COOLLBM_DEVICE_SRC}/surface_ibm_kernels.cu")
+            "${COOLLBM_DEVICE_SRC}/surface_ibm_kernels.cu"
+            "${COOLLBM_DEVICE_SRC}/acoustics_kernels.cu")
     set_tests_properties(CoolLBM.CudaSourceEmbedding PROPERTIES LABELS "cuda;source;build")
 
     # --- SurfaceIBM Tests ---
@@ -576,6 +583,33 @@ if(BUILD_TESTING AND COOLLBM_BUILD_TESTS)
             endif()
         endforeach()
     endforeach()
+
+    # --- Particle Advection Tests ---
+    add_executable(CoolLBM-acoustics-config-test
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_acoustics_config.cpp")
+    coollbm_apply_compiler_flags(CoolLBM-acoustics-config-test)
+    coollbm_apply_exe_link_flags(CoolLBM-acoustics-config-test)
+    target_link_libraries(CoolLBM-acoustics-config-test PRIVATE coollbm_generic)
+    add_test(NAME CoolLBM.AcousticsConfig COMMAND CoolLBM-acoustics-config-test)
+    set_tests_properties(CoolLBM.AcousticsConfig PROPERTIES LABELS "acoustics;config;spectrum")
+    if(WIN32 AND COOLLBM_HDF5_RUNTIME_TARGET)
+        set_tests_properties(CoolLBM.AcousticsConfig PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${COOLLBM_HDF5_RUNTIME_TARGET}>")
+    endif()
+
+    add_executable(CoolLBM-acoustics-gpu-test
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_acoustics_gpu.cpp")
+    coollbm_apply_compiler_flags(CoolLBM-acoustics-gpu-test)
+    coollbm_apply_exe_link_flags(CoolLBM-acoustics-gpu-test)
+    target_link_libraries(CoolLBM-acoustics-gpu-test PRIVATE coollbm_generic)
+    add_test(NAME CoolLBM.AcousticsGPU COMMAND CoolLBM-acoustics-gpu-test)
+    add_test(NAME CoolLBM.AcousticsMultiGPU COMMAND CoolLBM-acoustics-gpu-test --multi-gpu)
+    set_tests_properties(CoolLBM.AcousticsGPU CoolLBM.AcousticsMultiGPU PROPERTIES
+        SKIP_RETURN_CODE 77 TIMEOUT 600 RUN_SERIAL TRUE LABELS "gpu;acoustics;fwh;benchmark")
+    if(WIN32 AND COOLLBM_HDF5_RUNTIME_TARGET)
+        set_tests_properties(CoolLBM.AcousticsGPU CoolLBM.AcousticsMultiGPU PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:${COOLLBM_HDF5_RUNTIME_TARGET}>")
+    endif()
 
     # --- Particle Advection Tests ---
     add_executable(CoolLBM-particle-advection-config-test

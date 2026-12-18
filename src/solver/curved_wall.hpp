@@ -76,8 +76,11 @@ struct CurvedWallCellDeviceDesc {
 	uint link_begin = 0u;
 	ushort link_count = 0u;
 	ushort body_index = 0u;
-	uint probe_count = 0u;
-	uint flags = 0u; // bit 0: use_wall_model, bit 1: stationary confined bounce-back, bit 2: body balance
+	ushort probe_count = 0u;
+	ushort balance_index = 0u; // independent of the body that owns this cut
+	// Bits 0..6: wall model, confined, balance, planar pairs, facet normals, unresolved edge, close plane.
+	// Bits 7..8: shared tangent of complete cut triplets (0 none, 1 x, 2 y, 3 z).
+	uint flags = 0u;
 	float probe_weights[8] = {};
 	coollbm::core::ulong probe_cells[8] = {};
 };
@@ -108,6 +111,14 @@ struct CurvedWallReaction {
 	// Link impulse minus the independent pressure + shear + sublayer estimate.
 	Vector force_gap_lu{};
 	Vector torque_gap_lu{};
+	// Sampled compressible gap terms in CSV order: pressure quadrature,
+	// tangential equilibrium, normal-velocity increment, non-equilibrium less shear.
+	struct Load { Vector force, torque; };
+	Load gap_terms_lu[4]{};
+	Load midpoint_pressure_lu{}; // separate linear pressure estimate, excluded from the gap
+	// Open-face pressure, advection, total microscopic flux and stored momentum.
+	Load control_volume_lu[4]{};
+	bool has_gap_terms = false;
 	double wm_alpha_sum = 0.0;
 	double wm_cell_count = 0.0;
 	double wm_yplus_sum = 0.0;
@@ -151,6 +162,10 @@ public:
 
 	// Re-apply curved-wall runtime flag hints after any post-init bake_flag_hints().
 	void reapply_flag_hints();
+
+	// Runners can skip the load reduction on unobserved steps. Enabled by
+	// default for direct callers. reaction() is invalid after a skipped step.
+	void set_collect_reaction(bool collect);
 
 	// Hydrodynamic reaction from the latest step and its wall-stress audit.
 	CurvedWallReaction reaction() const;

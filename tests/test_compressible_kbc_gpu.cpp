@@ -696,6 +696,250 @@ void test_sod_and_tgv(TestState& ts) {
     }
 }
 
+// A weak acoustic background exercises the kinetic relaxation together
+// with the transported shear. A solitary sine can miss growing modes.
+void test_short_shear_wave(TestState& ts) {
+    configure_compressible_kbc(KBC_Variant::N1, 1.4f, 0.71f, 0.22f, true,
+                               KBC_Energy_Ghost_Mode::Hybrid, DDF_Storage::FP32);
+    constexpr uint nx = 64u, ny = 4u, nz = 32u;
+    constexpr float amplitude = 1.e-6f;
+    coollbm::solver::Solver s(nx, ny, nz, 1u, 1u, 1u,
+        coollbm::solver::CaseCoefficients().viscosity(1.e-5f));
+    for (uint z = 0; z < nz; ++z)
+        for (uint y = 0; y < ny; ++y)
+            for (uint x = 0; x < nx; ++x) {
+                const ulong i = s.grid().index(x, y, z);
+                s.flags()[i] = 0u;
+                s.density()[i] = 1.f + .003f * (float)std::sin(2.0*kPi*(z+.5)/nz);
+                s.temperature()[i] = 0.22f;
+                s.velocity().x[i] = 1.f / 12.f;
+                s.velocity().y[i] = amplitude * (float)std::sin(2.0*kPi*19.0*x/nx);
+                s.velocity().z[i] = 0.f;
+            }
+    s.initialize();
+    s.set_step_writes_macros(true);
+    for (int frame = 0; frame < 4; ++frame) {
+        s.run(512u);
+        const auto a = capture_fields(s);
+        double power = 0.;
+        for (float uy : a.uy) power += (double)uy * uy;
+        const double gain = std::sqrt(2.0 * power / a.uy.size()) / amplitude;
+        std::cout << "Transverse RMS gain at step " << 512*(frame+1) << " = " << gain << "\n";
+        ts.expect(std::isfinite(gain) && gain <= 1.05, "Bounded short transverse shear wave");
+    }
+}
+
+// Longitudinal alternating velocity, slowly modulated in a transverse
+// direction. A spatially uniform alternation alone is neutral by parity.
+void test_longitudinal_wave(TestState& ts) {
+    configure_compressible_kbc(KBC_Variant::N1, 1.4f, 0.71f, 0.22f, true,
+                               KBC_Energy_Ghost_Mode::Hybrid, DDF_Storage::FP32);
+    constexpr uint nx = 4u, ny = 32u, nz = 8u;
+    constexpr float amplitude = 5.e-5f;
+    coollbm::solver::Solver s(nx, ny, nz, 1u, 1u, 1u,
+        coollbm::solver::CaseCoefficients().viscosity(1.e-5f));
+    for (uint z = 0; z < nz; ++z)
+        for (uint y = 0; y < ny; ++y)
+            for (uint x = 0; x < nx; ++x) {
+                const ulong i = s.grid().index(x, y, z);
+                s.flags()[i] = 0u;
+                s.density()[i] = 1.f;
+                s.temperature()[i] = 0.22f;
+                s.velocity().x[i] = .125f + (x%2 ? -amplitude : amplitude) *
+                    (float)std::cos(2.0*kPi*3.0*y/ny);
+                s.velocity().y[i] = s.velocity().z[i] = 0.f;
+            }
+    s.initialize();
+    s.set_step_writes_macros(true);
+    for (int frame = 0; frame < 4; ++frame) {
+        s.run(1024u);
+        const auto a = capture_fields(s);
+        double power = 0.;
+        for (uint z = 0; z < nz; ++z)
+            for (uint y = 0; y < ny; ++y) {
+                double v = 0.;
+                for (uint x = 0; x < nx; ++x)
+                    v += (x%2 ? -1. : 1.) * a.ux[s.grid().index(x, y, z)];
+                power += v*v/nx;
+            }
+        const double gain = std::sqrt(2.0*power/a.ux.size())/amplitude;
+        std::cout << "Alternating RMS gain at step " << 1024*(frame+1) << " = " << gain << "\n";
+        ts.expect(std::isfinite(gain) && gain <= 1.05, "Bounded modulated longitudinal wave");
+    }
+}
+
+// At long wavelengths less than one percent of the signal decays
+// in 4096 steps. A systematic loss of transverse momentum can dominate
+// this small slope even when the total mass stays constant.
+void test_weak_shear_decay(TestState& ts) {
+    configure_compressible_kbc(KBC_Variant::N1, 1.4f, 0.71f, 0.22f, true,
+                               KBC_Energy_Ghost_Mode::Hybrid, DDF_Storage::FP32);
+    constexpr uint nx = 128u, ny = 4u, nz = 4u;
+    constexpr float nu = 0.0005f;
+    const double k = 2.0*kPi/nx;
+    coollbm::solver::Solver s(nx, ny, nz, 1u, 1u, 1u,
+        coollbm::solver::CaseCoefficients().viscosity(nu));
+    for (uint z = 0; z < nz; ++z)
+        for (uint y = 0; y < ny; ++y)
+            for (uint x = 0; x < nx; ++x) {
+                const ulong i = s.grid().index(x, y, z);
+                s.flags()[i] = 0u;
+                s.density()[i] = 1.f;
+                s.temperature()[i] = 0.22f;
+                s.velocity().x[i] = 0.25f;
+                s.velocity().y[i] = 0.001f * (float)std::sin(k*x);
+                s.velocity().z[i] = 0.f;
+            }
+    s.initialize();
+    s.set_step_writes_macros(true);
+    auto amplitude = [&]() {
+        const auto a = capture_fields(s);
+        double p = 0., q = 0.;
+        for (uint z = 0; z < nz; ++z)
+            for (uint y = 0; y < ny; ++y)
+                for (uint x = 0; x < nx; ++x) {
+                    const double v = a.uy[s.grid().index(x, y, z)];
+                    p += v*std::sin(k*x);
+                    q += v*std::cos(k*x);
+                }
+        return std::hypot(p, q);
+    };
+    s.run(512u);
+    const double first = amplitude();
+    s.run(3584u);
+    const double measured = std::log(first/amplitude())/(3584.*k*k);
+    std::cout << "Long wave apparent viscosity = " << measured << "\n";
+    ts.expect(std::isfinite(measured) && std::abs(measured/nu-1.) < 0.03,
+              "Weak transverse decay on a translating background");
+}
+
+void test_wall_stencil_lifetime(TestState& ts) {
+    using namespace coollbm::solver;
+    configure_compressible_kbc(KBC_Variant::N1, 1.4f, 0.71f, 0.22f, true,
+                               KBC_Energy_Ghost_Mode::Hybrid, DDF_Storage::FP32);
+    set_curved_walls_enabled(true);
+    Solver s(8u, 8u, 8u, 1u, 1u, 1u, CaseCoefficients().viscosity(0.001f));
+    auto attach = [&]() {
+        s.attach_curved_walls(std::make_unique<CurvedWallRuntime>(
+            s, Curved_Wall_Configuration{}, std::vector<CurvedWallBodyInput>{}, 0.001f, 1.f));
+    };
+    auto& nu = s.local(0).fields().curved_wall_viscosity;
+    ts.expect(nu.allocated(), "Curved wall viscosity field present");
+    if (!nu.allocated()) return;
+    std::vector<float> v(nu.size());
+    attach();
+    for (int replacement = 1; replacement >= 0; --replacement) {
+        v[v.size()/2] = .005f;
+        nu.copy_from(v.data());
+        if (replacement) attach();
+        else s.detach_curved_walls();
+        s.local(0).synchronize();
+        nu.copy_to(v.data());
+        ts.expect(v[v.size()/2] == 0.f, "Previous wall stencil cleared");
+    }
+}
+
+// Alternation in the direction of transport and alternation across
+// it excite distinct lattice modes. Test both with a finite modulation
+// along the other axis, plus a longitudinal wave in a warmer state.
+void test_modulated_wave(TestState& ts) {
+    constexpr uint nx = 64u, nz = 4u;
+    constexpr float amplitude = 1.e-5f;
+    enum class Pattern { AlternatingX, AlternatingY, Longitudinal };
+    struct Mode {
+        float speed, temperature;
+        uint k;
+        Pattern pattern;
+    };
+    // Include a wave whose cubic defect lies at a rounding boundary
+    // in the original 11-bit fraction representation.
+    constexpr Mode modes[] = {
+        {0.15f, 0.22f, 3u, Pattern::AlternatingX},
+        {0.15f, 0.22f, 27u, Pattern::AlternatingY},
+        {0.1625f, 0.22f, 25u, Pattern::AlternatingY},
+        {-0.225f, 0.22f, 26u, Pattern::AlternatingY},
+        {0.25f, 0.3333333f, 30u, Pattern::Longitudinal},
+    };
+    for (const auto& mode : modes) {
+        const float speed = mode.speed;
+        const bool along = mode.pattern == Pattern::AlternatingX;
+        const bool longitudinal = mode.pattern == Pattern::Longitudinal;
+        configure_compressible_kbc(KBC_Variant::N1, 1.4f, 0.71f, mode.temperature, true,
+                                   KBC_Energy_Ghost_Mode::Hybrid, DDF_Storage::FP32);
+        const uint ny = along ? 32u : 4u;
+        coollbm::solver::Solver s(nx, ny, nz, 1u, 1u, 1u,
+            coollbm::solver::CaseCoefficients().viscosity(1.e-5f));
+        for (uint z = 0; z < nz; ++z)
+            for (uint y = 0; y < ny; ++y)
+                for (uint x = 0; x < nx; ++x) {
+                    const ulong i = s.grid().index(x, y, z);
+                    const double phase = kPi * (along ? x + 2.*mode.k*y/ny : (longitudinal ? 0. : y) + 2.*mode.k*x/nx);
+                    s.flags()[i] = 0u;
+                    s.density()[i] = 1.f;
+                    s.temperature()[i] = mode.temperature;
+                    s.velocity().x[i] = static_cast<float>(speed + amplitude*std::cos(phase));
+                    s.velocity().y[i] = s.velocity().z[i] = 0.f;
+                }
+        s.initialize();
+        s.set_step_writes_macros(true);
+        for (int frame = 1; frame <= 4; ++frame) {
+            s.run(1024u);
+            const auto a = capture_fields(s);
+            double power = 0.;
+            for (std::size_t j = 0; j < a.ux.size(); ++j) {
+                const double dx = a.ux[j] - speed, dy = a.uy[j], dz = a.uz[j];
+                power += dx*dx + dy*dy + dz*dz;
+            }
+            const double gain = std::sqrt(2.0 * power / a.ux.size()) / amplitude;
+            std::cout << (longitudinal ? "Longitudinal" : (along ? "Alternating x" : "Alternating y"))
+                      << " U=" << speed << " k=" << mode.k
+                      << " gain at step " << 1024*frame << " = " << gain << "\n";
+            const bool bounded = std::isfinite(gain) && gain <= 1.05;
+            ts.expect(bounded, "Bounded short velocity wave");
+            if (!bounded) break;
+        }
+    }
+}
+
+// A periodic perturbation evolves through many different FP32 states.
+// There is no external impulse, so any secular change in the mean
+// momentum is independent of wall geometry, shear law or load sampling.
+void test_periodic_momentum(TestState& ts) {
+    configure_compressible_kbc(KBC_Variant::N1, 1.4f, 0.71f, 0.22f, true,
+                               KBC_Energy_Ghost_Mode::Hybrid, DDF_Storage::FP32);
+    constexpr uint n = 32u;
+    coollbm::solver::Solver s(n, n, n, 1u, 1u, 1u,
+        coollbm::solver::CaseCoefficients().viscosity(0.002f));
+    const double k = 2.0 * kPi / n;
+    double px = 0., py = 0., pz = 0.;
+    for (uint z = 0; z < n; ++z)
+        for (uint y = 0; y < n; ++y)
+            for (uint x = 0; x < n; ++x) {
+                const ulong i = s.grid().index(x, y, z);
+                s.flags()[i] = 0u;
+                s.density()[i] = 1.f;
+                s.temperature()[i] = 0.22f;
+                s.velocity().x[i] = (float)( 0.040 + 0.005 * std::sin(k * y));
+                s.velocity().y[i] = (float)(-0.035 + 0.005 * std::sin(k * z));
+                s.velocity().z[i] = (float)( 0.025 + 0.005 * std::sin(k * x));
+                px += s.velocity().x[i];
+                py += s.velocity().y[i];
+                pz += s.velocity().z[i];
+            }
+    s.initialize();
+    s.set_step_writes_macros(true);
+    s.run(4096u);
+    const auto a = capture_fields(s);
+    for (std::size_t i = 0; i < a.rho.size(); ++i) {
+        px -= (double)a.rho[i] * a.ux[i];
+        py -= (double)a.rho[i] * a.uy[i];
+        pz -= (double)a.rho[i] * a.uz[i];
+    }
+    ts.expect_close(px / a.rho.size(), 0., 2.5e-6, "periodic mean momentum x after 4096 steps");
+    ts.expect_close(py / a.rho.size(), 0., 2.5e-6, "periodic mean momentum y after 4096 steps");
+    ts.expect_close(pz / a.rho.size(), 0., 2.5e-6, "periodic mean momentum z after 4096 steps");
+}
+
 // =========================================================================
 // Uniform acceleration is an exact work balance. Check the first time step
 // separately, since a missing initial half impulse persists at every time.
@@ -734,11 +978,14 @@ void test_compressible_sliding_lrf_quiescent(TestState& ts, bool spin_up) {
     std::cout << "\n--- Test 8: Compressible SlidingLrf quiescent gas "
               << (spin_up ? "(lattice spin-up)" : "(2200 RPM)") << " ---\n";
     using namespace coollbm::generic;
-    const std::filesystem::path tmp_dir =
-        std::filesystem::temp_directory_path() / "coollbm_comp_kbc_sliding_lrf_test";
+    // Claim the path atomically when running on multiple GPUs in parallel.
+    const auto base = std::filesystem::temp_directory_path();
+    std::filesystem::path tmp_dir;
+    for (unsigned attempt = 0;; ++attempt) {
+        tmp_dir = base / ("coollbm_comp_kbc_sliding_lrf_test_" + std::to_string(attempt));
+        if (std::filesystem::create_directory(tmp_dir)) break;
+    }
     std::error_code ec;
-    std::filesystem::remove_all(tmp_dir, ec);
-    std::filesystem::create_directories(tmp_dir, ec);
 
     const std::string common = R"(
 [case]
@@ -1045,6 +1292,12 @@ int main() {
     test_isobaric_noise(ts);
     test_thermal_couette_viscous_heating(ts);
     test_sod_and_tgv(ts);
+    test_periodic_momentum(ts);
+    test_short_shear_wave(ts);
+    test_modulated_wave(ts);
+    test_longitudinal_wave(ts);
+    test_weak_shear_decay(ts);
+    test_wall_stencil_lifetime(ts);
     test_uniform_work(ts);
     test_compressible_sliding_lrf_quiescent(ts, false);
     test_compressible_sliding_lrf_quiescent(ts, true);

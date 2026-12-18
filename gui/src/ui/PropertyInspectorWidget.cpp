@@ -2098,6 +2098,351 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
         return;
     }
 
+    if (nodeKey == QStringLiteral("solver.acoustics")) {
+        resetGrid(QStringLiteral("Aeroacoustics (GPU-Resident)"));
+        const auto& ac = model_.deck.acoustics;
+        const bool si = (model_.deck.unit_mode == coollbm::generic::UnitMode::SI);
+        addSection(QStringLiteral("General Acoustics Settings"));
+        addBool(QStringLiteral("Enabled"), ac.enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.acoustics.enabled = on; commit(next, QStringLiteral("Toggle Aeroacoustics"), true);
+        });
+        addInt(QStringLiteral("Start Step"), static_cast<int>(qMin<std::uint64_t>(ac.start_step, 100000000ULL)), 0, 100000000, QString(), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.acoustics.start_step = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Acoustics Start Step"), false);
+        });
+        addInt(QStringLiteral("Sample Stride (Steps)"), static_cast<int>(qMin<std::uint64_t>(ac.sample_stride, 100000ULL)), 1, 100000, QString(), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.acoustics.sample_stride = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Acoustics Sample Stride"), false);
+        });
+        addDouble(QStringLiteral("SPL Reference Pressure"), ac.reference_pressure, 1e-9, 1e4, 7, 1e-6, si ? QStringLiteral("Pa") : QStringLiteral("lbm"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.acoustics.reference_pressure = v; commit(next, QStringLiteral("Edit SPL Reference Pressure"), false);
+        });
+        addDouble(QStringLiteral("Ambient Pressure (0=Auto)"), ac.ambient_pressure, 0.0, 1e7, 3, 100.0, si ? QStringLiteral("Pa") : QStringLiteral("lbm"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.acoustics.ambient_pressure = v; commit(next, QStringLiteral("Edit Ambient Pressure"), false);
+        });
+        addDouble(QStringLiteral("Speed of Sound (0=LBM Exact)"), ac.speed_of_sound, 0.0, 5000.0, 3, 1.0, si ? QStringLiteral("m/s") : QStringLiteral("lu/ts"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.acoustics.speed_of_sound = v; commit(next, QStringLiteral("Edit Sound Speed"), false);
+        });
+        addVec3(QStringLiteral("Freestream Velocity U_inf"), ac.freestream_velocity, 4, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.acoustics.freestream_velocity = v; commit(next, QStringLiteral("Edit Acoustic Freestream Velocity"), false);
+        });
+        addSection(QStringLiteral("C++ Spectral Post-Processing"));
+        addBool(QStringLiteral("Compute Welch PSD & 1/3-Octave"), ac.compute_spectra, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.acoustics.compute_spectra = on; commit(next, QStringLiteral("Toggle Acoustic Spectra"), false);
+        });
+        addInt(QStringLiteral("Welch Segments"), static_cast<int>(ac.welch_segments), 1, 64, QString(), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.acoustics.welch_segments = static_cast<std::uint32_t>(v); commit(next, QStringLiteral("Edit Welch Segments"), false);
+        });
+        addSection(QStringLiteral("Quick Actions"));
+        addPicker(QStringLiteral("Near-Field Microphones"), QStringLiteral("%1 group(s) — Add Point Mic...").arg(ac.microphones.size()),
+                  QStringLiteral("Add a near-field direct microphone"), [this]() { emit addAcousticMicrophoneRequested(QStringLiteral("Point")); });
+        addPicker(QStringLiteral("Far-Field FWH Observers"), QStringLiteral("%1 group(s) — Add Directivity Ring...").arg(ac.fwh.observers.size()),
+                  QStringLiteral("Add a circular far-field FWH observer array"), [this]() { emit addAcousticObserverRequested(QStringLiteral("Circle")); });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("acoustics.near_field")) {
+        resetGrid(QStringLiteral("Near-Field Direct Resolution"));
+        const auto& nf = model_.deck.acoustics.near_field;
+        addSection(QStringLiteral("Near-Field Direct Acoustics"));
+        addBool(QStringLiteral("Near-Field Enabled"), nf.enabled, [this, commit](bool on) {
+            SimulationModel next = model_;
+            next.deck.acoustics.near_field.enabled = on;
+            if (on) next.deck.acoustics.enabled = true;
+            commit(next, QStringLiteral("Toggle Near-Field Acoustics"), true);
+        });
+        addBool(QStringLiteral("Trilinear DDF Interpolation"), nf.trilinear_interpolation, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.acoustics.near_field.trilinear_interpolation = on; commit(next, QStringLiteral("Toggle Mic Interpolation"), false);
+        });
+        addSection(QStringLiteral("Volumetric / Planar Acoustic Field (p', p_rms, OASPL)"));
+        addBool(QStringLiteral("Accumulate 3D/ROI Field"), nf.field_enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.acoustics.near_field.field_enabled = on; commit(next, QStringLiteral("Toggle Acoustic Field"), true);
+        });
+        addInt(QStringLiteral("Field Stride (Steps)"), static_cast<int>(qMin<std::uint64_t>(nf.field_stride, 100000ULL)), 1, 100000, QString(), [this, commit](int v) {
+            SimulationModel next = model_; next.deck.acoustics.near_field.field_stride = static_cast<std::uint64_t>(v); commit(next, QStringLiteral("Edit Acoustic Field Stride"), false);
+        });
+        addBool(QStringLiteral("Limit to 3D ROI / Slice"), nf.roi_enabled, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.acoustics.near_field.roi_enabled = on; commit(next, QStringLiteral("Toggle Acoustic ROI"), true);
+        });
+        addVec3(QStringLiteral("ROI Min"), nf.roi_min, 4, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.acoustics.near_field.roi_min = v; commit(next, QStringLiteral("Edit Acoustic ROI Min"), true);
+        });
+        addVec3(QStringLiteral("ROI Max"), nf.roi_max, 4, [this, commit](auto v) {
+            SimulationModel next = model_; next.deck.acoustics.near_field.roi_max = v; commit(next, QStringLiteral("Edit Acoustic ROI Max"), true);
+        });
+        addSection(QStringLiteral("Microphone Arrays"));
+        addPicker(QStringLiteral("Add Point Microphone"), QStringLiteral("Create Point Mic..."), QStringLiteral("Add a point microphone"),
+                  [this]() { emit addAcousticMicrophoneRequested(QStringLiteral("Point")); });
+        addPicker(QStringLiteral("Add Linear Array"), QStringLiteral("Create Line Array..."), QStringLiteral("Add a linear microphone array"),
+                  [this]() { emit addAcousticMicrophoneRequested(QStringLiteral("Line")); });
+        addPicker(QStringLiteral("Add Circular Array"), QStringLiteral("Create Polar Ring..."), QStringLiteral("Add a circular microphone array"),
+                  [this]() { emit addAcousticMicrophoneRequested(QStringLiteral("Circle")); });
+        return;
+    }
+
+    if (nodeKey == QStringLiteral("acoustics.fwh")) {
+        resetGrid(QStringLiteral("Far-Field FWH Acoustic Analogy"));
+        const auto& fw = model_.deck.acoustics.fwh;
+        addSection(QStringLiteral("Ffowcs Williams-Hawkings (GPU Source-Time-Dominant)"));
+        addBool(QStringLiteral("FWH Enabled"), fw.enabled, [this, commit](bool on) {
+            SimulationModel next = model_;
+            next.deck.acoustics.fwh.enabled = on;
+            if (on) next.deck.acoustics.enabled = true;
+            commit(next, QStringLiteral("Toggle Far-Field FWH"), true);
+        });
+        addCombo(QStringLiteral("Surface Geometry"),
+                 {QStringLiteral("Box (6-Face)"), QStringLiteral("Sphere"), QStringLiteral("Cylinder"), QStringLiteral("STL Mesh")},
+                 static_cast<int>(fw.surface_kind), [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.acoustics.fwh.surface_kind = static_cast<coollbm::acoustics::FwhSurfaceKind>(idx);
+                     commit(next, QStringLiteral("Change FWH Surface Kind"), true);
+                 });
+        addCombo(QStringLiteral("Surface Formulation"),
+                 {QStringLiteral("Permeable (Porous / di Francescantonio)"), QStringLiteral("Impermeable (Solid Wall / Curle)")},
+                 static_cast<int>(fw.surface_type), [this, commit](int idx) {
+                     SimulationModel next = model_;
+                     next.deck.acoustics.fwh.surface_type = static_cast<coollbm::acoustics::FwhSurfaceType>(idx);
+                     commit(next, QStringLiteral("Change FWH Surface Type"), false);
+                 });
+        addBool(QStringLiteral("Convective Form 1C (Mean Flow)"), fw.convective, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.acoustics.fwh.convective = on; commit(next, QStringLiteral("Toggle Convective FWH"), false);
+        });
+        addDouble(QStringLiteral("Panel Spacing"), fw.panel_spacing_lu, 0.25, 32.0, 2, 0.25, QStringLiteral("lu"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.acoustics.fwh.panel_spacing_lu = v; commit(next, QStringLiteral("Edit FWH Panel Spacing"), false);
+        });
+        addDouble(QStringLiteral("Normal Offset (0=Auto)"), fw.sample_offset_lu, 0.0, 8.0, 2, 0.25, QStringLiteral("lu"), [this, commit](double v) {
+            SimulationModel next = model_; next.deck.acoustics.fwh.sample_offset_lu = v; commit(next, QStringLiteral("Edit FWH Sample Offset"), false);
+        });
+        addBool(QStringLiteral("Trilinear DDF Interpolation"), fw.trilinear_interpolation, [this, commit](bool on) {
+            SimulationModel next = model_; next.deck.acoustics.fwh.trilinear_interpolation = on; commit(next, QStringLiteral("Toggle FWH Interpolation"), false);
+        });
+
+        addSection(QStringLiteral("Surface Dimensions"));
+        if (fw.surface_kind == coollbm::acoustics::FwhSurfaceKind::Box) {
+            addVec3(QStringLiteral("Box Min"), fw.min_corner, 4, [this, commit](auto v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.min_corner = v; commit(next, QStringLiteral("Edit FWH Box Min"), true);
+            });
+            addVec3(QStringLiteral("Box Max"), fw.max_corner, 4, [this, commit](auto v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.max_corner = v; commit(next, QStringLiteral("Edit FWH Box Max"), true);
+            });
+            addSection(QStringLiteral("Wake-Crossing Mitigation (Open Faces)"));
+            const char* faceNames[6] = {"Omit West (-X)", "Omit East (+X)", "Omit South (-Y)", "Omit North (+Y)", "Omit Bottom (-Z)", "Omit Top (+Z)"};
+            for (int f = 0; f < 6; ++f) {
+                const std::uint32_t bit = 1u << static_cast<std::uint32_t>(f);
+                addBool(QString::fromLatin1(faceNames[f]), (fw.open_face_mask & bit) != 0u, [this, commit, bit](bool on) {
+                    SimulationModel next = model_;
+                    if (on) next.deck.acoustics.fwh.open_face_mask |= bit;
+                    else next.deck.acoustics.fwh.open_face_mask &= ~bit;
+                    commit(next, QStringLiteral("Edit FWH Open Faces"), true);
+                });
+            }
+        } else if (fw.surface_kind == coollbm::acoustics::FwhSurfaceKind::Sphere) {
+            addVec3(QStringLiteral("Center"), fw.center, 4, [this, commit](auto v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.center = v; commit(next, QStringLiteral("Edit FWH Sphere Center"), true);
+            });
+            addDouble(QStringLiteral("Radius"), fw.radius, 1e-6, 1e6, 4, 0.1, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.radius = v; commit(next, QStringLiteral("Edit FWH Sphere Radius"), true);
+            });
+            addInt(QStringLiteral("Min Tessellation"), static_cast<int>(fw.tessellation), 8, 256, QString(), [this, commit](int v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.tessellation = static_cast<std::uint32_t>(v); commit(next, QStringLiteral("Edit FWH Tessellation"), false);
+            });
+        } else if (fw.surface_kind == coollbm::acoustics::FwhSurfaceKind::Cylinder) {
+            addVec3(QStringLiteral("Center"), fw.center, 4, [this, commit](auto v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.center = v; commit(next, QStringLiteral("Edit FWH Cylinder Center"), true);
+            });
+            addDouble(QStringLiteral("Radius"), fw.radius, 1e-6, 1e6, 4, 0.1, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.radius = v; commit(next, QStringLiteral("Edit FWH Cylinder Radius"), true);
+            });
+            addDouble(QStringLiteral("Height"), fw.height, 1e-6, 1e6, 4, 0.1, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.height = v; commit(next, QStringLiteral("Edit FWH Cylinder Height"), true);
+            });
+            addCombo(QStringLiteral("Axis"), {QStringLiteral("X"), QStringLiteral("Y"), QStringLiteral("Z")},
+                     fw.axis == 'x' ? 0 : (fw.axis == 'y' ? 1 : 2), [this, commit](int idx) {
+                         SimulationModel next = model_; next.deck.acoustics.fwh.axis = (idx == 0 ? 'x' : (idx == 1 ? 'y' : 'z'));
+                         commit(next, QStringLiteral("Edit FWH Cylinder Axis"), true);
+                     });
+            addBool(QStringLiteral("Include End Caps"), fw.include_caps, [this, commit](bool on) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.include_caps = on; commit(next, QStringLiteral("Toggle FWH Cylinder Caps"), true);
+            });
+        } else {
+            addFile(QStringLiteral("STL Surface File"), QString::fromStdString(fw.stl_file),
+                    QStringLiteral("STL Meshes (*.stl);;All (*.*)"), [this, commit](const QString& p) {
+                        SimulationModel next = model_; next.deck.acoustics.fwh.stl_file = p.toStdString(); commit(next, QStringLiteral("Set FWH STL File"), true);
+                    });
+            addVec3(QStringLiteral("Translate"), fw.translate, 4, [this, commit](auto v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.translate = v; commit(next, QStringLiteral("Edit FWH STL Translate"), true);
+            });
+            addVec3(QStringLiteral("Rotate (deg)"), fw.rotate_deg, 2, [this, commit](auto v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.rotate_deg = v; commit(next, QStringLiteral("Edit FWH STL Rotation"), true);
+            });
+            addDouble(QStringLiteral("Scale"), fw.scale, 1e-6, 1e6, 4, 0.1, QString(), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.scale = v; commit(next, QStringLiteral("Edit FWH STL Scale"), true);
+            });
+        }
+        addSection(QStringLiteral("Rotating Machinery Coupling (Moving Farassat 1A)"));
+        addBool(QStringLiteral("Rotating FWH Surface"), fw.rotating, [this, commit](bool on) {
+            SimulationModel next = model_;
+            next.deck.acoustics.fwh.rotating = on;
+            if (!on) next.deck.acoustics.fwh.lrf_zone.clear();
+            commit(next, QStringLiteral("Toggle Rotating FWH Surface"), true);
+        });
+        if (fw.rotating || !fw.lrf_zone.empty()) {
+            QStringList linkChoices;
+            linkChoices << QStringLiteral("(Manual Kinematics)");
+            int linkIdx = 0;
+            for (const auto& bx : model_.deck.nesting_boxes) {
+                if (!bx.rotating_frame) continue;
+                const QString nm = QString::fromStdString(bx.name);
+                if (!nm.isEmpty()) {
+                    if (bx.name == fw.lrf_zone) linkIdx = linkChoices.size();
+                    linkChoices << nm;
+                }
+            }
+            for (const auto& g : model_.deck.geometries) {
+                const bool isRot = (std::abs(g.rpm) > 0.0) ||
+                                   (g.angular_velocity[0] != 0.0 || g.angular_velocity[1] != 0.0 || g.angular_velocity[2] != 0.0);
+                if (!isRot) continue;
+                const QString nm = QString::fromStdString(g.name);
+                if (!nm.isEmpty() && !linkChoices.contains(nm)) {
+                    if (g.name == fw.lrf_zone) linkIdx = linkChoices.size();
+                    linkChoices << nm;
+                }
+            }
+            if (!fw.lrf_zone.empty() && linkIdx == 0) {
+                linkIdx = linkChoices.size();
+                linkChoices << QString::fromStdString(fw.lrf_zone);
+            }
+            addCombo(QStringLiteral("Link LRF Zone / Body"), linkChoices, linkIdx, [this, commit, linkChoices](int idx) {
+                SimulationModel next = model_;
+                if (idx <= 0 || idx >= linkChoices.size()) {
+                    next.deck.acoustics.fwh.lrf_zone.clear();
+                } else {
+                    const std::string target = linkChoices[idx].toStdString();
+                    next.deck.acoustics.fwh.lrf_zone = target;
+                    next.deck.acoustics.fwh.rotating = true;
+                    for (const auto& bx : next.deck.nesting_boxes) {
+                        if (bx.rotating_frame && bx.name == target) {
+                            next.deck.acoustics.fwh.rotation_center = bx.has_rotation_center ? bx.rotation_center
+                                : std::array<double, 3>{
+                                    0.5 * (bx.min_corner[0] + bx.max_corner[0]),
+                                    0.5 * (bx.min_corner[1] + bx.max_corner[1]),
+                                    0.5 * (bx.min_corner[2] + bx.max_corner[2])};
+                            next.deck.acoustics.fwh.rotation_axis = bx.rotation_axis;
+                            next.deck.acoustics.fwh.rpm = bx.rpm;
+                            next.deck.acoustics.fwh.angular_velocity = bx.angular_velocity;
+                            next.deck.acoustics.fwh.initial_angle_deg = bx.initial_angle_deg;
+                            next.deck.acoustics.fwh.ramp_duration = bx.ramp_duration;
+                            break;
+                        }
+                    }
+                    for (const auto& g : next.deck.geometries) {
+                        if (g.name == target) {
+                            next.deck.acoustics.fwh.rotation_center = g.has_rotation_center ? g.rotation_center : g.center;
+                            next.deck.acoustics.fwh.rotation_axis = g.rotation_axis;
+                            next.deck.acoustics.fwh.rpm = g.rpm;
+                            next.deck.acoustics.fwh.angular_velocity = g.angular_velocity;
+                            next.deck.acoustics.fwh.initial_angle_deg = g.initial_angle_deg;
+                            next.deck.acoustics.fwh.ramp_duration = g.ramp_duration;
+                            break;
+                        }
+                    }
+                }
+                commit(next, QStringLiteral("Link FWH Rotation Kinematics"), true);
+            });
+            addVec3(QStringLiteral("Rotation Center"), fw.rotation_center, 4, [this, commit](auto v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.rotation_center = v; commit(next, QStringLiteral("Edit FWH Rotation Center"), true);
+            });
+            addVec3(QStringLiteral("Rotation Axis"), fw.rotation_axis, 4, [this, commit](auto v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.rotation_axis = v; commit(next, QStringLiteral("Edit FWH Rotation Axis"), true);
+            });
+            addDouble(QStringLiteral("Rotation Speed"), fw.rpm, -200000.0, 200000.0, 2, 100.0, QStringLiteral("RPM"), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.rpm = v; commit(next, QStringLiteral("Edit FWH RPM"), false);
+            });
+            addDouble(QStringLiteral("Initial Angle"), fw.initial_angle_deg, -360.0, 360.0, 2, 15.0, QStringLiteral("deg"), [this, commit](double v) {
+                SimulationModel next = model_; next.deck.acoustics.fwh.initial_angle_deg = v; commit(next, QStringLiteral("Edit FWH Initial Angle"), false);
+            });
+            addDouble(QStringLiteral("Spin-Up Ramp"), fw.ramp_duration, 0.0, 1e6, 4, 0.01,
+                      (model_.deck.unit_mode == coollbm::generic::UnitMode::SI) ? QStringLiteral("s") : QStringLiteral("steps"),
+                      [this, commit](double v) {
+                          SimulationModel next = model_; next.deck.acoustics.fwh.ramp_duration = v; commit(next, QStringLiteral("Edit FWH Spin-Up Ramp"), false);
+                      });
+        }
+        addSection(QStringLiteral("Far-Field Observers"));
+        addPicker(QStringLiteral("Add Point Observer"), QStringLiteral("Create Point Observer..."), QStringLiteral("Add a far-field observer point"),
+                  [this]() { emit addAcousticObserverRequested(QStringLiteral("Point")); });
+        addPicker(QStringLiteral("Add Directivity Ring"), QStringLiteral("Create Polar Observer Ring..."), QStringLiteral("Add a circular far-field directivity ring"),
+                  [this]() { emit addAcousticObserverRequested(QStringLiteral("Circle")); });
+        return;
+    }
+
+    if (nodeKey.startsWith(QStringLiteral("acoustics.mic:")) || nodeKey.startsWith(QStringLiteral("acoustics.observer:"))) {
+        const bool isObs = nodeKey.startsWith(QStringLiteral("acoustics.observer:"));
+        const int idx = nodeKey.mid(isObs ? 19 : 14).toInt();
+        const auto& vec = isObs ? model_.deck.acoustics.fwh.observers : model_.deck.acoustics.microphones;
+        if (idx < 0 || idx >= static_cast<int>(vec.size())) return;
+        const auto& r = vec[static_cast<std::size_t>(idx)];
+        resetGrid(QStringLiteral("%1: %2").arg(isObs ? QStringLiteral("FWH Observer") : QStringLiteral("Near-Field Mic"),
+                                               QString::fromStdString(r.name)));
+        auto mutate = [this, commit, isObs, idx](auto fn, const QString& desc) {
+            SimulationModel next = model_;
+            auto& targetVec = isObs ? next.deck.acoustics.fwh.observers : next.deck.acoustics.microphones;
+            if (idx >= 0 && idx < static_cast<int>(targetVec.size())) {
+                fn(targetVec[static_cast<std::size_t>(idx)]);
+                commit(next, desc, true);
+            }
+        };
+        addSection(isObs ? QStringLiteral("Far-Field Observer Array") : QStringLiteral("Near-Field Microphone Array"));
+        addText(QStringLiteral("Name"), QString::fromStdString(r.name), [mutate](const QString& v) {
+            mutate([&](auto& item) { item.name = v.trimmed().toStdString(); }, QStringLiteral("Rename Acoustic Receiver"));
+        });
+        addCombo(QStringLiteral("Array Kind"), {QStringLiteral("Point"), QStringLiteral("Line Array"), QStringLiteral("Circular / Polar Arc")},
+                 static_cast<int>(r.kind), [mutate](int k) {
+                     mutate([&](auto& item) { item.kind = static_cast<coollbm::acoustics::ArrayKind>(k); }, QStringLiteral("Change Acoustic Receiver Kind"));
+                 });
+        if (r.kind == coollbm::acoustics::ArrayKind::Point) {
+            addVec3(QStringLiteral("Position"), r.position, 4, [mutate](auto v) {
+                mutate([&](auto& item) { item.position = v; }, QStringLiteral("Edit Acoustic Position"));
+            });
+        } else if (r.kind == coollbm::acoustics::ArrayKind::Line) {
+            addVec3(QStringLiteral("Start"), r.start, 4, [mutate](auto v) {
+                mutate([&](auto& item) { item.start = v; }, QStringLiteral("Edit Array Start"));
+            });
+            addVec3(QStringLiteral("End"), r.end, 4, [mutate](auto v) {
+                mutate([&](auto& item) { item.end = v; }, QStringLiteral("Edit Array End"));
+            });
+            addInt(QStringLiteral("Count"), static_cast<int>(r.count), 1, 2048, QString(), [mutate](int c) {
+                mutate([&](auto& item) { item.count = static_cast<std::uint32_t>(c); }, QStringLiteral("Edit Array Count"));
+            });
+        } else {
+            addVec3(QStringLiteral("Center"), r.center, 4, [mutate](auto v) {
+                mutate([&](auto& item) { item.center = v; }, QStringLiteral("Edit Ring Center"));
+            });
+            addVec3(QStringLiteral("Normal Axis"), r.axis, 4, [mutate](auto v) {
+                mutate([&](auto& item) { item.axis = v; }, QStringLiteral("Edit Ring Axis"));
+            });
+            addDouble(QStringLiteral("Radius"), r.radius, 1e-6, 1e7, 4, 0.5, QString(), [mutate](double rad) {
+                mutate([&](auto& item) { item.radius = rad; }, QStringLiteral("Edit Ring Radius"));
+            });
+            addDouble(QStringLiteral("Start Angle"), r.start_angle_deg, -360.0, 360.0, 1, 15.0, QStringLiteral("deg"), [mutate](double a) {
+                mutate([&](auto& item) { item.start_angle_deg = a; }, QStringLiteral("Edit Ring Start Angle"));
+            });
+            addDouble(QStringLiteral("End Angle"), r.end_angle_deg, -360.0, 720.0, 1, 15.0, QStringLiteral("deg"), [mutate](double a) {
+                mutate([&](auto& item) { item.end_angle_deg = a; }, QStringLiteral("Edit Ring End Angle"));
+            });
+            addInt(QStringLiteral("Count"), static_cast<int>(r.count), 1, 2048, QString(), [mutate](int c) {
+                mutate([&](auto& item) { item.count = static_cast<std::uint32_t>(c); }, QStringLiteral("Edit Ring Count"));
+            });
+        }
+        if (!isObs) {
+            addBool(QStringLiteral("Co-Rotating Frame (LRF)"), r.co_rotating, [mutate](bool on) {
+                mutate([&](auto& item) { item.co_rotating = on; }, QStringLiteral("Toggle Co-Rotating Microphone Frame"));
+            });
+        }
+        addPicker(QStringLiteral("Delete"), QStringLiteral("Remove Receiver"), QStringLiteral("Delete this acoustic receiver"), [this, isObs, idx]() {
+            if (isObs) emit removeAcousticObserverRequested(idx);
+            else emit removeAcousticMicrophoneRequested(idx);
+        });
+        return;
+    }
+
     if (nodeKey == QStringLiteral("solver.output")) {
         resetGrid(QStringLiteral("Auto-Save & Export"));
         addSection(QStringLiteral("Auto-Save & Result Export"));
@@ -2439,6 +2784,11 @@ void PropertyInspectorWidget::inspectNode(const QString& nodeKey, const Simulati
                     SimulationModel next = model_;
                     if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.showProbes = on;
                     commit(next, QStringLiteral("Toggle Probe Markers"), true);
+                });
+                addBool(QStringLiteral("Show Acoustics (FWH & Mics)"), disp->showAcoustics, [this, scId, dId, commit](bool on) {
+                    SimulationModel next = model_;
+                    if (auto* s = next.findScene(scId)) for (auto& d : s->displayers) if (d.id == dId) d.showAcoustics = on;
+                    commit(next, QStringLiteral("Toggle Acoustics Overlay"), true);
                 });
                 addColor(QStringLiteral("Solid Color"), disp->solidColor, [this, scId, dId, commit](const QColor& c) {
                     SimulationModel next = model_;

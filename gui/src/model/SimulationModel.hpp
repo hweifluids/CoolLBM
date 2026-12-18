@@ -118,6 +118,7 @@ struct DisplayerSpec {
     bool colorByBoundaryType = true;
     bool showNestingPlanes = true;
     bool showProbes = false;
+    bool showAcoustics = true;
 
     // Vector / Streamline / LIC / Volume / Particle specifics
     double glyphScale = 1.0;
@@ -188,7 +189,10 @@ enum class PlotKind {
     Energy,
     Performance,
     ProbeMonitor,
-    XYProfile
+    XYProfile,
+    AcousticSignal,
+    AcousticSpectrum,
+    AcousticDirectivity
 };
 
 struct PlotSpec {

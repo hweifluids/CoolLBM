@@ -38,6 +38,7 @@ public:
 	gpu::Buffer<ushort> sgs_vel_b;
 	gpu::Buffer<ushort> comp_defect_a;
 	gpu::Buffer<ushort> comp_defect_b;
+	gpu::Buffer<float> curved_wall_viscosity;
 
 	// Subgrid diagnostics: sums of nu_t and rho*nu_t, their maxima and the
 	// sampled cell count, reduced on the device (pinned, read asynchronously).

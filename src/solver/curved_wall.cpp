@@ -10,24 +10,126 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
 namespace coollbm::solver {
 namespace {
 
-constexpr int reaction_size = 34; // total, pressure, friction, MEM, four diagnostics, transition reduction
+constexpr int gap_terms_offset = 34; // total, pressure, friction, MEM, four diagnostics, transition reduction
+constexpr int midpoint_offset = gap_terms_offset + 4*6;
+constexpr int control_offset = midpoint_offset + 6;
+constexpr int reaction_size = control_offset + 4*6;
 
 // Discrete velocity table matching lbm_kernels.cu (D3Q19: 0..18, D3Q27: 0..26).
 constexpr int kCx[27] = {0, 1, -1, 0, 0, 0, 0, 1, -1, 1, -1, 0, 0, 1, -1, 1, -1, 0, 0, 1, -1, 1, -1, 1, -1, -1, 1};
 constexpr int kCy[27] = {0, 0, 0, 1, -1, 0, 0, 1, -1, 0, 0, 1, -1, -1, 1, 0, 0, 1, -1, 1, -1, 1, -1, -1, 1, 1, -1};
 constexpr int kCz[27] = {0, 0, 0, 0, 0, 1, -1, 0, 0, 1, -1, 1, -1, 0, 0, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1, -1};
 
+// Confined links bounce back. Paired links sample their own fluid cell.
+bool needs_velocity_probe(const CurvedWallCellDeviceDesc& cell) {
+	return (cell.flags & 1u) != 0u && (cell.flags & (2u | 8u)) == 0u;
+}
+
+// For an incoming direction -c its specular source is 2(c.n)n - c.
+// Pack each non-trivial pair contiguously, followed by the axial ray (if
+// present). A partial match at a step or a corner must not reorder the links.
+bool pair_planar_links(const float3& normal, float distance, uint count,
+                       std::array<uchar, 26>& dirs, std::array<uchar, 26>& qs) {
+	if (count < 2u) return false;
+	std::array<uchar, 26> order{};
+	uint used = 0u, pairs = 0u;
+	for (uint i = 0; i < count; ++i) {
+		if (used & (1u << i)) continue;
+		const uint d = dirs[i];
+		const float cn = kCx[d]*normal.x + kCy[d]*normal.y + kCz[d]*normal.z;
+		// One fraction byte covers rounding and the clamp at either endpoint.
+		if (cn >= 0.f || std::abs(qs[i]*cn + 255.f*distance) > -cn + 1.e-3f) return false;
+		const auto mirror = 2.f * cn * normal;
+		uint j = i;
+		for (; j < count; ++j) {
+			if (used & (1u << j)) continue;
+			const uint e = dirs[j];
+			if (std::abs(kCx[d]+kCx[e]-mirror.x) < 1.e-5f &&
+			    std::abs(kCy[d]+kCy[e]-mirror.y) < 1.e-5f &&
+			    std::abs(kCz[d]+kCz[e]-mirror.z) < 1.e-5f) break;
+		}
+		if (j == count || std::abs(int(qs[i]) - int(qs[j])) > 1) return false;
+		used |= (1u << i) | (1u << j);
+		if (i == j) {
+			order[count-1] = static_cast<uchar>(i);
+		} else {
+			order[pairs++] = static_cast<uchar>(i);
+			order[pairs++] = static_cast<uchar>(j);
+		}
+	}
+	if (pairs != count - (count & 1u)) return false;
+	const auto original_dirs = dirs, original_qs = qs;
+	for (uint k = 0; k < count; ++k) {
+		dirs[k] = original_dirs[order[k]];
+		qs[k] = original_qs[order[k]];
+	}
+	return true;
+}
+
 struct TriEntry {
 	float3 a, b, c;
 	float3 normal; // unit face normal
 	ushort body_index = 0u;
 };
+
+// A ray can enter one facet and exit another within a single lattice
+// spacing. A translation axis must be tangent to both, including at ties.
+uint normal_axes(const float3& n) {
+	return (std::abs(n.x) > 1.e-5f ? 1u : 0u) |
+	       (std::abs(n.y) > 1.e-5f ? 2u : 0u) |
+	       (std::abs(n.z) > 1.e-5f ? 4u : 0u);
+}
+
+// A curved section can have a translation symmetry even when specular
+// reflection in its normal does not map the velocity lattice onto itself.
+// Require every cut to belong to a complete (+1,-1,0) triplet along that
+// tangent. Record an axis only after validating the entire set.
+uint group_tangent_triplets(uint excluded_axes, uint count,
+                            std::array<uchar, 26>& dirs, std::array<uchar, 26>& qs,
+                            std::array<uint, 26>& incident) {
+	if (count % 3u != 0u) return 0u;
+	const int* component[] = {kCx, kCy, kCz};
+	for (uint axis = 0; axis < 3u; ++axis) {
+		if (excluded_axes & (1u << axis)) continue;
+		const auto* u = component[(axis + 1u) % 3u];
+		const auto* v = component[(axis + 2u) % 3u];
+		// Index a column by its two other velocity components. Store
+		// link index + 1 so that zero denotes a missing direction.
+		uchar columns[9][3]{};
+		for (uint i = 0; i < count; ++i) {
+			const uint d = dirs[i];
+			columns[3*(u[d]+1) + v[d]+1][component[axis][d]+1] = static_cast<uchar>(i + 1u);
+		}
+		std::array<uchar, 26> order{};
+		uint used = 0u;
+		for (const auto& col : columns) {
+			if (!col[0] && !col[1] && !col[2]) continue;
+			if (!col[0] || !col[1] || !col[2]) break;
+			const int a = qs[col[0]-1], b = qs[col[1]-1], c = qs[col[2]-1];
+			if (std::max({a,b,c}) - std::min({a,b,c}) > 1) break;
+			order[used++] = static_cast<uchar>(col[2]-1);
+			order[used++] = static_cast<uchar>(col[0]-1);
+			order[used++] = static_cast<uchar>(col[1]-1);
+		}
+		if (used != count) continue;
+		const auto original_dirs = dirs, original_qs = qs;
+		const auto original_faces = incident;
+		for (uint i = 0; i < count; ++i) {
+			dirs[i] = original_dirs[order[i]];
+			qs[i] = original_qs[order[i]];
+			incident[i] = original_faces[order[i]];
+		}
+		return axis + 1u;
+	}
+	return 0u;
+}
 
 // Evaluate P minus its closest point in double. On slender, oblique facets
 // the barycentric determinants and the displacement both lose precision
@@ -82,8 +184,8 @@ bool intersect_segment_triangle(const float3& orig, const float3& dir,
 	const float v = inv_det * dot(dir, q);
 	if (v < -1.0e-5f || u + v > 1.0f + 1.0e-5f) return false;
 	const float t = inv_det * dot(e2, q);
-	if (t > 1.0e-5f && t <= 1.0f + 1.0e-5f) {
-		t_out = std::clamp(t, 1.0e-4f, 1.0f);
+	if (t >= -1.0e-5f && t <= 1.0f + 1.0e-5f) {
+		t_out = std::clamp(t, 0.0f, 1.0f);
 		return true;
 	}
 	return false;
@@ -271,10 +373,115 @@ struct CurvedWallPeerSlice {
 	ulong count = 0ull;
 };
 
+// The probe owner evaluates the off-wall viscosity using its own populations.
+// Geometry travels with the setup request. The time-dependent exchange still
+// carries just density and velocity.
+struct WallProbe {
+	ulong cell;
+	float nx, ny, nz, height, z0, weight;
+};
+static_assert(sizeof(WallProbe) == 32);
+
+void compact_probes(std::vector<WallProbe>& probes) {
+	// Prefer the strongest contributor. A geometry tie-break makes the
+	// reduction independent of how requests are partitioned among peers.
+	std::sort(probes.begin(), probes.end(), [](const auto& a, const auto& b) {
+		if (a.cell != b.cell) return a.cell < b.cell;
+		if (a.weight != b.weight) return a.weight > b.weight;
+		return std::tie(a.height, a.z0, a.nx, a.ny, a.nz) < std::tie(b.height, b.z0, b.nx, b.ny, b.nz);
+	});
+	probes.erase(std::unique(probes.begin(), probes.end(),
+	                         [](const auto& a, const auto& b) { return a.cell == b.cell; }), probes.end());
+}
+
 // One row of the surface quadrature, transposed onto a fluid pressure sample.
 // Keeping the moments in double on the host avoids cancellation in r x F when
 // the lattice origin is far from the body. Only sample requests read back p.
 using SurfaceMoment = std::array<double, 6>;
+
+struct CurvedPressureNode {
+	ulong cell;
+	float moment[6];
+	uint into, from;
+};
+static_assert(sizeof(CurvedPressureNode) == 40);
+
+// Sum the transpose of the pressure extrapolation once at setup. This
+// reduces each donor on the device that owns its full set of populations.
+class WallFluxStencil {
+	struct Weights {
+		SurfaceMoment moment{};
+		uint into = 0u, from = 0u;
+	};
+	std::vector<std::unordered_map<ulong, Weights>> weights_;
+public:
+	explicit WallFluxStencil(uint count) : weights_(count) {}
+
+	// The control volume contains the cut fluid cells. A directed population
+	// belongs to its source owner. The two masks cancel internal transfers,
+	// including those crossing a device boundary. Bit zero marks membership.
+	void mark(uint id, ulong cell) { weights_[id][cell].from |= 1u; }
+
+	void open_link(uint id, ulong cell, uint peer, ulong neighbor, uint dir) {
+		const uint reverse = ((dir-1u)^1u)+1u;
+		weights_[id][cell].from |= 1u << dir;
+		weights_[peer][neighbor].into |= 1u << reverse;
+	}
+
+	void add(uint id, ulong cell, uint dir, double x, double y, double z, double sign) {
+		// 3*w is 16/72, 4/72 or 1/72 on D3Q27. Use the unwrapped
+		// lever arm of the cut for both terms, even across periodic seams.
+		const double w = sign * (dir < 7u ? 16. : dir < 19u ? 4. : 1.);
+		const double a = w*kCx[dir], b = w*kCy[dir], c = w*kCz[dir];
+		auto& m = weights_[id][cell].moment;
+		m[0] += a; m[1] += b; m[2] += c;
+		m[3] += y*c-z*b; m[4] += z*a-x*c; m[5] += x*b-y*a;
+	}
+
+	void exchange(uint me) {
+		struct Entry { ulong cell; Weights data; };
+		const std::size_t n = weights_.size();
+		std::vector<std::uint64_t> out(n), in(n);
+		for (uint p = 0; p < n; ++p) if (p != me) out[p] = weights_[p].size();
+		coollbm::mpi_alltoall_uint64(out.data(), in.data());
+		std::vector<std::vector<Entry>> send(n), recv(n);
+		std::vector<coollbm::MpiTransfer> sends, recvs;
+		for (uint p = 0; p < n; ++p) {
+			if (out[p]) {
+				for (const auto& [cell, m] : weights_[p]) send[p].push_back({cell, m});
+				sends.push_back({static_cast<int>(p), send[p].data(), out[p]*sizeof(Entry), 431});
+			}
+			if (in[p]) {
+				recv[p].resize(in[p]);
+				recvs.push_back({static_cast<int>(p), recv[p].data(), in[p]*sizeof(Entry), 431});
+			}
+		}
+		coollbm::mpi_exchange_sparse_bytes(sends.data(), sends.size(), recvs.data(), recvs.size());
+		for (const auto& list : recv) for (const auto& e : list) {
+			auto& m = weights_[me][e.cell];
+			for (int j = 0; j < 6; ++j) m.moment[j] += e.data.moment[j];
+			m.into |= e.data.into;
+			m.from |= e.data.from;
+		}
+	}
+
+	std::vector<CurvedPressureNode> nodes(uint id) const {
+		std::vector<CurvedPressureNode> result;
+		result.reserve(weights_[id].size());
+		for (const auto& [cell, m] : weights_[id]) {
+			if (m.into == m.from && m.moment == SurfaceMoment{}) continue;
+			auto& v = result.emplace_back();
+			v.cell = cell;
+			// An internal link cancels in the linear flux, but may carry
+			// angular momentum across the period of the global grid.
+			v.into = m.into;
+			v.from = m.from;
+			for (int j = 0; j < 6; ++j) v.moment[j] = static_cast<float>(m.moment[j]);
+		}
+		std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.cell < b.cell; });
+		return result;
+	}
+};
 
 struct SubdomainCurvedWall {
 	Subdomain* sub = nullptr;
@@ -293,14 +500,18 @@ struct SubdomainCurvedWall {
 	gpu::Buffer<CurvedWallCellDeviceDesc> bc_cells;
 	gpu::Buffer<uchar> link_dir;
 	gpu::Buffer<uchar> link_q;
+	gpu::Buffer<float3> link_normal;
 	gpu::Buffer<float> link_f_new;
 	gpu::Buffer<float> link_g_new;
 	gpu::MirroredBuffer<double> wall_balance;
-	gpu::Buffer<ulong> probe_cells;
+	gpu::Buffer<WallProbe> probe_cells;
 	gpu::Buffer<ulong> export_probe_cells;
 	gpu::MirroredBuffer<float> remote_send;
 	gpu::MirroredBuffer<float> remote_recv;
 	gpu::MirroredBuffer<double> reaction;
+	gpu::Buffer<CurvedPressureNode> pressure_nodes;
+	gpu::Launch midpoint;
+	uint midpoint_t_slot = 0u;
 	mutable gpu::MirroredBuffer<float> surface_pressure;
 	std::vector<SurfaceMoment> surface_moments;
 
@@ -311,6 +522,8 @@ struct SubdomainCurvedWall {
 	gpu::Launch apply_links;
 	uint probe_t_slot = 0u;
 	uint compute_t_slot = 0u;
+	uint reaction_slot = 0u;
+	uint sample_flux_slot = 0u;
 	uint apply_t_slot = 0u;
 };
 
@@ -327,6 +540,68 @@ Point difference(const Point& a, const Point& b) {
 }
 double norm2(const Point& v) {
 	return quadrature::dot3(v,v);
+}
+
+// Tangential equilibrium can carry mass and energy between the two pieces
+// of a wall crossing a periodic seam. Closing them independently creates a
+// source on one side and a sink on the other. The mesh is global on every
+// rank, so this map is deterministic and requires no per-step communication.
+std::vector<ushort> balance_groups(const Decomposition& grid, const std::array<bool, 3>& periodic,
+                                   const std::vector<TriEntry>& tris, const std::vector<bool>& wall_model,
+                                   const std::vector<bool>& moving, const std::vector<float>& roughness) {
+	std::vector<ushort> group(wall_model.size());
+	for (std::size_t i = 0; i < group.size(); ++i) group[i] = static_cast<ushort>(i);
+	if (group.size() < 2 || std::none_of(periodic.begin(), periodic.end(), [](bool x) { return x; })) return group;
+	auto root = [&](ushort i) {
+		while (group[i] != i) i = group[i];
+		return i;
+	};
+
+	struct Segment {
+		Point a, b;
+		const TriEntry* face;
+	};
+	std::array<std::vector<Segment>, 6> seam;
+	std::vector<Point> polygon, scratch;
+	for (const auto& tri : tris) {
+		if (!wall_model[tri.body_index] || moving[tri.body_index]) continue;
+		polygon = {{tri.a.x, tri.a.y, tri.a.z}, {tri.b.x, tri.b.y, tri.b.z}, {tri.c.x, tri.c.y, tri.c.z}};
+		for (int k = 0; k < 3; ++k) quadrature::clip_period(polygon, scratch, k, grid.size(k));
+		if (polygon.size() < 3) continue;
+		for (int k = 0; k < 3; ++k) if (periodic[k]) {
+			for (std::size_t j = 0; j < polygon.size(); ++j) {
+				Point a = polygon[j], b = polygon[(j+1) % polygon.size()];
+				if (a[k] != b[k] || (a[k] != -0.5 && a[k] != grid.size(k)-0.5)) continue;
+				const int index = 2*k + (a[k] > 0.0);
+				a[k] = b[k] = 0.0;
+				seam[index].push_back({a, b, &tri});
+			}
+		}
+	}
+	// The two sides may have different triangulations. Require a finite
+	// common interval, the same orientation and identical wall properties.
+	// A shared corner alone is insufficient.
+	for (int k = 0; k < 3; ++k) {
+		for (const auto& a : seam[2*k]) {
+			const Point d = difference(a.b, a.a);
+			const double l2 = norm2(d);
+			constexpr double tol = 1.e-4; // lattice units, STL vertices are floats
+			if (l2 <= tol*tol) continue;
+			for (const auto& b : seam[2*k+1]) {
+				const ushort i = a.face->body_index, j = b.face->body_index;
+				if (i == j || roughness[i] != roughness[j] || dot(a.face->normal, b.face->normal) < 1.f-1.e-6f) continue;
+				const Point u = difference(b.a, a.a), v = difference(b.b, a.a);
+				if (norm2(quadrature::cross3(d,u)) > tol*tol*l2 || norm2(quadrature::cross3(d,v)) > tol*tol*l2) continue;
+				const double p = quadrature::dot3(d,u), q = quadrature::dot3(d,v);
+				const double overlap = std::min(l2, std::max(p,q)) - std::max(0., std::min(p,q));
+				if (overlap <= tol*std::sqrt(l2)) continue;
+				const ushort x = root(i), y = root(j);
+				group[std::max(x,y)] = std::min(x,y);
+			}
+		}
+	}
+	for (auto& id : group) id = root(id);
+	return group;
 }
 
 template<class Integrate>
@@ -574,6 +849,8 @@ public:
 
 		const uint q_mom = solver_.features().velocity_set;
 		const Decomposition& grid = solver_.grid();
+		const auto groups = balance_groups(grid, config_.periodic_axes, tri_grid_.tris, body_use_wm_,
+		                                   body_has_motion_, body_z0_lu_);
 		const uint n_local = solver_.local_count();
 		const uint total_subs = grid.count();
 		const bool distributed = solver_.distributed();
@@ -589,6 +866,7 @@ public:
 			CurvedWallCellDeviceDesc desc{};
 			std::array<uchar, 26> dirs{};
 			std::array<uchar, 26> qs{};
+			std::array<uint, 26> incident{}; // triangle index + 1, zero keeps the cell tangent
 			uint nlinks = 0u;
 			uint thin_links = 0u;
 		};
@@ -596,11 +874,14 @@ public:
 			std::vector<uchar> is_bc_cell;
 			std::vector<CandResult> results;
 			std::unordered_map<std::uint64_t, uchar> remote_status; // global cell index -> 0 invalid, 1 bc, 2 interior
-			std::vector<ulong> local_probes;
-			std::vector<std::vector<ulong>> import_from_peer; // [peer_id] -> remote local cells
-			std::vector<std::vector<ulong>> export_to_peer;   // [peer_id] -> local cells to export
+			std::vector<WallProbe> local_probes;
+			std::vector<std::vector<WallProbe>> import_from_peer;
+			std::vector<std::vector<WallProbe>> export_to_peer;
 		};
 		std::vector<SubTemp> temps(n_local);
+		const bool sample_pressure = any_wm_ && solver_.features().is_kbc_compressible() &&
+		                             config_.pressure_integration == Curved_Wall_Pressure_Integration::MomentumBalance;
+		WallFluxStencil midpoint(total_subs);
 
 		auto wrap_global = [](const int v, const uint n) -> uint {
 			const int ni = static_cast<int>(n);
@@ -728,6 +1009,15 @@ public:
 				if (h_n > 1.0e-4f) {
 					n_hat = best_offset / h_n;
 				} else {
+					float3 avg_n(0.0f, 0.0f, 0.0f);
+					for (const uint tid : tri_ids) {
+						const TriEntry& te = tri_grid_.tris[tid];
+						if (te.body_index != best_body || dot(te.normal, best_tri_n) <= 0.0f) continue;
+						const float3 d = closest_offset(P, te.a, te.b, te.c);
+						if (dot(d, d) <= best_d2 + 1.0e-6f) avg_n = avg_n + te.normal;
+					}
+					const float avg_len = length(avg_n);
+					if (avg_len > 1.0e-6f) n_hat = avg_n / avg_len;
 					float3 fluid_dir(0.0f, 0.0f, 0.0f);
 					for (uint dir = 1u; dir < 7u; ++dir) {
 						uint nx_o, ny_o, nz_o;
@@ -753,13 +1043,15 @@ public:
 				r.desc.nz = n_hat.z;
 				r.desc.h_n = std::clamp(h_n, 0.02f, 1.5f);
 				r.desc.body_index = best_body;
+				r.desc.balance_index = groups[best_body];
 				const bool use_wm = body_use_wm_[best_body];
 				r.desc.flags = use_wm ? 1u : 0u;
 				if (use_wm || body_has_motion_[best_body]) r.desc.flags |= 4u;
 
 				const bool stationary_wm = use_wm && !body_has_motion_[best_body] && solver_.features().is_kbc_compressible();
+				const bool moving = body_has_motion_[best_body] && solver_.features().is_kbc_compressible();
 				float3 incident_sum(0.0f);
-				uint lcnt = 0u;
+				uint lcnt = 0u, excluded_axes = 0u;
 				for (uint dir = 1u; dir < q_mom; ++dir) {
 					uint nx_o, ny_o, nz_o;
 					if (!nb_coord(static_cast<int>(xyz.x), static_cast<int>(xyz.y), static_cast<int>(xyz.z), dir, nx_o, ny_o, nz_o)) continue;
@@ -771,17 +1063,22 @@ public:
 					float best_t = 2.0f;
 					float entry = 2.0f, exit = -1.0f;
 					float3 entry_normal(0.0f);
+					uint entry_face = 0u, hit_axes = 0u;
 					for (const uint tid : tri_ids) {
 						const TriEntry& te = tri_grid_.tris[tid];
 						const float incidence = dot(ray_dir, te.normal);
 						if (!solid_nb && std::fabs(incidence) <= (stationary_wm ? 1.e-6f : 0.05f)) continue;
 						float t_hit = 0.0f;
 						if (intersect_segment_triangle(P, ray_dir, te.a, te.b, te.c, t_hit)) {
+							if (!solid_nb && (t_hit <= 1.0e-4f || t_hit >= 1.0f - 1.0e-4f)) continue;
+							if (solid_nb && t_hit <= 1.0e-5f && incidence >= 0.f) continue;
 							if (t_hit < best_t) best_t = t_hit;
-							if (solid_nb || !stationary_wm || te.body_index != best_body) continue;
+							if (!(stationary_wm || moving) || te.body_index != best_body) continue;
+							hit_axes |= normal_axes(te.normal);
 							if (incidence < 0.f && t_hit < entry) {
 								entry = t_hit;
 								entry_normal = te.normal;
+								entry_face = tid + 1u;
 							}
 							if (incidence > 0.f) exit = std::max(exit, t_hit);
 						}
@@ -803,13 +1100,18 @@ public:
 						++r.thin_links;
 						// A ray touching a vertex can hit both faces at the same
 						// point. Do not let facet order choose the wall tangent.
-						if (entry == best_t && exit > entry + 1.e-5f) {
+						if (stationary_wm && entry == best_t && exit > entry + 1.e-5f) {
 							// D3Q27 weights up to a common factor, projected on the face.
 							const float weight = dir < 7u ? 4.f : (dir < 19u ? 1.f : 0.25f);
 							incident_sum = incident_sum - weight * dot(entry_normal, ray_dir) * entry_normal;
 						}
 					}
+					// A cut can enter a different facet from the one nearest to
+					// the cell. Ignore ambiguous touches on a two-sided shell.
+					if (entry == best_t && entry <= 1.f && (solid_nb || exit > entry + 1.e-5f))
+						r.incident[lcnt] = entry_face;
 					const int q_int = std::clamp(static_cast<int>(std::lround(q_val * 255.0f)), 1, 255);
+					excluded_axes |= hit_axes;
 					r.dirs[lcnt] = static_cast<uchar>(dir);
 					r.qs[lcnt] = static_cast<uchar>(q_int);
 					++lcnt;
@@ -836,16 +1138,85 @@ public:
 						axes |= axis;
 					}
 				}
+				if (stationary_wm && !r.thin_links && !(r.desc.flags & 2u) &&
+				    pair_planar_links(n_hat, h_n, lcnt, r.dirs, r.qs)) r.desc.flags |= 8u;
+				// Distinguish genuine sharp geometric junctions (normal turning >= 90 deg
+				// within one D3Q27 link) from smooth near-contact cells on curved or flat
+				// surfaces. Smooth near-contact cells keep exact unclamped distance h_n and
+				// coherent wall-law regularization (bit 6) regardless of local curvature.
+				if (stationary_wm && needs_velocity_probe(r.desc)) {
+					bool edge = false;
+					for (const uint tid : tri_ids) {
+						const auto& te = tri_grid_.tris[tid];
+						if (te.body_index != best_body) continue;
+						const float alignment = dot(te.normal, best_tri_n);
+						// Parallel back faces of thin sheets do not form a junction.
+						const bool junction = alignment <= 1.e-5f && alignment > -1.f + 1.e-5f;
+						if (!junction) continue;
+						const float3 offset = closest_offset(P, te.a, te.b, te.c);
+						if (dot(offset, offset) > 3.f + 1.e-5f) continue;
+						// Only facets facing P from the fluid side can form a visible junction.
+						if (dot(offset, te.normal) <= 1.e-6f) continue;
+						edge = true;
+						break;
+					}
+					if (edge) {
+						r.desc.flags |= 32u;
+					} else if (!r.thin_links) {
+						r.desc.h_n = std::clamp(h_n, 0.0f, 1.5f);
+						if (h_n < 0.05f) {
+							r.desc.flags |= 64u;
+						}
+					}
+				}
+				if (stationary_wm && q_mom == 27u && needs_velocity_probe(r.desc)) {
+					const float3 normal(r.desc.nx, r.desc.ny, r.desc.nz);
+					excluded_axes |= normal_axes(normal);
+					r.desc.flags |= group_tangent_triplets(excluded_axes, lcnt, r.dirs, r.qs, r.incident) << 7u;
+				}
 				r.nlinks = lcnt;
 				r.desc.link_count = static_cast<ushort>(lcnt);
 				r.keep = true;
 			});
 			for (const CandResult& r : tmp.results) {
-				if (r.keep) {
-					tmp.is_bc_cell[static_cast<std::size_t>(r.desc.cell)] = 1u;
+				if (!r.keep) continue;
+				tmp.is_bc_cell[static_cast<std::size_t>(r.desc.cell)] = 1u;
+				if (!sample_pressure) continue;
+				const int x = static_cast<int>(r.xyz.x) + ox;
+				const int y = static_cast<int>(r.xyz.y) + oy;
+				const int z = static_cast<int>(r.xyz.z) + oz;
+				uint cuts = 0u;
+				for (uint k = 0; k < r.nlinks; ++k) cuts |= 1u << r.dirs[k];
+				auto neighbor = [&](uint q, uchar& flag) {
+					uint a, b, c;
+					if (!nb_coord(r.xyz.x, r.xyz.y, r.xyz.z, q, a, b, c)) return false;
+					flag = fl[a + (b + static_cast<ulong>(c)*ey)*ex];
+					return true;
+				};
+				midpoint.mark(part.sub_id, r.desc.cell);
+				for (uint q = 1u; q < 27u; ++q) {
+					uchar flag;
+					if ((cuts & (1u << q)) || !neighbor(q, flag) || !is_probe_fluid_cell(flag)) continue;
+					const auto owner = grid.owner(wrap_global(x+kCx[q], gnx), wrap_global(y+kCy[q], gny),
+					                              wrap_global(z+kCz[q], gnz));
+					midpoint.open_link(part.sub_id, r.desc.cell, owner.id, owner.local, q);
+				}
+				if (!(r.desc.flags & 1u)) continue;
+				for (uint k = 0; k < r.nlinks; ++k) {
+					const uint dir = r.dirs[k], back = ((dir-1u)^1u)+1u;
+					// Only shift a volume boundary with a clear fluid donor.
+					// A sheet or an opposed cut retains its measured cell gauge.
+					if (cuts & (1u << back)) continue;
+					uchar f, b;
+					if (!neighbor(dir, f) || !is_static_curved_solid(f) || !neighbor(back, b) || !is_fluid_cell(b)) continue;
+					const auto owner = grid.owner(wrap_global(x-kCx[dir], gnx), wrap_global(y-kCy[dir], gny),
+					                              wrap_global(z-kCz[dir], gnz));
+					midpoint.add(part.sub_id, r.desc.cell, dir, x, y, z, 1.);
+					midpoint.add(owner.id, owner.local, dir, x, y, z, -1.);
 				}
 			}
 		}
+		if (sample_pressure && distributed) midpoint.exchange(parts_[0].sub_id);
 
 		// Pass 2b: Multi-GPU / MPI remote off-wall probe cell status discovery (Mode-B).
 		const float try_dists[4] = {exchange_dist_, exchange_dist_ + 0.5f, std::min(exchange_dist_, 1.25f), 1.0f};
@@ -857,7 +1228,7 @@ public:
 					SubTemp& tmp = temps[d];
 					const int ox = sub.origin(0u), oy = sub.origin(1u), oz = sub.origin(2u);
 					for (const CandResult& r : tmp.results) {
-						if (!r.keep || (r.desc.flags & 1u) == 0u) continue;
+						if (!r.keep || !needs_velocity_probe(r.desc)) continue;
 						const float gx0 = static_cast<float>(static_cast<int>(r.xyz.x) + ox);
 						const float gy0 = static_cast<float>(static_cast<int>(r.xyz.y) + oy);
 						const float gz0 = static_cast<float>(static_cast<int>(r.xyz.z) + oz);
@@ -894,7 +1265,7 @@ public:
 				std::vector<std::vector<std::uint64_t>> q_local(total_subs);
 				std::vector<std::vector<std::uint64_t>> q_global(total_subs);
 				for (const CandResult& r : tmp.results) {
-					if (!r.keep || (r.desc.flags & 1u) == 0u) continue;
+					if (!r.keep || !needs_velocity_probe(r.desc)) continue;
 					const float gx0 = static_cast<float>(static_cast<int>(r.xyz.x) + ox);
 					const float gy0 = static_cast<float>(static_cast<int>(r.xyz.y) + oy);
 					const float gz0 = static_cast<float>(static_cast<int>(r.xyz.z) + oz);
@@ -970,6 +1341,7 @@ public:
 		std::vector<std::vector<CurvedWallCellDeviceDesc>> h_cells_all(n_local);
 		std::vector<std::vector<uchar>> h_dir_all(n_local);
 		std::vector<std::vector<uchar>> h_q_all(n_local);
+		std::vector<std::vector<float3>> h_normals_all(n_local);
 
 		for (uint d = 0u; d < n_local; ++d) {
 			Subdomain& sub = *parts_[d].sub;
@@ -985,13 +1357,14 @@ public:
 				uint peer_id = 0u;
 				ulong local_cell = 0ull;
 				float weight = 0.0f;
+				float height = 0.0f;
 			};
 			std::vector<std::array<ProbeRef, 8>> cand_probes(tmp.results.size());
 
 			parallel_for(static_cast<ulong>(tmp.results.size()), [&](const ulong ci) {
 				CandResult& r = tmp.results[static_cast<std::size_t>(ci)];
 				if (!r.keep) return;
-				if ((r.desc.flags & 1u) == 0u || (r.desc.flags & 2u) != 0u) {
+				if (!needs_velocity_probe(r.desc)) {
 					r.desc.probe_count = 0u;
 					r.desc.y_ex = r.desc.h_n;
 					return;
@@ -1038,7 +1411,12 @@ public:
 									}
 									if (st == 0u) continue;
 									if (require_interior && st < 2u) continue;
-									refs[p_cnt] = ProbeRef{ow.id != my_id, ow.id, static_cast<ulong>(ow.local), w};
+									// Use the actual sample height, not the interpolation target.
+									// Take differences before periodic wrapping.
+									const auto& p = r.desc;
+									const float y = p.h_n + (bx + dx - gx0) * p.nx + (by + dy - gy0) * p.ny +
+									                (bz + dz - gz0) * p.nz;
+									refs[p_cnt] = ProbeRef{ow.id != my_id, ow.id, static_cast<ulong>(ow.local), w, y};
 									w_sum += w;
 									++p_cnt;
 								}
@@ -1046,12 +1424,17 @@ public:
 						}
 						if (p_cnt > 0u && w_sum >= 0.25f) {
 							const float inv_w = 1.0f / w_sum;
-							r.desc.probe_count = p_cnt;
-							r.desc.y_ex = r.desc.h_n + d_ex;
+							r.desc.probe_count = static_cast<ushort>(p_cnt);
+							// Missing donors move the interpolant. Use its first normal
+							// moment when interpreting a stationary compressible probe.
+							float y = 0.f;
 							for (uint k = 0u; k < p_cnt; ++k) {
 								refs[k].weight *= inv_w;
+								y += refs[k].weight * refs[k].height;
 								cand_probes[static_cast<std::size_t>(ci)][k] = refs[k];
 							}
+							r.desc.y_ex = solver_.features().is_kbc_compressible() && !body_has_motion_[r.desc.body_index]
+							                   ? y : r.desc.h_n + d_ex;
 							built_stencil = true;
 							break;
 						}
@@ -1064,13 +1447,17 @@ public:
 				}
 			});
 
-			// Collect unique remote probes grouped by peer_id so recv_slices are contiguous.
+			// Group requests by owner so remote receive slices are contiguous.
 			for (std::size_t ci = 0u; ci < tmp.results.size(); ++ci) {
 				const CandResult& r = tmp.results[ci];
-				if (!r.keep || (r.desc.flags & 1u) == 0u) continue;
+				if (!r.keep || !needs_velocity_probe(r.desc)) continue;
+				const auto& v = r.desc;
+				const bool support = solver_.features().is_kbc_compressible() && !body_has_motion_[v.body_index];
 				for (uint k = 0u; k < r.desc.probe_count; ++k) {
 					const ProbeRef& pr = cand_probes[ci][k];
-					if (pr.is_remote) tmp.import_from_peer[pr.peer_id].push_back(pr.local_cell);
+					auto& dest = pr.is_remote ? tmp.import_from_peer[pr.peer_id] : tmp.local_probes;
+					dest.push_back({pr.local_cell, v.nx, v.ny, v.nz, pr.height, body_z0_lu_[v.body_index],
+					                support ? pr.weight : 0.f});
 				}
 			}
 			std::vector<std::unordered_map<ulong, ulong>> peer_slot_map(total_subs);
@@ -1078,18 +1465,18 @@ public:
 			for (uint p = 0u; p < total_subs; ++p) {
 				auto& vec = tmp.import_from_peer[p];
 				if (vec.empty()) continue;
-				std::sort(vec.begin(), vec.end());
-				vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
+				compact_probes(vec);
 				part.recv_slices.push_back({p, recv_cursor, static_cast<ulong>(vec.size())});
 				auto& mp = peer_slot_map[p];
 				mp.reserve(vec.size());
-				for (const ulong loc : vec) mp.emplace(loc, recv_cursor++);
+				for (const auto& probe : vec) mp.emplace(probe.cell, recv_cursor++);
 			}
 			part.remote_recv_count = recv_cursor;
 
 			auto& h_cells = h_cells_all[d];
 			auto& h_link_dir = h_dir_all[d];
 			auto& h_link_q = h_q_all[d];
+			auto& h_normals = h_normals_all[d];
 			h_cells.reserve(tmp.results.size());
 			h_link_dir.reserve(tmp.results.size() * 6u);
 			h_link_q.reserve(tmp.results.size() * 6u);
@@ -1101,9 +1488,22 @@ public:
 				CurvedWallCellDeviceDesc desc = r.desc;
 				thin_links += r.thin_links;
 				desc.link_begin = static_cast<uint>(h_link_dir.size());
+				// Paired sets have been reordered and use the cell normal.
+				// Keep their geometry out of the per-link interpolation.
+				const bool facet_slip = solver_.features().is_kbc_compressible() &&
+				                        (body_has_motion_[desc.body_index] || (needs_velocity_probe(desc) && !(desc.flags & 32u)));
 				for (uint k = 0u; k < r.nlinks; ++k) {
 					h_link_dir.push_back(r.dirs[k]);
 					h_link_q.push_back(r.qs[k]);
+					if (facet_slip && r.incident[k]) {
+						const auto& normal = tri_grid_.tris[r.incident[k]-1u].normal;
+						const float3 delta = normal - float3(desc.nx, desc.ny, desc.nz);
+						if (dot(delta, delta) > 1.e-10f) {
+							h_normals.resize(h_link_dir.size(), float3(0.f));
+							h_normals.back() = normal;
+							desc.flags |= 16u;
+						}
+					}
 				}
 				if ((desc.flags & 1u) != 0u) {
 					sub_has_wm = true;
@@ -1114,7 +1514,6 @@ public:
 							desc.probe_cells[k] = kRemoteBit | peer_slot_map[pr.peer_id].at(pr.local_cell);
 						} else {
 							desc.probe_cells[k] = pr.local_cell;
-							tmp.local_probes.push_back(pr.local_cell);
 						}
 					}
 				}
@@ -1149,12 +1548,12 @@ public:
 				for (uint p = 0u; p < total_subs; ++p) {
 					if (send_cnt[p] > 0u) {
 						sends.push_back({static_cast<int>(p), temps[0].import_from_peer[p].data(),
-							send_cnt[p] * sizeof(ulong), 430});
+							send_cnt[p] * sizeof(WallProbe), 430});
 					}
 					if (recv_cnt[p] > 0u) {
 						temps[0].export_to_peer[p].resize(static_cast<std::size_t>(recv_cnt[p]));
 						recvs.push_back({static_cast<int>(p), temps[0].export_to_peer[p].data(),
-							recv_cnt[p] * sizeof(ulong), 430});
+							recv_cnt[p] * sizeof(WallProbe), 430});
 					}
 				}
 				coollbm::mpi_exchange_sparse_bytes(sends.data(), sends.size(), recvs.data(), recvs.size());
@@ -1174,15 +1573,16 @@ public:
 				const auto& vec = tmp.export_to_peer[p];
 				if (vec.empty()) continue;
 				part.send_slices.push_back({p, export_cursor, static_cast<ulong>(vec.size())});
-				h_export.insert(h_export.end(), vec.begin(), vec.end());
+				for (const auto& probe : vec) h_export.push_back(probe.cell);
 				tmp.local_probes.insert(tmp.local_probes.end(), vec.begin(), vec.end());
 				export_cursor += static_cast<ulong>(vec.size());
 			}
 			part.export_probe_count = export_cursor;
 
-			if (!tmp.local_probes.empty()) {
-				std::sort(tmp.local_probes.begin(), tmp.local_probes.end());
-				tmp.local_probes.erase(std::unique(tmp.local_probes.begin(), tmp.local_probes.end()), tmp.local_probes.end());
+			compact_probes(tmp.local_probes);
+			for (auto& probe : tmp.local_probes) {
+				// A fallback probe on a cut cell already has the inner closure.
+				if (tmp.is_bc_cell[probe.cell]) probe.weight = 0.f;
 			}
 
 			part.bc_count = static_cast<ulong>(h_cells_all[d].size());
@@ -1190,13 +1590,16 @@ public:
 			part.probe_count = static_cast<ulong>(tmp.local_probes.size());
 
 			if (part.probe_count > 0ull) {
-				part.probe_cells = gpu::Buffer<ulong>(dev, part.probe_count, 1u, gpu::Init::none);
+				part.probe_cells = gpu::Buffer<WallProbe>(dev, part.probe_count, 1u, gpu::Init::none);
 				part.probe_cells.copy_from(tmp.local_probes.data());
 				part.update_probes = gpu::Launch(dev, "coollbm_curved_wall_update_probes", part.probe_count);
 				part.update_probes.push(sub.fields().ddf, sub.fields().density, sub.fields().velocity,
 				                        sub.fields().flags, part.probe_cells, part.probe_count);
 				part.probe_t_slot = part.update_probes.slot_count();
 				part.update_probes.push((ulong)0ull);
+				if (sub.features().is_kbc_compressible()) {
+					part.update_probes.push(sub.fields().curved_wall_viscosity, nu_lbm_, kappa_, reichardt_cr_);
+				}
 			}
 			if (part.export_probe_count > 0ull) {
 				part.export_probe_cells = gpu::Buffer<ulong>(dev, part.export_probe_count, 1u, gpu::Init::none);
@@ -1213,6 +1616,19 @@ public:
 					dev, std::max<ulong>(1ull, part.remote_recv_count) * 4ull, 1u, gpu::HostMemory::pinned, 0.0f);
 			}
 
+			const auto pressure_nodes = midpoint.nodes(part.sub_id);
+			if (part.bc_count || !pressure_nodes.empty()) {
+				part.reaction = gpu::MirroredBuffer<double>(dev, reaction_size, 1u, gpu::HostMemory::pinned, 0.0);
+			}
+			if (!pressure_nodes.empty()) {
+				const auto count = static_cast<ulong>(pressure_nodes.size());
+				part.pressure_nodes = gpu::Buffer<CurvedPressureNode>(dev, count, 1u, gpu::Init::none);
+				part.pressure_nodes.copy_from(pressure_nodes.data());
+				part.midpoint = gpu::Launch(dev, "coollbm_curved_wall_midpoint", count);
+				part.midpoint.push(sub.fields().ddf, sub.fields().thermal_ddf, part.pressure_nodes, count, part.reaction);
+				part.midpoint_t_slot = part.midpoint.slot_count();
+				part.midpoint.push((ulong)0ull);
+			}
 			if (part.bc_count > 0ull) {
 				part.body_states = gpu::MirroredBuffer<CurvedWallBodyDeviceState>(
 					dev, static_cast<index_t>(body_kinematics_.size()), 1u, gpu::HostMemory::pinned);
@@ -1224,9 +1640,13 @@ public:
 				part.link_q.copy_from(h_q_all[d].data());
 				part.link_f_new = gpu::Buffer<float>(dev, part.link_count, 1u, gpu::Init::zero);
 				if (sub.features().is_kbc_compressible()) {
+					if (!h_normals_all[d].empty()) {
+						h_normals_all[d].resize(part.link_count, float3(0.f));
+						part.link_normal = gpu::Buffer<float3>(dev, part.link_count, 1u, gpu::Init::none);
+						part.link_normal.copy_from(h_normals_all[d].data());
+					}
 					part.link_g_new = gpu::Buffer<float>(dev, part.link_count, 1u, gpu::Init::zero);
 				}
-				part.reaction = gpu::MirroredBuffer<double>(dev, reaction_size, 1u, gpu::HostMemory::pinned, 0.0);
 				if (!part.surface_moments.empty()) {
 					part.surface_pressure = gpu::MirroredBuffer<float>(dev, part.bc_count, 1u, gpu::HostMemory::pinned);
 				}
@@ -1237,12 +1657,17 @@ public:
 				part.compute_links = gpu::Launch(dev, "coollbm_curved_wall_compute", part.bc_count);
 				part.compute_links.push(sub.fields().ddf, sub.fields().density, sub.fields().velocity,
 				                        sub.fields().flags, part.body_states, part.bc_cells, part.bc_count,
-				                        part.link_dir, part.link_q, part.link_f_new, part.reaction, part.remote_recv);
+				                        part.link_dir, part.link_q, part.link_f_new);
+				part.reaction_slot = part.compute_links.slot_count();
+				part.compute_links.push(part.reaction, part.remote_recv);
 				part.compute_t_slot = part.compute_links.slot_count();
 				part.compute_links.push((ulong)0ull, nu_lbm_, kappa_, reichardt_cr_, part.surface_pressure);
 				if (sub.features().is_kbc_compressible()) {
 					part.wall_balance = gpu::MirroredBuffer<double>(dev, body_kinematics_.size(), 4u, gpu::HostMemory::pinned);
-					part.compute_links.push(sub.fields().thermal_ddf, part.link_g_new, part.wall_balance);
+					part.compute_links.push(sub.fields().thermal_ddf, part.link_g_new, part.wall_balance,
+					                        sub.fields().curved_wall_viscosity, part.link_normal);
+					part.sample_flux_slot = part.compute_links.slot_count();
+					part.compute_links.push(0u);
 				}
 
 				part.apply_links = gpu::Launch(dev, "coollbm_curved_wall_apply", part.bc_count);
@@ -1348,6 +1773,8 @@ public:
 		}
 	}
 
+	void set_collect_reaction(const bool collect) { collect_reaction_ = collect; }
+
 	void prepare_step() {
 		if (global_bc_cells_ == 0u && !has_remote_probes_) return;
 		const ulong t_now = solver_.time();
@@ -1366,11 +1793,14 @@ public:
 		// Pass 0: Reconstruct off-wall probe moments & pack remote probes on every subdomain.
 		for (auto& part : parts_) {
 			if (!part.sub) continue;
+			if (collect_reaction_ && part.reaction.has_host()) {
+				part.reaction.zero_device_async();
+				if (part.midpoint_t_slot) part.midpoint.bind(part.midpoint_t_slot, t_now).submit();
+			}
 			if (part.bc_count > 0ull) {
 				if (solver_.has_rotating_voxels() && (solver_.features().wall_model.enabled || any_wm_)) {
 					part.clear_wall_adj.submit();
 				}
-				part.reaction.zero_device_async();
 				if (part.wall_balance.has_host()) part.wall_balance.zero_device_async();
 			}
 			if (part.probe_count > 0ull) {
@@ -1437,8 +1867,12 @@ public:
 		}
 
 		// Pass 1 & 2: Compute Bouzidi/Reichardt reconstructed links & apply to fi.
+		sampled_flux_ = collect_reaction_ && any_wm_ && solver_.features().is_kbc_compressible() &&
+		                config_.pressure_integration == Curved_Wall_Pressure_Integration::MomentumBalance;
 		for (auto& part : parts_) {
 			if (!part.sub || part.bc_count == 0ull) continue;
+			part.compute_links.bind(part.reaction_slot, collect_reaction_ ? part.reaction.address() : CUdeviceptr{});
+			if (part.sample_flux_slot) part.compute_links.bind(part.sample_flux_slot, sampled_flux_ ? 1u : 0u);
 			part.compute_links.bind(part.compute_t_slot, t_now).submit();
 			if (!body_totals_.empty()) part.wall_balance.download_async();
 		}
@@ -1450,7 +1884,7 @@ public:
 		if (has_remote_probes_ && !solver_.distributed()) {
 			for (auto& part : parts_) part.sub->device().halo_buffers_consumed();
 		}
-		has_reaction_ = true;
+		has_reaction_ = collect_reaction_;
 	}
 
 	void on_checkpoint_restore(const std::uint64_t step) {
@@ -1476,14 +1910,14 @@ public:
 		if (!has_reaction_) return out;
 		double sum[reaction_size] = {};
 		for (const auto& part : parts_) {
-			if (!part.sub || part.bc_count == 0ull) continue;
+			if (!part.sub || !part.reaction.has_host()) continue;
 			// Const-cast only to download pinned read-back buffer cleanly.
 			auto& rx = const_cast<gpu::MirroredBuffer<double>&>(part.reaction);
 			rx.download_async();
 			if (!part.surface_moments.empty()) part.surface_pressure.download_async();
 		}
 		for (const auto& part : parts_) {
-			if (!part.sub || part.bc_count == 0ull) continue;
+			if (!part.sub || !part.reaction.has_host()) continue;
 			part.sub->synchronize();
 			for (int k = 0; k < reaction_size; ++k) sum[k] += part.reaction[k];
 			for (std::size_t i = 0; i < part.surface_moments.size(); ++i) {
@@ -1511,6 +1945,19 @@ public:
 		}
 		out.force_gap_lu = {gap[0], gap[1], gap[2]};
 		out.torque_gap_lu = {gap[3], gap[4], gap[5]};
+		if (sampled_flux_) {
+			out.has_gap_terms = true;
+			const double* dp = sum + midpoint_offset;
+			out.midpoint_pressure_lu = {{sum[6]+dp[0], sum[7]+dp[1], sum[8]+dp[2]},
+			                            {sum[9]+dp[3], sum[10]+dp[4], sum[11]+dp[5]}};
+			for (int k = 0; k < 6; ++k) sum[gap_terms_offset + 18 + k] -= sum[12 + k];
+			for (int j = 0; j < 4; ++j) {
+				const double* p = sum + gap_terms_offset + 6*j;
+				out.gap_terms_lu[j] = {{p[0], p[1], p[2]}, {p[3], p[4], p[5]}};
+				const double* cv = sum + control_offset + 6*j;
+				out.control_volume_lu[j] = {{cv[0], cv[1], cv[2]}, {cv[3], cv[4], cv[5]}};
+			}
+		}
 		out.valid = true;
 		out.force_lu = {sum[0], sum[1], sum[2]};
 		out.torque_lu = {sum[3], sum[4], sum[5]};
@@ -1558,6 +2005,8 @@ private:
 	float exchange_dist_ = 1.5f;
 	bool global_wm_ = false;
 	bool any_wm_ = false;
+	bool collect_reaction_ = true;
+	bool sampled_flux_ = false;
 	bool has_reaction_ = false;
 	bool has_remote_probes_ = false;
 	std::uint64_t last_uploaded_step_ = ~0ull;
@@ -1578,6 +2027,7 @@ CurvedWallRuntime::CurvedWallRuntime(Solver& solver,
 CurvedWallRuntime::~CurvedWallRuntime() = default;
 
 void CurvedWallRuntime::on_initialize() { impl_->on_initialize(); }
+void CurvedWallRuntime::set_collect_reaction(const bool collect) { impl_->set_collect_reaction(collect); }
 void CurvedWallRuntime::prepare_step() { impl_->prepare_step(); }
 void CurvedWallRuntime::reapply_flag_hints() { impl_->reapply_flag_hints(); }
 void CurvedWallRuntime::on_checkpoint_restore(const std::uint64_t step) { impl_->on_checkpoint_restore(step); }

@@ -18,6 +18,10 @@ struct RunSummary {
     std::uint64_t particles_total = 0u;
     std::uint64_t particles_migrated = 0u;
     std::uint64_t particles_cross_level = 0u;
+    std::uint64_t acoustics_samples = 0u;
+    std::uint64_t acoustics_fwh_panels = 0u;
+    double acoustics_max_mic_oaspl_db = -120.0;
+    double acoustics_max_fwh_oaspl_db = -120.0;
     std::string manifest_path;
     std::string error;
 };

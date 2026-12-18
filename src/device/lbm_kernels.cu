@@ -274,9 +274,17 @@ __device__ __forceinline__ void reconstruct_moments(const float *pop, float *rho
 #endif
 
   *rho_out = r;
+#ifdef KBC_COMPRESSIBLE
+  // Keep momentum unbiased over long runs. The approximate reciprocal
+  // used by fast math can bias the velocity when density stays near one.
+  *ux_out = __fdiv_rn(mx, r);
+  *uy_out = __fdiv_rn(my, r);
+  *uz_out = __fdiv_rn(mz, r);
+#else
   *ux_out = mx / r;
   *uy_out = my / r;
   *uz_out = mz / r;
+#endif
 }
 
 #ifdef KBC
@@ -678,6 +686,24 @@ __device__ __forceinline__ void kbc_comp_inv_weights(const KbcCompContext &c, fl
   ipz[2] = __fdividef(1.0f, fmaxf(kbc_comp_pz(c, 2), fl_s));
 }
 
+// The first moment in x uses a transverse 3x3 mask in y,z and likewise
+// for y and z. In FP32, separately rounded rest and side weights need
+// not sum to unity in real arithmetic. Their product can then remove or
+// add momentum at every collision. Close the sum of the nine coefficients
+// using the smallest weight. The double arithmetic is compile-time only.
+__device__ __forceinline__ constexpr float kbc_comp_transverse_weight(const int i, const int j) {
+  constexpr double side = 0.5 * (double)kcfg::kbc_T0;
+  constexpr double center = 1.0 - (double)kcfg::kbc_T0;
+  constexpr float axis = (float)(center * side);
+  constexpr float rest = (float)(center * center);
+  constexpr float corner = (float)(side * side);
+  constexpr float closed_corner = (float)((1.0 - (double)rest) * 0.25 - (double)axis);
+  constexpr float closed_rest = (float)(1.0 - 4.0 * ((double)axis + (double)corner));
+  if (i == 1 && j == 1) return side < center ? rest : closed_rest;
+  if (i == 1 || j == 1) return axis;
+  return side < center ? closed_corner : corner;
+}
+
 __device__ __forceinline__ float kbc_comp_feq_shifted_q(const KbcCompContext &c, const uint q) {
   const int ix = vel_cx(q) + 1;
   const int iy = vel_cy(q) + 1;
@@ -686,7 +712,11 @@ __device__ __forceinline__ float kbc_comp_feq_shifted_q(const KbcCompContext &c,
   const float wy = kbc_comp_w1d_t0(iy);
   const float wz = kbc_comp_w1d_t0(iz);
   const float dx = c.dx[ix], dy = c.dy[iy], dz = c.dz[iz];
-  const float dp = dx * wy * wz + wx * dy * wz + wx * wy * dz + dx * dy * wz + dx * wy * dz + wx * dy * dz + dx * dy * dz;
+  // Keep the linear terms closed independently of the quadratic terms.
+  const float xy = fmaf(wx, dy, dx * (wy + dy));
+  const float z = xy + kbc_comp_transverse_weight(ix, iy);
+  const float dp = fmaf(z, dz, fmaf(dx*dy, wz, kbc_comp_transverse_weight(iy, iz) * dx +
+                                 kbc_comp_transverse_weight(ix, iz) * dy));
   return fmaf(c.rho, dp, (wx * wy * wz) * c.rhom1);
 }
 
@@ -748,30 +778,121 @@ __device__ __forceinline__ float kbc_comp_force_g_hat_q(const KbcCompContext &c,
   return work + flux;
 }
 
-// Exact Galilean-invariant, temperature-consistent 2nd-order product stress projector
-// dPsi/dP_ab: zero mass/momentum defect, exact stress moments s_ab, and exact
-// Maxwell-Boltzmann 4th/5th/6th-order central-moment closure at arbitrary (u, T).
+struct KbcStressWeights {
+  float shear, diagonal, drift;
+  float isotropic;
+};
+
+__device__ __forceinline__ KbcStressWeights kbc_comp_stress_weights(
+    const KbcCompContext &c, const float sxx, const float syy, const float szz,
+    const float sxy, const float sxz, const float syz, const float omega, const float bulk) {
+  // A moving pair normalized by its sum has squared mean r^2 and
+  // variance 1-r^2, r = u/(T+u^2). When the drift dominates, attenuate
+  // the low-speed stencil with the variance-to-drift ratio. Use the
+  // worst possible direction and bound its odd/even ratio by one.
+  const float v2 = fmaf(c.ux, c.ux, fmaf(c.uy, c.uy, c.uz * c.uz));
+  const float even = c.T + fminf(v2, c.T);
+  const float margin = clamp_val(__fdividef(even*even - v2, fmaxf(v2, 1.e-15f)), 0.f, 1.f);
+  // A purely axial diagonal stress changes each moving member by
+  // s_aa / 2. Compare the stress norm with twice the smaller moving
+  // population. This limits the response to weak perturbations.
+  // The weak member of the moving pair carries a smaller
+  // share of any perturbation as its population approaches zero.
+  const float gap = fmaxf(even - sqrtf(v2), 0.f);
+  const float reserve = c.rho * gap * __fdividef(gap, even);
+  const float normal2 = fmaf(sxx, sxx, fmaf(syy, syy, szz*szz));
+  const float shear2 = fmaf(sxy, sxy, fmaf(sxz, sxz, syz*syz));
+  const float stress2 = fmaf(2.f, shear2, normal2);
+  const float fraction = __fdividef(stress2, fmaxf(fmaf(reserve, reserve, stress2), 1.e-30f));
+  // Viscous relaxation damps the alternating mode. Compare its
+  // dimensionless loss 2/omega - 1 with the squared advection speed
+  // before coupling a normal stress back to mixed higher moments.
+  const float loss = fmaxf(0.f, __fdividef(2.f, omega) - 1.f);
+  const float recovery = fminf(1.f, __fdividef(loss, fmaxf(v2, 1.e-15f)));
+  const float high = 1.f - margin*margin;
+  const float w = high * fraction;
+  const float broaden = fmaf(recovery, 1.f - w, w);
+  const float drift = margin * fminf(1.f, v2 * __fdividef(1.f, c.T));
+  // The ratio of mean-flow kinetic energy to thermal energy
+  // per unit mass T weights the trace correction. It vanishes at rest.
+  const float ratio = fminf(1.f, 0.5f * v2 * __fdividef(1.f, c.T));
+  return {w, broaden, drift, ratio * bulk};
+}
+
+// Represent shear by the centered velocity polynomials orthogonal under
+// the product equilibrium. In 1D, b_i=(c_i-u)*p_i/T has zero sum and
+// first moment one. Each off-diagonal product preserves all lower moments
+// and recovers its prescribed shear. This also avoids injecting higher
+// transverse modes into a translating shear wave near the grid scale.
 __device__ __forceinline__ float kbc_comp_ds_product_q(const KbcCompContext &c, const uint q, const float sxx,
                                                        const float syy, const float szz, const float sxy,
-                                                       const float sxz, const float syz) {
+                                                       const float sxz, const float syz, const KbcStressWeights weights) {
   const int ix = vel_cx(q) + 1;
   const int iy = vel_cy(q) + 1;
   const int iz = vel_cz(q) + 1;
   const float px = kbc_comp_px(c, ix), py = kbc_comp_py(c, iy), pz = kbc_comp_pz(c, iz);
-  const float c1x = kbc_comp_c1(c.ux, ix), c1y = kbc_comp_c1(c.uy, iy), c1z = kbc_comp_c1(c.uz, iz);
-  const float diag = fmaf(sxx, kbc_comp_chi2(ix) * py * pz,
-                          fmaf(syy, px * kbc_comp_chi2(iy) * pz, szz * (px * py * kbc_comp_chi2(iz))));
-  const float off = fmaf(sxy, c1x * c1y * pz, fmaf(sxz, c1x * py * c1z, syz * (px * c1y * c1z)));
-  return diag + off;
+  const float w = weights.shear, broaden = weights.diagonal;
+  const float inv_T = __fdividef(1.f, c.T);
+  const float ax = ((float)vel_cx(q) - c.ux) * px * inv_T;
+  const float ay = ((float)vel_cy(q) - c.uy) * py * inv_T;
+  const float az = ((float)vel_cz(q) - c.uz) * pz * inv_T;
+  const float c1x = fmaf(w, kbc_comp_c1(c.ux, ix) - ax, ax);
+  const float c1y = fmaf(w, kbc_comp_c1(c.uy, iy) - ay, ay);
+  const float c1z = fmaf(w, kbc_comp_c1(c.uz, iz) - az, az);
+  // With a purely axial normal stress, a transverse alternating
+  // mode can grow when it is also modulated along the flow. Restore
+  // transverse variance from the speed perpendicular to each axis.
+  // The high-order factors still sum to one, so the prescribed mass,
+  // momentum and second moments are unchanged.
+  const float tx = fminf(c.T, fmaf(c.uy, c.uy, c.uz*c.uz));
+  const float ty = fminf(c.T, fmaf(c.ux, c.ux, c.uz*c.uz));
+  const float tz = fminf(c.T, fmaf(c.ux, c.ux, c.uy*c.uy));
+  const float drift = weights.drift;
+  const float dx = drift*c.ux, dy = drift*c.uy, dz = drift*c.uz;
+  const float bx = fmaf(dx, 0.5f*vel_cx(q), fmaf(tx+dx*dx, kbc_comp_chi2(ix), float(ix==1)));
+  const float by = fmaf(dy, 0.5f*vel_cy(q), fmaf(ty+dy*dy, kbc_comp_chi2(iy), float(iy==1)));
+  const float bz = fmaf(dz, 0.5f*vel_cz(q), fmaf(tz+dz*dz, kbc_comp_chi2(iz), float(iz==1)));
+  const float nx = fmaf(broaden, px - bx, bx);
+  const float ny = fmaf(broaden, py - by, by);
+  const float nz = fmaf(broaden, pz - bz, bz);
+  // Each x,y pair is shared by three z planes. Factor the two
+  // projections before expanding the final tensor-product dimension.
+  // The two trace tensors have identical moments through order two.
+  // Retain their difference only in the mixed higher moments. This
+  // reduces acoustic feedback without changing the stress relaxation.
+  const float b = weights.isotropic;
+  const float dp = fmaf(kbc_comp_chi2(ix), py, kbc_comp_chi2(iy) * px);
+  const float tr = fmaf(dp, pz, kbc_comp_chi2(iz) * (px * py));
+  const float dn = fmaf((sxx+b) * kbc_comp_chi2(ix), ny, ((syy+b) * kbc_comp_chi2(iy)) * nx);
+  const float sh = fmaf(sxz * c1x, py, (syz * c1y) * px);
+  const float diag = fmaf(dn, nz, ((szz+b) * kbc_comp_chi2(iz)) * (nx * ny));
+  const float off = fmaf((sxy * c1x) * c1y, pz, sh * c1z);
+  return fmaf(-b, tr, diag) + off;
 }
 
 #ifdef KBC_CUBIC_CORRECTION
+// Use all 64 bits already exchanged for the three cubic defects.
+// Each component has one sign bit, four exponent bits and sixteen
+// fraction bits. The low five bits of x,y,z occupy bits 0..14 of w.
+// The high bit of w marks a valid cell. An invalid cell has w == 0.
+__device__ __forceinline__ uint comp_pack_defect(float v) {
+  const float x = clamp_val(v, -1.95f, 1.95f);
+  const uint b = __float_as_uint(__fmul_rz(x, 0x1p-112f)) + 0x40u;
+  return ((b >> 7) & 0xfffffu) | ((b >> 11) & 0x100000u);
+}
+
+__device__ __forceinline__ float comp_unpack_defect(const ushort high, const ushort low, const uint shift) {
+  const uint bits = ((uint)(high & 0x8000u) << 16) | ((uint)(high & 0x7fffu) << 12) |
+                    ((((uint)low >> shift) & 31u) << 7);
+  return __uint_as_float(bits) * 0x1p112f;
+}
+
 __device__ __forceinline__ void comp_store_defect(ushort4 *__restrict__ buf, const cell_idx_t n, const float dx,
                                                   const float dy, const float dz, const bool valid) {
-  // Store in 11-bit mantissa FP16C (2x precision of IEEE half, clamped safely to [-1.95, 1.95]).
-  buf[(ulong)n] = make_ushort4(encode_fp16c(clamp_val(dx, -1.95f, 1.95f)),
-                               encode_fp16c(clamp_val(dy, -1.95f, 1.95f)),
-                               encode_fp16c(clamp_val(dz, -1.95f, 1.95f)), valid ? (ushort)1u : (ushort)0u);
+  const uint x = comp_pack_defect(dx), y = comp_pack_defect(dy), z = comp_pack_defect(dz);
+  const uint flags = 0x8000u | (x & 31u) | ((y & 31u) << 5) | ((z & 31u) << 10);
+  buf[(ulong)n] = make_ushort4((ushort)(x >> 5), (ushort)(y >> 5), (ushort)(z >> 5),
+                               valid ? (ushort)flags : (ushort)0u);
 }
 
 __device__ __forceinline__ void comp_eval_cubic_grad(const AxisOffsets &o, const ushort4 *__restrict__ buf,
@@ -793,17 +914,17 @@ __device__ __forceinline__ void comp_eval_cubic_grad(const AxisOffsets &o, const
   const bool vzp = pzp.w && !(flags[o.x0 + o.y0 + o.zp] & CELL_MASKED);
   const bool vzm = pzm.w && !(flags[o.x0 + o.y0 + o.zm] & CELL_MASKED);
 
-  const float raw_mx = (vxp && vxm) ? (0.5f * (decode_fp16c(pxp.x) - decode_fp16c(pxm.x)))
-                     : vxp          ? (decode_fp16c(pxp.x) - dx_self)
-                     : vxm          ? (dx_self - decode_fp16c(pxm.x))
+  const float raw_mx = (vxp && vxm) ? (0.5f * (comp_unpack_defect(pxp.x, pxp.w, 0u) - comp_unpack_defect(pxm.x, pxm.w, 0u)))
+                     : vxp          ? (comp_unpack_defect(pxp.x, pxp.w, 0u) - dx_self)
+                     : vxm          ? (dx_self - comp_unpack_defect(pxm.x, pxm.w, 0u))
                                     : 0.0f;
-  const float raw_my = (vyp && vym) ? (0.5f * (decode_fp16c(pyp.y) - decode_fp16c(pym.y)))
-                     : vyp          ? (decode_fp16c(pyp.y) - dy_self)
-                     : vym          ? (dy_self - decode_fp16c(pym.y))
+  const float raw_my = (vyp && vym) ? (0.5f * (comp_unpack_defect(pyp.y, pyp.w, 5u) - comp_unpack_defect(pym.y, pym.w, 5u)))
+                     : vyp          ? (comp_unpack_defect(pyp.y, pyp.w, 5u) - dy_self)
+                     : vym          ? (dy_self - comp_unpack_defect(pym.y, pym.w, 5u))
                                     : 0.0f;
-  const float raw_mz = (vzp && vzm) ? (0.5f * (decode_fp16c(pzp.z) - decode_fp16c(pzm.z)))
-                     : vzp          ? (decode_fp16c(pzp.z) - dz_self)
-                     : vzm          ? (dz_self - decode_fp16c(pzm.z))
+  const float raw_mz = (vzp && vzm) ? (0.5f * (comp_unpack_defect(pzp.z, pzp.w, 10u) - comp_unpack_defect(pzm.z, pzm.w, 10u)))
+                     : vzp          ? (comp_unpack_defect(pzp.z, pzp.w, 10u) - dz_self)
+                     : vzm          ? (dz_self - comp_unpack_defect(pzm.z, pzm.w, 10u))
                                     : 0.0f;
   mx = clamp_val(raw_mx, -max_mag, max_mag);
   my = clamp_val(raw_my, -max_mag, max_mag);
@@ -2566,6 +2687,10 @@ extern "C" __global__ void stream_collide(
                                           ,
                                           ushort4 *comp_def_a, ushort4 *comp_def_b
 #endif
+#if defined(CURVED_WALLS) && defined(KBC_COMPRESSIBLE)
+                                          ,
+                                          const float *__restrict__ curved_wall_viscosity
+#endif
 ) {
   const cell_idx_t n = (cell_idx_t)linear_tid();
   if (n >= (cell_idx_t)kcfg::cells)
@@ -2808,9 +2933,11 @@ extern "C" __global__ void stream_collide(
 #ifdef UPDATE_FIELDS
     if (!is_eq && (write_macros != 0u || is_damping_ref_plane(xyz))) {
       rho[n] = rhon;
-      u[n] = uxn;
-      u[kcfg::cells + (ulong)n] = uyn;
-      u[2ull * kcfg::cells + (ulong)n] = uzn;
+      if (write_macros != 2u || is_damping_ref_plane(xyz)) {
+        u[n] = uxn;
+        u[kcfg::cells + (ulong)n] = uyn;
+        u[2ull * kcfg::cells + (ulong)n] = uzn;
+      }
     }
     if (!fixed_T && !is_eq && (write_macros != 0u || is_top_sponge_ref_plane(xyz))) {
       T[n] = Tn;
@@ -2855,6 +2982,9 @@ extern "C" __global__ void stream_collide(
         const float nu_wm = compute_comp_neq_stress_nu(fhn, rhon, uxn, uyn, uzn, Tn, nu_mol, fxn, fyn, fzn, 0.651670f);
         nu_t_eff = fmaxf(nu_t_eff, nu_wm);
       }
+      // A donor can be outside the cut-cell band. Both closures describe
+      // the same unresolved stress, so use the larger estimate only once.
+      nu_t_eff = fmaxf(nu_t_eff, curved_wall_viscosity[n]);
     }
 #endif
     const float tau_loc = (nu_mol + nu_t_eff) * inv_T + 0.5f;
@@ -2900,8 +3030,16 @@ extern "C" __global__ void stream_collide(
         ddf_store(gi, ddf_slot(n, slot_self), fmaf(-0.5f, sg_m, kbc_comp_geq_hat_shifted_q(ctx, q + 1u)));
       }
     } else {
-      // Phase B: Momentum DDF f_i KBC collision using exact Galilean-invariant,
-      // temperature-consistent 2nd-order product stress projector dPsi/dP_ab (zero G[3][3][3]).
+      // Phase B: Project the selected second moments, then relax the
+      // remaining modes with the local KBC stabilizer.
+#if !defined(DDF_FP16C) && !defined(DDF_FP16S)
+      // Keep the incoming moving populations until their increments
+      // can be summed. Subtracting two reconstructed momenta instead
+      // loses small transverse impulses on a translating background.
+      float incoming[27];
+#pragma unroll
+      for (uint q=1u; q<27u; ++q) incoming[q] = fhn[q];
+#endif
       float dpxx = 0.0f, dpyy = 0.0f, dpzz = 0.0f;
       float dpxy = 0.0f, dpxz = 0.0f, dpyz = 0.0f;
 #pragma unroll
@@ -2934,22 +3072,33 @@ extern "C" __global__ void stream_collide(
       const float sxx = (tr + 2.0f * Nxz - Nyz) * (1.0f / 3.0f);
       const float syy = (tr - Nxz + 2.0f * Nyz) * (1.0f / 3.0f);
       const float szz = (tr - Nxz - Nyz) * (1.0f / 3.0f);
+      const float bulk = kcfg::kbc_include_trace ? 0.f : (dpxx + dpyy + dpzz) * (1.f/3.f);
+      const auto weights = kbc_comp_stress_weights(ctx, sxx, syy, szz, dpxy, dpxz, dpyz, w, bulk);
 
       float num = 0.0f, den = 0.0f;
+      float stress_max = 0.f, higher_max = 0.f;
       {
         float ipx[3], ipy[3], ipz[3];
         kbc_comp_inv_weights(ctx, ipx, ipy, ipz);
 #pragma unroll
         for (uint q = 0u; q < 27u; ++q) {
-          const float ds_q = kbc_comp_ds_product_q(ctx, q, sxx, syy, szz, dpxy, dpxz, dpyz);
+          const float ds_q = kbc_comp_ds_product_q(ctx, q, sxx, syy, szz, dpxy, dpxz, dpyz, weights);
           const float dh_q = fhn[q] - ds_q;
+          if constexpr (kcfg::kbc_positivity_guard) {
+            stress_max = fmaxf(stress_max, fabsf(ds_q));
+            higher_max = fmaxf(higher_max, fabsf(dh_q));
+          }
           const float inv_w = ipx[vel_cx(q) + 1] * (ipy[vel_cy(q) + 1] * ipz[vel_cz(q) + 1]);
           num = fmaf(ds_q * dh_q, inv_w, num);
           den = fmaf(dh_q * dh_q, inv_w, den);
         }
       }
       const float den_thresh = kcfg::kbc_denom_eps * rhon;
-      float omega_h = (den > den_thresh) ? fmaf(om_w, __fdividef(num, den), 1.0f) : (kcfg::kbc_fallback_bgk ? w : 1.0f);
+      // Regularize the correlation with the higher modes in proportion
+      // to the contraction of the diagonal stress stencil. The full
+      // product projection retains the unmodified entropic estimate.
+      const float scale_h = fmaf(fabsf(num), 1.f - weights.diagonal, den);
+      float omega_h = (den > den_thresh) ? fmaf(om_w, __fdividef(num, scale_h), 1.0f) : (kcfg::kbc_fallback_bgk ? w : 1.0f);
       omega_h = clamp_val(omega_h, kcfg::kbc_omega_h_min, kcfg::kbc_omega_h_max);
       if constexpr (kcfg::kbc_newton_iters > 0u) {
         if (den > den_thresh) {
@@ -2958,7 +3107,7 @@ extern "C" __global__ void stream_collide(
             const float om_h = 1.0f - omega_h;
 #pragma unroll
             for (uint q = 0u; q < 27u; ++q) {
-              const float ds_q = kbc_comp_ds_product_q(ctx, q, sxx, syy, szz, dpxy, dpxz, dpyz);
+              const float ds_q = kbc_comp_ds_product_q(ctx, q, sxx, syy, szz, dpxy, dpxz, dpyz, weights);
               const float dh_q = fhn[q] - ds_q;
               const float feq_full = fmaxf(ctx.rho * kbc_comp_psi_unit_q(ctx, q), 1.0e-7f);
               const float base_q = fmaf(om_w, ds_q, feq_full);
@@ -2971,7 +3120,7 @@ extern "C" __global__ void stream_collide(
             float g_val = 0.0f, gp_val = 0.0f;
 #pragma unroll
             for (uint q = 0u; q < 27u; ++q) {
-              const float ds_q = kbc_comp_ds_product_q(ctx, q, sxx, syy, szz, dpxy, dpxz, dpyz);
+              const float ds_q = kbc_comp_ds_product_q(ctx, q, sxx, syy, szz, dpxy, dpxz, dpyz, weights);
               const float dh_q = fhn[q] - ds_q;
               const float feq_full = fmaxf(ctx.rho * kbc_comp_psi_unit_q(ctx, q), 1.0e-7f);
               const float f_post = fmaxf(fmaf(om_w, ds_q, fmaf(om_h_safe, dh_q, feq_full)), 1.0e-7f);
@@ -2990,19 +3139,30 @@ extern "C" __global__ void stream_collide(
       }
       if constexpr (kcfg::kbc_positivity_guard) {
         const float om_h = 1.0f - omega_h;
-        float eta = 1.0f;
+        // For positive factors the smallest product is the product
+        // of their minima. Skip the second projection only if even
+        // the largest possible departure leaves a factor of two
+        // of headroom. Keep the exact guard for all other cells.
+        const float ax = fminf(kbc_comp_px(ctx, 0), fminf(kbc_comp_px(ctx, 1), kbc_comp_px(ctx, 2)));
+        const float ay = fminf(kbc_comp_py(ctx, 0), fminf(kbc_comp_py(ctx, 1), kbc_comp_py(ctx, 2)));
+        const float az = fminf(kbc_comp_pz(ctx, 0), fminf(kbc_comp_pz(ctx, 1), kbc_comp_pz(ctx, 2)));
+        const float lower = ctx.rho * (ax * (ay * az));
+        const float deviation = fabsf(om_w) * stress_max + fabsf(om_h) * higher_max;
+        if (!(ax > 0.f && ay > 0.f && az > 0.f && lower > 2.f * (1.e-6f + deviation))) {
+          float eta = 1.0f;
 #pragma unroll
-        for (uint q = 0u; q < 27u; ++q) {
-          const float ds_q = kbc_comp_ds_product_q(ctx, q, sxx, syy, szz, dpxy, dpxz, dpyz);
-          const float dh_q = fhn[q] - ds_q;
-          const float feq_full = fmaxf(ctx.rho * kbc_comp_psi_unit_q(ctx, q), 1.0e-7f);
-          const float base_q = fmaf(om_w, ds_q, feq_full);
-          const float delta_h = om_h * dh_q;
-          if (base_q > 1.0e-6f && base_q + delta_h < 1.0e-6f)
-            eta = fminf(eta, __fdividef(base_q - 1.0e-6f, -delta_h));
+          for (uint q = 0u; q < 27u; ++q) {
+            const float ds_q = kbc_comp_ds_product_q(ctx, q, sxx, syy, szz, dpxy, dpxz, dpyz, weights);
+            const float dh_q = fhn[q] - ds_q;
+            const float feq_full = fmaxf(ctx.rho * kbc_comp_psi_unit_q(ctx, q), 1.0e-7f);
+            const float base_q = fmaf(om_w, ds_q, feq_full);
+            const float delta_h = om_h * dh_q;
+            if (base_q > 1.0e-6f && base_q + delta_h < 1.0e-6f)
+              eta = fminf(eta, __fdividef(base_q - 1.0e-6f, -delta_h));
+          }
+          if (eta < 1.0f)
+            omega_h = clamp_val(1.0f - eta * om_h, kcfg::kbc_omega_h_min, kcfg::kbc_omega_h_max);
         }
-        if (eta < 1.0f)
-          omega_h = clamp_val(1.0f - eta * om_h, kcfg::kbc_omega_h_min, kcfg::kbc_omega_h_max);
       }
       const float om_h = 1.0f - omega_h;
       float alpha_eff = alpha_loc;
@@ -3015,25 +3175,34 @@ extern "C" __global__ void stream_collide(
       const float w1 = clamp_val(__fdividef(1.0f, alpha_eff * inv_T + 0.5f), 1.0e-3f, 1.9999f);
       const float om_hybrid = -kcfg::kbc_energy_ghost_blend * fmaxf(w1 - 1.0f, 0.0f);
 
-      // In Hybrid, relax the higher moments of g - H*f with H the local
-      // specific total enthalpy. Reuse df slots for df_post - om_hybrid*df.
-      // Both stress and higher f modes have zero mass and first moment,
-      // so restoring H times this difference leaves the heat flux unchanged.
+      // In Hybrid, use enthalpy H for stress and H + T for the remaining
+      // modes to reduce longitudinal acoustic growth. Reuse df slots and
+      // factor H out of both terms. Each component has zero mass and first
+      // moment, so this partition preserves total energy and heat flux.
       const auto advected_part = [&](float ds, float dh) {
-        return fmaf(om_w - om_hybrid, ds, (om_h - om_hybrid) * dh);
+        const float extra = __fdividef(ctx.twoT_hat, ctx.twoE_hat + ctx.twoT_hat);
+        return fmaf(om_w - om_hybrid, ds, ((1.f + extra)*(om_h - om_hybrid)) * dh);
       };
       if constexpr (kcfg::kbc_energy_ghost == 3u) {
         // Needed when a temperature constraint bypasses the rest closure.
-        const float ds0 = kbc_comp_ds_product_q(ctx, 0u, sxx, syy, szz, dpxy, dpxz, dpyz);
+        const float ds0 = kbc_comp_ds_product_q(ctx, 0u, sxx, syy, szz, dpxy, dpxz, dpyz, weights);
         fhn[0] = advected_part(ds0, fhn[0] - ds0);
       }
       // Collision, forcing and the cubic correction have zero net mass.
       // Keep the shifted sum to avoid losing low bits in (1 + delta) - 1.
       float moving_mass = 0.0f;
+#if !defined(DDF_FP16C) && !defined(DDF_FP16S)
+      float axis_p[3], axis_m[3];
+#ifdef VOLUME_FORCE
+      float impulse[3] = {fxn, fyn, fzn};
+#else
+      float impulse[3] = {};
+#endif
+#endif
 #pragma unroll
       for (uint q = 1u; q < 27u; q += 2u) {
-        const float ds_p = kbc_comp_ds_product_q(ctx, q, sxx, syy, szz, dpxy, dpxz, dpyz);
-        const float ds_m = kbc_comp_ds_product_q(ctx, q + 1u, sxx, syy, szz, dpxy, dpxz, dpyz);
+        const float ds_p = kbc_comp_ds_product_q(ctx, q, sxx, syy, szz, dpxy, dpxz, dpyz, weights);
+        const float ds_m = kbc_comp_ds_product_q(ctx, q + 1u, sxx, syy, szz, dpxy, dpxz, dpyz, weights);
         const float dh_p = fhn[q] - ds_p;
         const float dh_m = fhn[q + 1u] - ds_m;
         if constexpr (kcfg::kbc_energy_ghost == 3u) {
@@ -3052,10 +3221,35 @@ extern "C" __global__ void stream_collide(
 #endif
         const uint slot_self = odd_step ? q : (q + 1u);
         const uint slot_nb = odd_step ? (q + 1u) : q;
+#if !defined(DDF_FP16C) && !defined(DDF_FP16S)
+        const float delta = __fsub_rn(__fsub_rn(out_p, incoming[q]), __fsub_rn(out_m, incoming[q+1u]));
+        impulse[0] -= vel_cx(q)*delta;
+        impulse[1] -= vel_cy(q)*delta;
+        impulse[2] -= vel_cz(q)*delta;
+        if (q<=6u) {
+          axis_p[q/2u]=out_p;
+          axis_m[q/2u]=out_m;
+          continue;
+        }
+#endif
         moving_mass += out_p + out_m;
         ddf_store(fi, ddf_slot(neighbor_cell(o, q), slot_nb), out_p);
         ddf_store(fi, ddf_slot(n, slot_self), out_m);
       }
+#if !defined(DDF_FP16C) && !defined(DDF_FP16S)
+      // Equal and opposite changes preserve the pair sum and its
+      // second moment. Correct only residuals at the rounding scale
+      // so that intentional velocity limiting remains effective.
+#pragma unroll
+      for (uint a=0u; a<3u; ++a) {
+        const uint q=2u*a+1u;
+        const float fix = fabsf(impulse[a]) <= 64.f*0x1p-23f*rhon ? 0.5f*impulse[a] : 0.f;
+        const float fp=axis_p[a]+fix, fm=axis_m[a]-fix;
+        moving_mass += fp + fm;
+        ddf_store(fi, ddf_slot(neighbor_cell(o, q), odd_step ? q+1u : q), fp);
+        ddf_store(fi, ddf_slot(n, odd_step ? q : q+1u), fm);
+      }
+#endif
       ddf_store(fi, ddf_slot(n, 0u), fmaxf(shifted_mass, -0.95f) - moving_mass);
 
       // Phase C: Total-energy DDF g_i quasi-equilibrium collision (reusing single-pull ghn[27]).
@@ -3185,16 +3379,30 @@ extern "C" __global__ void stream_collide(
           const float dq_eff_y = fmaf(-om_hg, dq_cur_y, dq_post_y);
           const float dq_eff_z = fmaf(-om_hg, dq_cur_z, dq_post_z);
 #endif
-          auto eval_g_hyb = [&](const uint q) -> float {
-            const float geq_q = kbc_comp_geq_hat_shifted_q(ctx, q);
-            const float d_flux = fmaf(ctx.twoE_hat + ctx.twoT_hat, fhn[q],
-                                      kbc_comp_qe_shift_hat_q(ctx, q, dq_eff_x, dq_eff_y, dq_eff_z));
+          // Equilibrium, heat flux and work have the same tensor basis.
+          // Combine their coefficients before expanding the 27 directions.
+          const float eg = 1.f - om_hg;
+          const float mass = eg * ctx.rho;
+          const float h1 = mass * ctx.twoT_hat;
+          const float h2 = mass * ctx.twoT2_hat;
 #ifdef VOLUME_FORCE
-            const float work_q = work_coeff * kbc_comp_psi_unit_q(ctx, q);
-            return geq_q + fmaf(om_hg, ghn[q] - geq_q, d_flux + work_q);
+          const float h0 = fmaf(mass, ctx.twoE_hat, work_coeff);
 #else
-            return geq_q + fmaf(om_hg, ghn[q] - geq_q, d_flux);
+          const float h0 = mass * ctx.twoE_hat;
 #endif
+          auto coefficient = [&](float v, int i, float dq) {
+            return fmaf(fmaf(h1, v, dq), kbc_comp_c1(v,i), h2*kbc_comp_chi2(i));
+          };
+          auto eval_g_hyb = [&](const uint q) -> float {
+            const int ix = vel_cx(q)+1, iy = vel_cy(q)+1, iz = vel_cz(q)+1;
+            const float px = kbc_comp_px(ctx,ix), py = kbc_comp_py(ctx,iy), pz = kbc_comp_pz(ctx,iz);
+            const float x = coefficient(ctx.ux, ix, dq_eff_x);
+            const float y = coefficient(ctx.uy, iy, dq_eff_y);
+            const float z = coefficient(ctx.uz, iz, dq_eff_z);
+            const float xy = fmaf(h0, px*py, fmaf(x,py,y*px));
+            const float shift = fmaf(z, px*py, -eg*kbc_comp_g0_hat_q(q));
+            const float adv = fmaf(ctx.twoE_hat + ctx.twoT_hat, fhn[q], om_hg*ghn[q]);
+            return fmaf(xy,pz,shift) + adv;
           };
           store_energy(eval_g_hyb);
         } else {
@@ -3504,9 +3712,11 @@ extern "C" __global__ void stream_collide(
 #ifdef UPDATE_FIELDS
   if (!is_eq && (write_macros != 0u || is_damping_ref_plane(xyz))) {
     rho[n] = rhon;
-    u[n] = uxn;
-    u[kcfg::cells + (ulong)n] = uyn;
-    u[2ull * kcfg::cells + (ulong)n] = uzn;
+    if (write_macros != 2u || is_damping_ref_plane(xyz)) {
+      u[n] = uxn;
+      u[kcfg::cells + (ulong)n] = uyn;
+      u[2ull * kcfg::cells + (ulong)n] = uzn;
+    }
   }
 #endif
 

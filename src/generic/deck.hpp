@@ -1,5 +1,6 @@
 #pragma once
 
+#include "acoustics_config.hpp"
 #include "particle_advection_config.hpp"
 #include "solver/curved_wall.hpp"
 #include "solver/lattice_config.hpp"
@@ -242,6 +243,9 @@ struct CoolLBMDeck {
 
     // [particles]
     coollbm::particle_advection::Config particles;
+
+    // [acoustics]
+    coollbm::acoustics::Config acoustics;
 
     // [[probes]]
     std::vector<ProbeSpec> probes;

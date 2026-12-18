@@ -44,6 +44,9 @@ std::vector<CellField> cell_fields(const LatticeStorage& s) {
 		table.push_back({FieldId::comp_defect_a, "comp_defect_a", 2u, 4u, HostCopy::none, 8u});
 		table.push_back({FieldId::comp_defect_b, "comp_defect_b", 2u, 4u, HostCopy::none, 8u});
 	}
+	// Only the curved wall cells write and read this value. It never crosses a halo.
+	if(s.curved_wall_viscosity)
+		table.push_back({FieldId::curved_wall_viscosity, "curved_wall_viscosity", 4u, 1u, HostCopy::none, 0u});
 	return table;
 }
 

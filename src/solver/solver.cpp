@@ -145,13 +145,17 @@ void Solver::detach_rotating_voxels() {
 }
 
 void Solver::attach_curved_walls(std::unique_ptr<CurvedWallRuntime> runtime) {
+	// Donor sites are sparse and need not be adjacent to a solid.
+	// Clear the previous stencil before replacing or detaching it.
+	if(curved_walls_) {
+		for(const auto& sub : locals_) sub->fields().curved_wall_viscosity.zero_async();
+	}
 	curved_walls_ = std::move(runtime);
 	pipeline_.build(PipelineConfig{local_count(), grid_.any_split(), has_immersed_forcing(), has_rotating_voxels(), physics_.pressure_face_mask!=0u, has_curved_walls()});
 }
 
 void Solver::detach_curved_walls() {
-	curved_walls_.reset();
-	pipeline_.build(PipelineConfig{local_count(), grid_.any_split(), has_immersed_forcing(), has_rotating_voxels(), physics_.pressure_face_mask!=0u, false});
+	attach_curved_walls(nullptr);
 }
 
 void Solver::set_rotation(const float omega_x, const float omega_y, const float omega_z) {
@@ -310,6 +314,10 @@ void Solver::step() {
 
 void Solver::set_step_writes_macros(const bool write) {
 	for(const auto& s : locals_) s->set_step_writes_macros(write);
+}
+
+void Solver::set_step_write_macros_mode(const uint mode) {
+	for(const auto& s : locals_) s->set_step_write_macros_mode(mode);
 }
 
 bool Solver::step_writes_macros() const {

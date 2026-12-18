@@ -96,8 +96,9 @@ public:
 
 	void step(); // one time step, see StepPipeline
 	// Controls whether stream_collide writes macroscopic rho/u/T for interior
-	// cells on subsequent steps (damping reference planes still stay updated).
+	// cells on subsequent steps (0=none, 1=full macros, 2=pressure-only rho/T).
 	void set_step_writes_macros(bool write);
+	void set_step_write_macros_mode(uint mode);
 	bool step_writes_macros() const;
 	// One time step of a step-wise driver (nested scheduler, tests); the first
 	// call initializes.

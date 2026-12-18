@@ -385,6 +385,12 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     auto* chkStats = new QCheckBox(QStringLiteral("Welford Mean && Turbulence Stats"), optBox);
     chkStats->setChecked(working_.statistics_enabled);
 
+    auto* chkAcousticsNf = new QCheckBox(QStringLiteral("Aeroacoustics: Near-Field Direct"), optBox);
+    chkAcousticsNf->setChecked(working_.acoustics.enabled && working_.acoustics.near_field.enabled);
+
+    auto* chkAcousticsFwh = new QCheckBox(QStringLiteral("Aeroacoustics: Far-Field FWH"), optBox);
+    chkAcousticsFwh->setChecked(working_.acoustics.enabled && working_.acoustics.fwh.enabled);
+
     optLay->addWidget(chkCurved);
     optLay->addWidget(cwModeCombo);
     optLay->addWidget(chkIbm);
@@ -394,6 +400,8 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     optLay->addWidget(chkParticles);
     optLay->addWidget(chkNesting);
     optLay->addWidget(chkStats);
+    optLay->addWidget(chkAcousticsNf);
+    optLay->addWidget(chkAcousticsFwh);
     optLay->addStretch(1);
     cols->addWidget(optBox, 4);
 
@@ -445,6 +453,8 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
         if (chkParticles->isChecked()) active << QStringLiteral("Lagrangian Multiphase");
         if (chkNesting->isChecked()) active << QStringLiteral("Grid Nesting & Refinement");
         if (chkStats->isChecked()) active << QStringLiteral("Field Mean & Turbulence");
+        if (chkAcousticsNf->isChecked()) active << QStringLiteral("Aeroacoustics (Near-Field Direct)");
+        if (chkAcousticsFwh->isChecked()) active << QStringLiteral("Aeroacoustics (Far-Field FWH)");
         enabledList->addItems(active);
     };
     refreshEnabledSummary();
@@ -499,6 +509,8 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
     connect(chkParticles, &QCheckBox::toggled, this, [=](bool) { refreshEnabledSummary(); });
     connect(chkNesting, &QCheckBox::toggled, this, [=](bool) { refreshEnabledSummary(); });
     connect(chkStats, &QCheckBox::toggled, this, [=](bool) { refreshEnabledSummary(); });
+    connect(chkAcousticsNf, &QCheckBox::toggled, this, [=](bool) { refreshEnabledSummary(); });
+    connect(chkAcousticsFwh, &QCheckBox::toggled, this, [=](bool) { refreshEnabledSummary(); });
 
     root->addWidget(makeFooterSeparator(this));
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -536,6 +548,25 @@ SelectModelsDialog::SelectModelsDialog(const coollbm::generic::CoolLBMDeck& deck
         working_.particles.enabled = chkParticles->isChecked();
         working_.nesting_enabled = chkNesting->isChecked();
         working_.statistics_enabled = chkStats->isChecked();
+        working_.acoustics.near_field.enabled = chkAcousticsNf->isChecked();
+        working_.acoustics.fwh.enabled = chkAcousticsFwh->isChecked();
+        working_.acoustics.enabled = chkAcousticsNf->isChecked() || chkAcousticsFwh->isChecked();
+        if (working_.acoustics.fwh.enabled &&
+            working_.acoustics.fwh.surface_kind == coollbm::acoustics::FwhSurfaceKind::Box) {
+            bool validBox = true;
+            for (int c = 0; c < 3; ++c) {
+                if (!(working_.acoustics.fwh.max_corner[c] > working_.acoustics.fwh.min_corner[c])) validBox = false;
+            }
+            if (!validBox) {
+                const std::array<double, 3> sz = working_.has_size
+                    ? working_.size
+                    : std::array<double, 3>{1.0, 1.0, 1.0};
+                for (int c = 0; c < 3; ++c) {
+                    working_.acoustics.fwh.min_corner[c] = working_.origin[c] + 0.25 * sz[c];
+                    working_.acoustics.fwh.max_corner[c] = working_.origin[c] + 0.75 * sz[c];
+                }
+            }
+        }
         accept();
     });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);

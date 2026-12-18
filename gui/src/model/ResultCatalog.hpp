@@ -47,6 +47,9 @@ public:
     QVector<int> availableFieldLevels() const;
     QVector<ResultEntry> particleEntries() const;
     QVector<ResultEntry> probeCsvEntries() const;
+    QVector<ResultEntry> acousticsSignalCsvEntries() const;
+    QVector<ResultEntry> acousticsSpectrumCsvEntries() const;
+    QString acousticsSummaryCsvPath() const;
     QString latestMonitorCsvPath() const;
     QString latestFieldPath() const;
     QString latestAveragePath() const;

@@ -128,8 +128,8 @@ struct KBC_Configuration {
 	// Non-hydrodynamic ghost-mode relaxation policy for the total-energy population g_i.
 	KBC_Energy_Ghost_Mode energy_ghost = KBC_Energy_Ghost_Mode::Hybrid;
 	// Hybrid energy-ghost blend factor theta in [0, 1]: omega_{h,g} = 1 + theta * max(w1 - 1, 0).
-	// Hybrid applies this rate to the higher moments of g - H*f, with H the
-	// specific total enthalpy. BGK and Regularized operate directly on g.
+	// Hybrid couples the stress change to specific enthalpy H and the
+	// remaining kinetic change to H+T. BGK and Regularized act on g directly.
 	float energy_ghost_blend = 0.40f;
 	// Dynamic viscosity temperature power-law exponent: mu(T) = mu_0 * (T / T_0)^eta (0 = const mu).
 	float viscosity_temp_exponent = 0.0f;

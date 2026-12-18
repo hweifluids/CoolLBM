@@ -5,7 +5,8 @@ namespace {
 
 LatticeStorage make_storage(const uint velocity_set, const uint face_ddfs, const uint ddf_bytes,
 	const bool temperature_enabled, const uint temperature_set, const uint temperature_face_ddfs,
-	const bool surface_ibm, const bool velocity_gradient_sgs, const bool kbc_cubic_correction) {
+	const bool surface_ibm, const bool velocity_gradient_sgs, const bool kbc_cubic_correction,
+	const bool curved_wall_viscosity) {
 	LatticeStorage s;
 	s.velocity_set = velocity_set;
 	s.face_ddfs = face_ddfs;
@@ -24,6 +25,7 @@ LatticeStorage make_storage(const uint velocity_set, const uint face_ddfs, const
 	s.surface_ibm = surface_ibm;
 	s.velocity_gradient_sgs = velocity_gradient_sgs;
 	s.kbc_cubic_correction = kbc_cubic_correction;
+	s.curved_wall_viscosity = curved_wall_viscosity;
 	return s;
 }
 
@@ -32,7 +34,7 @@ LatticeStorage make_storage(const uint velocity_set, const uint face_ddfs, const
 LatticeStorage storage_of(const FeatureSet& f) {
 	return make_storage(f.velocity_set, f.face_ddfs, f.ddf_bytes, f.temperature_enabled, f.temperature_set,
 		f.temperature_face_ddfs, f.surface_ibm.enabled, f.subgrid.uses_velocity_gradient(),
-		f.uses_kbc_cubic_correction());
+		f.uses_kbc_cubic_correction(), f.curved_walls && f.is_kbc_compressible());
 }
 
 LatticeStorage current_storage() {
@@ -43,7 +45,8 @@ LatticeStorage current_storage() {
 	const bool cubic = comp && get_kbc_configuration().cubic_correction;
 	return make_storage((uint)get_momentum_lattice(), get_momentum_lattice()==Momentum_Lattice::Q27 ? 9u : 5u,
 		get_ddf_bytes(), temp_en, temp_q, temp_face,
-		surface_ibm::get_config().enabled, get_subgrid_configuration().uses_velocity_gradient(), cubic);
+		surface_ibm::get_config().enabled, get_subgrid_configuration().uses_velocity_gradient(), cubic,
+		comp && get_curved_walls_enabled());
 }
 
 FieldSet::FieldSet(const gpu::Device& device, const FeatureSet& features, const index_t cells, const index_t columns)
@@ -86,6 +89,7 @@ void FieldSet::allocate(const gpu::Device& device, const CellField& field, const
 	case FieldId::sgs_vel_b: sgs_vel_b = gpu::Buffer<ushort>(device, cells_, parts); break;
 	case FieldId::comp_defect_a: comp_defect_a = gpu::Buffer<ushort>(device, cells_, parts); break;
 	case FieldId::comp_defect_b: comp_defect_b = gpu::Buffer<ushort>(device, cells_, parts); break;
+	case FieldId::curved_wall_viscosity: curved_wall_viscosity = gpu::Buffer<float>(device, cells_, parts); break;
 	}
 }
 

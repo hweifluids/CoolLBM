@@ -76,6 +76,10 @@ signals:
     void removeDerivedPartRequested(const QString& partId);
     void addProbeRequested(bool isLine);
     void removeProbeRequested(int index);
+    void addAcousticMicrophoneRequested(const QString& kind); // "Point", "Line", "Circle"
+    void removeAcousticMicrophoneRequested(int index);
+    void addAcousticObserverRequested(const QString& kind);   // "Point", "Line", "Circle"
+    void removeAcousticObserverRequested(int index);
 
     void addReportRequested(const QString& kindName);
     void evaluateAllReportsRequested();

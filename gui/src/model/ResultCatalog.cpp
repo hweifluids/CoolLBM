@@ -118,9 +118,25 @@ bool ResultCatalog::loadFromDirectory(const QString& resultsDir) {
         } else if (ext == "csv") {
             if (lowerName.endsWith(QStringLiteral("_monitors.csv")) || abs.toLower().contains(QStringLiteral("/monitors/"))) {
                 e.category = QStringLiteral("monitors_csv");
+            } else if (abs.toLower().contains(QStringLiteral("/acoustics/"))) {
+                if (lowerName.endsWith(QStringLiteral("_acoustics_summary.csv"))) {
+                    e.category = QStringLiteral("acoustics_summary_csv");
+                } else if (lowerName.endsWith(QStringLiteral("_spectrum.csv"))) {
+                    e.category = QStringLiteral("acoustics_spectrum_csv");
+                } else if (lowerName.endsWith(QStringLiteral("_oct3.csv"))) {
+                    e.category = QStringLiteral("acoustics_oct3_csv");
+                } else if (lowerName.contains(QStringLiteral("_fwh_"))) {
+                    e.category = QStringLiteral("acoustics_fwh_csv");
+                } else {
+                    e.category = QStringLiteral("acoustics_mic_csv");
+                }
             } else {
                 e.category = lowerName.contains("diag") ? QStringLiteral("diagnostics_csv") : QStringLiteral("probe_csv");
             }
+        } else if (abs.toLower().contains(QStringLiteral("/acoustics/")) && ext == "vtk") {
+            e.category = lowerName.contains(QStringLiteral("fwh_surface"))
+                ? QStringLiteral("acoustics_surface_vtk")
+                : QStringLiteral("acoustics_field_vtk");
         } else if (lowerName.contains("_avg")) {
             e.category = QStringLiteral("time_average");
         } else {
@@ -156,7 +172,8 @@ bool ResultCatalog::loadFromDirectory(const QString& resultsDir) {
 QVector<ResultEntry> ResultCatalog::fieldEntries(const int levelFilter) const {
     QVector<ResultEntry> out;
     for (const auto& e : entries_) {
-        if (e.category == "instantaneous" || e.category == "snapshot" || e.category == "time_average") {
+        if (e.category == "instantaneous" || e.category == "snapshot" ||
+            e.category == "time_average" || e.category == "acoustics_field_vtk") {
             if (e.format == "vtk" || e.format == "vtkhdf" || e.format == "vti" || e.format == "vtu" || e.format == "vts") {
                 if (levelFilter == -2 || e.level == levelFilter) {
                     out.push_back(e);
@@ -190,6 +207,31 @@ QVector<ResultEntry> ResultCatalog::probeCsvEntries() const {
         if (e.category == "probe_csv" || e.category == "diagnostics_csv") out.push_back(e);
     }
     return out;
+}
+
+QVector<ResultEntry> ResultCatalog::acousticsSignalCsvEntries() const {
+    QVector<ResultEntry> out;
+    for (const auto& e : entries_) {
+        if (e.category == "acoustics_mic_csv" || e.category == "acoustics_fwh_csv") out.push_back(e);
+    }
+    return out;
+}
+
+QVector<ResultEntry> ResultCatalog::acousticsSpectrumCsvEntries() const {
+    QVector<ResultEntry> out;
+    for (const auto& e : entries_) {
+        if (e.category == "acoustics_spectrum_csv" || e.category == "acoustics_oct3_csv") out.push_back(e);
+    }
+    return out;
+}
+
+QString ResultCatalog::acousticsSummaryCsvPath() const {
+    for (auto it = entries_.crbegin(); it != entries_.crend(); ++it) {
+        if (it->category == QStringLiteral("acoustics_summary_csv") && it->format == QStringLiteral("csv")) {
+            return it->absolutePath;
+        }
+    }
+    return {};
 }
 
 QString ResultCatalog::latestMonitorCsvPath() const {

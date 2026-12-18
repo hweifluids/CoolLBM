@@ -25,7 +25,7 @@ Subdomain::Subdomain(const Decomposition& grid, const unsigned id, const gpu::De
 void Subdomain::advance_clock(const uint steps) {
 	const ulong now = t_.fetch_add((ulong)steps, std::memory_order_acq_rel)+(ulong)steps;
 #ifdef UPDATE_FIELDS
-	if(last_step_wrote_macros_) macros_time_ = now;
+	if(last_step_write_macros_mode_==1u) macros_time_ = now;
 #else
 	(void)now;
 #endif
@@ -56,10 +56,10 @@ void Subdomain::initialize_fields() {
 }
 
 void Subdomain::stream_collide() {
-	const uint write_macros = step_writes_macros_ ? 1u : 0u;
+	const uint write_macros = step_write_macros_mode_;
 	const uint read_force = fields_.force.has_host() ? 1u : 0u;
 	kernels_.stream_collide(time(), physics_.forces, write_macros, read_force);
-	last_step_wrote_macros_ = step_writes_macros_;
+	last_step_write_macros_mode_ = step_write_macros_mode_;
 }
 
 void Subdomain::refresh_macros() {

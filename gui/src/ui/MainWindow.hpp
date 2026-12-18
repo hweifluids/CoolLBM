@@ -126,6 +126,10 @@ private slots:
     void onRemoveDerivedPart(const QString& partId);
     void onAddProbe(bool isLine);
     void onRemoveProbe(int index);
+    void onAddAcousticMicrophone(const QString& kind);
+    void onRemoveAcousticMicrophone(int index);
+    void onAddAcousticObserver(const QString& kind);
+    void onRemoveAcousticObserver(int index);
 
     void onNewScene(const QString& kind);
     void onDeleteScene(const QString& sceneId);
